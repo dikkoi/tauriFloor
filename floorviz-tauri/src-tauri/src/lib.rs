@@ -166,7 +166,13 @@ fn candidate_cv_videos_dirs() -> Vec<PathBuf> {
         }
     }
 
-    paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(&rel));
+    // repo root (.. from src-tauri -> floorviz-tauri, then .. -> repo root)
+    paths.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join(&rel),
+    );
 
     let mut unique = Vec::new();
     for path in paths {
@@ -178,12 +184,6 @@ fn candidate_cv_videos_dirs() -> Vec<PathBuf> {
 }
 
 fn resolve_cv_videos_dir() -> Result<PathBuf, String> {
-    // Абсолютный путь из задания (как fallback).
-    let fixed = PathBuf::from(r"D:\Downloads\ньянерс 3\cursor ver\openCV\videos");
-    if fixed.is_dir() {
-        return Ok(fixed);
-    }
-
     let checked = candidate_cv_videos_dirs();
     for path in &checked {
         if path.is_dir() {

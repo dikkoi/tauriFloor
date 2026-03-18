@@ -37,4 +37,12 @@ if not exist "node_modules" (
 echo Starting Tauri dev app...
 call npm run tauri dev
 
+if errorlevel 1 (
+  echo.
+  echo [ERROR] Dev run failed. See messages above.
+  echo Tip: if you see "Port 1420 is already in use", close the other dev session.
+  pause
+  exit /b 1
+)
+
 echo Dev session ended.
