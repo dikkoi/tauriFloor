@@ -1,0 +1,96 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+*.egg-info/
+.python-version
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Windows / OS
+Thumbs.db
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Media (do not track)
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+*.pdf
+*.gif
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.tiff
+*.svg
+*.ogg
+*.wav
+*.mp3
+*.flac
+
+# Archives / binaries
+*.zip
+*.7z
+*.rar
+*.exe
+*.dll
+*.ico
+*.icns
+
+# ML / AI models (do not track)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.tflite
+*.gguf
+*.npz
+
+# Data exports / measurements
+*.csv
+
+# Project-specific generated assets
+openCV/videos/
+*.mp4.json
+*.ogg.json

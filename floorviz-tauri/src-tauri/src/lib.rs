@@ -1,0 +1,410 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+#[tauri::command]
+fn greet(name: &str) -> String {
+    format!("Hello, {}! You've been greeted from Rust!", name)
+}
+
+#[derive(Serialize)]
+struct MediaFileEntry {
+    id: String,
+    name: String,
+    path: String,
+    file_type: String,
+    size: u64,
+    modified_ms: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportingPlaneRequest {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    z: Vec<Vec<Option<f64>>>,
+    center_x: f64,
+    center_y: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportingPlaneResult {
+    a: f64,
+    b: f64,
+    c: f64,
+    center_x: f64,
+    center_y: f64,
+    center_z: f64,
+    point_count: usize,
+    min_clearance: f64,
+    max_clearance: f64,
+    mean_clearance: f64,
+    touch_count: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OptimalLevelingPlaneRequest {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    z: Vec<Vec<Option<f64>>>,
+    center_x: f64,
+    center_y: f64,
+    tolerance_mm: f64,
+    cut_cost: f64,
+    fill_cost: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OptimalLevelingPlaneResult {
+    a: f64,
+    b: f64,
+    c: f64,
+    center_x: f64,
+    center_y: f64,
+    center_z: f64,
+    point_count: usize,
+    tolerance_mm: f64,
+    cut_cost: f64,
+    fill_cost: f64,
+    objective_cost: f64,
+    total_cut_mm: f64,
+    total_fill_mm: f64,
+    max_cut_mm: f64,
+    max_fill_mm: f64,
+    cut_grid_mm: Vec<Vec<Option<f64>>>,
+    fill_grid_mm: Vec<Vec<Option<f64>>>,
+}
+
+#[derive(Deserialize)]
+struct PythonErrorPayload {
+    error: String,
+}
+
+#[tauri::command]
+fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
+    let path = Path::new(folder_path);
+    if !path.exists() {
+        return Err(format!("Папка не найдена: {}", folder_path));
+    }
+    if !path.is_dir() {
+        return Err(format!("Это не папка: {}", folder_path));
+    }
+
+    let mut files = Vec::new();
+    let allowed = [
+        "mp4", "mov", "avi", "mkv", "webm", "jpg", "jpeg", "png", "bmp", "webp",
+    ];
+
+    for entry in fs::read_dir(path).map_err(|e| format!("Не удалось прочитать папку: {}", e))? {
+        let entry = entry.map_err(|e| format!("Ошибка чтения элемента папки: {}", e))?;
+        let entry_path = entry.path();
+        if !entry_path.is_file() {
+            continue;
+        }
+
+        let ext = entry_path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if !allowed.contains(&ext.as_str()) {
+            continue;
+        }
+
+        let file_type = match ext.as_str() {
+            "mp4" | "mov" | "avi" | "mkv" | "webm" => "video",
+            _ => "photo",
+        };
+
+        let metadata =
+            fs::metadata(&entry_path).map_err(|e| format!("Не удалось прочитать metadata: {}", e))?;
+        let modified_ms = metadata
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        files.push(MediaFileEntry {
+            id: entry_path.to_string_lossy().to_string(),
+            name: entry.file_name().to_string_lossy().to_string(),
+            path: entry_path.to_string_lossy().to_string(),
+            file_type: file_type.to_string(),
+            size: metadata.len(),
+            modified_ms,
+        });
+    }
+
+    files.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    Ok(files)
+}
+
+fn candidate_cv_videos_dirs() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let rel = PathBuf::from("openCV").join("videos");
+
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(&rel));
+        paths.push(cwd.join("src-tauri").join(&rel));
+        if let Some(parent) = cwd.parent() {
+            paths.push(parent.join(&rel));
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            paths.push(exe_dir.join(&rel));
+            paths.push(exe_dir.join("resources").join(&rel));
+            paths.push(exe_dir.join("..").join("resources").join(&rel));
+        }
+    }
+
+    paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(&rel));
+
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.iter().any(|p: &PathBuf| p == &path) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
+fn resolve_cv_videos_dir() -> Result<PathBuf, String> {
+    // Абсолютный путь из задания (как fallback).
+    let fixed = PathBuf::from(r"D:\Downloads\ньянерс 3\cursor ver\openCV\videos");
+    if fixed.is_dir() {
+        return Ok(fixed);
+    }
+
+    let checked = candidate_cv_videos_dirs();
+    for path in &checked {
+        if path.is_dir() {
+            return Ok(path.clone());
+        }
+    }
+
+    Err(format!(
+        "Не найдена папка openCV/videos. Проверено: {}",
+        checked
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ))
+}
+
+#[tauri::command]
+fn list_cv_videos() -> Result<Vec<MediaFileEntry>, String> {
+    let dir = resolve_cv_videos_dir()?;
+    let mut files = Vec::new();
+
+    for entry in fs::read_dir(&dir).map_err(|e| format!("Не удалось прочитать папку: {}", e))? {
+        let entry = entry.map_err(|e| format!("Ошибка чтения элемента папки: {}", e))?;
+        let entry_path = entry.path();
+        if !entry_path.is_file() {
+            continue;
+        }
+
+        let metadata =
+            fs::metadata(&entry_path).map_err(|e| format!("Не удалось прочитать metadata: {}", e))?;
+        let modified_ms = metadata
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        files.push(MediaFileEntry {
+            id: entry_path.to_string_lossy().to_string(),
+            name: entry.file_name().to_string_lossy().to_string(),
+            path: entry_path.to_string_lossy().to_string(),
+            file_type: "file".to_string(),
+            size: metadata.len(),
+            modified_ms,
+        });
+    }
+
+    files.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    Ok(files)
+}
+
+fn candidate_script_paths(script_filename: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let script_name = PathBuf::from("python").join(script_filename);
+
+    if let Ok(cwd) = std::env::current_dir() {
+        paths.push(cwd.join(&script_name));
+        paths.push(cwd.join("src-tauri").join(&script_name));
+        if let Some(parent) = cwd.parent() {
+            paths.push(parent.join(&script_name));
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            paths.push(exe_dir.join(&script_name));
+            paths.push(exe_dir.join("resources").join(&script_name));
+            paths.push(exe_dir.join("..").join("resources").join(&script_name));
+        }
+    }
+
+    paths.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(&script_name),
+    );
+
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.iter().any(|p: &PathBuf| p == &path) {
+            unique.push(path);
+        }
+    }
+    unique
+}
+
+fn resolve_python_script(script_filename: &str) -> Result<PathBuf, String> {
+    let checked = candidate_script_paths(script_filename);
+    for path in &checked {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+    }
+    Err(format!(
+        "Не найден python/{}. Проверено путей: {}",
+        script_filename,
+        checked
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ))
+}
+
+fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String> {
+    let candidates: Vec<(&str, Vec<&str>)> = vec![
+        ("python", vec![]),
+        ("python3", vec![]),
+        ("py", vec!["-3"]),
+    ];
+    let mut errors = Vec::new();
+
+    for (program, args) in candidates {
+        let mut command = Command::new(program);
+        for arg in &args {
+            command.arg(arg);
+        }
+        command
+            .arg(script_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let spawn = command.spawn();
+        let mut child = match spawn {
+            Ok(child) => child,
+            Err(e) => {
+                errors.push(format!("{program}: не удалось запустить ({e})"));
+                continue;
+            }
+        };
+
+        if let Some(stdin) = child.stdin.as_mut() {
+            stdin
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("Не удалось передать данные в python: {}", e))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("Ошибка ожидания завершения python: {}", e))?;
+
+        if output.status.success() {
+            return String::from_utf8(output.stdout)
+                .map_err(|e| format!("Python вернул невалидный UTF-8: {}", e));
+        }
+
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if let Ok(payload) = serde_json::from_str::<PythonErrorPayload>(&stdout) {
+            payload.error
+        } else if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("код {}", output.status)
+        };
+        errors.push(format!("{program}: {detail}"));
+    }
+
+    Err(format!("Не удалось запустить Python solver. {}", errors.join(" | ")))
+}
+
+#[tauri::command]
+fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
+    if request.xs.len() < 2 || request.ys.len() < 2 {
+        return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
+    }
+    if request.z.len() != request.ys.len() {
+        return Err("Размер z не совпадает с ys.".to_string());
+    }
+    if request.z.iter().any(|row| row.len() != request.xs.len()) {
+        return Err("Каждая строка z должна совпадать по длине с xs.".to_string());
+    }
+
+    let script_path = resolve_python_script("supporting_plane.py")?;
+    let payload = serde_json::to_string(&request)
+        .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+    let raw = run_python_script(&script_path, &payload)?;
+    let parsed: SupportingPlaneResult = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn compute_optimal_leveling_plane(
+    request: OptimalLevelingPlaneRequest,
+) -> Result<OptimalLevelingPlaneResult, String> {
+    if request.xs.len() < 2 || request.ys.len() < 2 {
+        return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
+    }
+    if request.z.len() != request.ys.len() {
+        return Err("Размер z не совпадает с ys.".to_string());
+    }
+    if request.z.iter().any(|row| row.len() != request.xs.len()) {
+        return Err("Каждая строка z должна совпадать по длине с xs.".to_string());
+    }
+
+    let script_path = resolve_python_script("optimal_leveling_plane.py")?;
+    let payload = serde_json::to_string(&request)
+        .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+    let raw = run_python_script(&script_path, &payload)?;
+    let parsed: OptimalLevelingPlaneResult = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    Ok(parsed)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            greet,
+            list_media_files,
+            list_cv_videos,
+            compute_supporting_plane,
+            compute_optimal_leveling_plane
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

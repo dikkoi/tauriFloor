@@ -1,0 +1,406 @@
+/**
+ * Hook: project state, persistence, import, grid.
+ *
+ * Owns: project, error, importSummary, savedProjects, savedProjectId.
+ * Returns: project, patchProject, grid, and all project/source handlers.
+ */
+
+import { useState, useMemo, useEffect, useCallback } from "react";
+import {
+  makeProject,
+  projectFromObject,
+  buildGridFromProject,
+  mergeMeasuredPoints,
+  transformGridPoints,
+  countFiniteGridPoints,
+  getAxisStep,
+  inferDraftFromAppliedPoints,
+  normalizeStartCorner,
+  normalizeFillMode,
+  parseGridFromCsv,
+} from "@/logic";
+
+const PROJECT_STORE_KEY = "floorviz_projects_v1";
+const PROJECT_SNAPSHOT_KEY = "floorviz_project_v1";
+
+export function useProject() {
+  const [project, setProject] = useState(() => makeProject());
+  const [error, setError] = useState("");
+  const [importSummary, setImportSummary] = useState("CSV еще не импортировался.");
+  const [savedProjects, setSavedProjects] = useState([]);
+  const [savedProjectId, setSavedProjectId] = useState("");
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(PROJECT_SNAPSHOT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      setProject(projectFromObject(parsed));
+    } catch {
+      // ignore broken local snapshot
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROJECT_SNAPSHOT_KEY, JSON.stringify(project));
+    } catch {
+      // ignore storage quota issues
+    }
+  }, [project]);
+
+  const readProjectStore = useCallback(() => {
+    try {
+      const raw = localStorage.getItem(PROJECT_STORE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }, []);
+
+  const refreshSavedProjects = useCallback(() => {
+    const store = readProjectStore();
+    const items = Object.values(store)
+      .filter((item) => item && item.id)
+      .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
+      .map((item) => ({ id: item.id, name: item.name || item.id }));
+    setSavedProjects(items);
+    setSavedProjectId((prev) =>
+      items.some((item) => item.id === prev) ? prev : items[0]?.id || ""
+    );
+  }, [readProjectStore]);
+
+  useEffect(() => {
+    refreshSavedProjects();
+  }, [refreshSavedProjects]);
+
+  const grid = useMemo(() => buildGridFromProject(project), [project]);
+
+  const patchProject = useCallback((recipe) => {
+    setProject((prev) => {
+      const next = recipe(prev);
+      return { ...next, updatedAt: new Date().toISOString() };
+    });
+  }, []);
+
+  const handleNewProject = useCallback(
+    (setWorkspaceTab, setHover) => {
+      setError("");
+      if (setHover) setHover(null);
+      setImportSummary("CSV еще не импортировался.");
+      const fresh = makeProject("Новый проект");
+      setProject(fresh);
+      setSavedProjectId(fresh.id);
+      if (setWorkspaceTab) setWorkspaceTab("data");
+    },
+    []
+  );
+
+  const handleSaveProject = useCallback(() => {
+    setProject((prev) => {
+      const payload = { ...prev, updatedAt: new Date().toISOString() };
+      const store = readProjectStore();
+      store[payload.id] = payload;
+      localStorage.setItem(PROJECT_STORE_KEY, JSON.stringify(store));
+      setSavedProjectId(payload.id);
+      setSavedProjects((old) => {
+        const items = Object.values(store)
+          .filter((item) => item && item.id)
+          .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
+          .map((item) => ({ id: item.id, name: item.name || item.id }));
+        return items;
+      });
+      return payload;
+    });
+  }, [readProjectStore]);
+
+  const handleOpenProject = useCallback(
+    async (file, setWorkspaceTab, setHover) => {
+      setError("");
+      try {
+        const openText = await file.text();
+        const raw = JSON.parse(openText);
+        const opened = projectFromObject(raw);
+        setProject(opened);
+        setSavedProjectId(opened.id);
+        if (setWorkspaceTab) setWorkspaceTab("data");
+        if (setHover) setHover(null);
+      } catch (e) {
+        setError(`Не удалось открыть проект: ${String(e?.message ?? e)}`);
+      }
+    },
+    []
+  );
+
+  const handleLoadSavedProject = useCallback(
+    (savedProjectIdVal, setWorkspaceTab, setHover) => {
+      if (!savedProjectIdVal) return;
+      const store = readProjectStore();
+      const raw = store[savedProjectIdVal];
+      if (!raw) return;
+      setProject(projectFromObject(raw));
+      if (setWorkspaceTab) setWorkspaceTab("data");
+      if (setHover) setHover(null);
+    },
+    [readProjectStore]
+  );
+
+  const handleSelectSavedProject = useCallback(
+    (id, setWorkspaceTab, setHover) => {
+      setSavedProjectId(id);
+      if (!id) return;
+      const store = readProjectStore();
+      const raw = store[id];
+      if (!raw) return;
+      setProject(projectFromObject(raw));
+      if (setWorkspaceTab) setWorkspaceTab("data");
+      if (setHover) setHover(null);
+    },
+    [readProjectStore]
+  );
+
+  const handleDeleteSavedProject = useCallback(
+    (savedProjectIdVal) => {
+      if (!savedProjectIdVal) return;
+      const store = readProjectStore();
+      if (!store[savedProjectIdVal]) return;
+      delete store[savedProjectIdVal];
+      localStorage.setItem(PROJECT_STORE_KEY, JSON.stringify(store));
+      refreshSavedProjects();
+    },
+    [readProjectStore, refreshSavedProjects]
+  );
+
+  const handleSurfaceChange = useCallback((field, value) => {
+    setProject((prev) => ({
+      ...prev,
+      surface: {
+        ...prev.surface,
+        [field]: field === "coverageMode" ? value : Math.max(0, Number(value) || 0),
+      },
+      updatedAt: new Date().toISOString(),
+    }));
+  }, []);
+
+  const handleUpdateImportDraft = useCallback((sourceId, draftPatch) => {
+    setProject((prev) => ({
+      ...prev,
+      sources: prev.sources.map((source) =>
+        source.id === sourceId
+          ? {
+              ...source,
+              draft: { ...source.draft, ...draftPatch },
+              draftDirty: true,
+            }
+          : source
+      ),
+      updatedAt: new Date().toISOString(),
+    }));
+  }, []);
+
+  const handleApplyImportDraft = useCallback((sourceId) => {
+    setProject((prev) => {
+      const source = prev.sources.find((item) => item.id === sourceId);
+      if (!source) return prev;
+
+      const draft = source.draft || {};
+      const defaultStep = Math.max(0.1, Number(prev.surface?.gridStepCm) || 5);
+      const snappedStep = (() => {
+        const raw = Number(draft.step);
+        if (!Number.isFinite(raw)) return defaultStep;
+        const snapped = Math.round(raw / defaultStep) * defaultStep;
+        return Math.max(defaultStep, Number(snapped.toFixed(6)));
+      })();
+
+      const resolvedDraft = {
+        startX: Number.isFinite(Number(draft.startX)) ? Number(draft.startX) : 0,
+        startY: Number.isFinite(Number(draft.startY)) ? Number(draft.startY) : 0,
+        step: snappedStep,
+        startCorner: normalizeStartCorner(draft.startCorner),
+        fillMode: normalizeFillMode(draft.fillMode, draft.axis),
+      };
+      const hasGrid = Boolean(
+        source.grid?.xs?.length && source.grid?.ys?.length && Array.isArray(source.grid?.z)
+      );
+      const hasRevokedSnapshot =
+        Array.isArray(source.revokedPoints) && source.revokedPoints.length > 0;
+
+      if (!hasGrid && !hasRevokedSnapshot) {
+        setImportSummary(
+          "Не удалось применить " +
+            (source.name || sourceId) +
+            ": у источника нет исходной сетки/снимка точек."
+        );
+        return prev;
+      }
+
+      let sourceGridForApply = source.grid;
+      if (!hasGrid && hasRevokedSnapshot) {
+        const points = source.revokedPoints.filter(
+          (pt) => Number.isFinite(pt?.x) && Number.isFinite(pt?.y) && Number.isFinite(pt?.z)
+        );
+        const xs = [...new Set(points.map((pt) => pt.x))].sort((a, b) => a - b);
+        const ys = [...new Set(points.map((pt) => pt.y))].sort((a, b) => a - b);
+        const map = new Map(points.map((pt) => [`${pt.x}|${pt.y}`, pt.z]));
+        const z = ys.map((y) => xs.map((x) => map.get(`${x}|${y}`) ?? NaN));
+        sourceGridForApply = { xs, ys, z };
+      }
+
+      const nextPoints = transformGridPoints(sourceGridForApply, sourceId, resolvedDraft);
+      const otherPoints = prev.points.filter((pt) => pt.sourceId !== sourceId);
+      const appliedDraft = { ...resolvedDraft };
+
+      setImportSummary(
+        "Применен " +
+          (source.name || sourceId) +
+          ": " +
+          nextPoints.length +
+          " точек, шаг " +
+          resolvedDraft.step +
+          " см, X0=" +
+          resolvedDraft.startX +
+          ", Y0=" +
+          resolvedDraft.startY +
+          (hasGrid ? "." : ". (Восстановлено из снимка точек.)")
+      );
+
+      return {
+        ...prev,
+        points: mergeMeasuredPoints(otherPoints, nextPoints),
+        sources: prev.sources.map((item) =>
+          item.id === sourceId
+            ? {
+                ...item,
+                draftDirty: false,
+                draft: appliedDraft,
+                appliedDraft,
+                revokedPoints: item.revokedPoints,
+              }
+            : item
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+  }, []);
+
+  const handleRevokeImportDraft = useCallback((sourceId) => {
+    setProject((prev) => {
+      const source = prev.sources.find((item) => item.id === sourceId);
+      if (!source) return prev;
+      const pointsToRevoke = prev.points.filter((pt) => pt.sourceId === sourceId);
+      return {
+        ...prev,
+        points: prev.points.filter((pt) => pt.sourceId !== sourceId),
+        sources: prev.sources.map((item) =>
+          item.id === sourceId
+            ? {
+                ...item,
+                draftDirty: true,
+                draft:
+                  item.draft ||
+                  item.appliedDraft ||
+                  inferDraftFromAppliedPoints(
+                    pointsToRevoke,
+                    Math.max(0.1, Number(prev.surface?.gridStepCm) || 5)
+                  ),
+                revokedPoints: pointsToRevoke.map((pt) => ({ ...pt })),
+              }
+            : item
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setImportSummary("Источник отозван: точки удалены из финальной таблицы.");
+  }, []);
+
+  const handleDeleteImportSource = useCallback((sourceId) => {
+    setProject((prev) => {
+      const source = prev.sources.find((item) => item.id === sourceId);
+      if (!source) return prev;
+      return {
+        ...prev,
+        points: prev.points.filter((pt) => pt.sourceId !== sourceId),
+        sources: prev.sources.filter((item) => item.id !== sourceId),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setImportSummary("Источник удален из проекта.");
+  }, []);
+
+  const handleImportCsv = useCallback(async (file) => {
+    setError("");
+    try {
+      const csvText = await file.text();
+      const parsed = parseGridFromCsv(csvText);
+      const sourceId = `src-${Date.now()}`;
+      const defaultDraft = {
+        startX: Math.min(...parsed.xs),
+        startY: Math.min(...parsed.ys),
+        step: getAxisStep(parsed.xs),
+        startCorner: "TL",
+        fillMode: "rows",
+      };
+      const incomingCount = countFiniteGridPoints(parsed);
+
+      setProject((prev) => ({
+        ...prev,
+        sources: [
+          ...prev.sources,
+          {
+            id: sourceId,
+            name: file.name,
+            importedAt: new Date().toISOString(),
+            points: incomingCount,
+            totalPoints: incomingCount,
+            grid: parsed,
+            draft: defaultDraft,
+            draftDirty: true,
+          },
+        ],
+        updatedAt: new Date().toISOString(),
+      }));
+
+      setImportSummary(
+        "Файл " +
+          file.name +
+          ": загружен в черновик (" +
+          incomingCount +
+          " точек). Нажми «Применить» в строке источника."
+      );
+    } catch (e) {
+      setError(String(e?.message ?? e));
+      setImportSummary("Ошибка импорта: " + String(e?.message ?? e));
+    }
+  }, []);
+
+  return {
+    project,
+    setProject,
+    patchProject,
+    grid,
+    error,
+    setError,
+    importSummary,
+    setImportSummary,
+    savedProjects,
+    savedProjectId,
+    setSavedProjectId,
+    refreshSavedProjects,
+    readProjectStore,
+    PROJECT_STORE_KEY,
+    handleNewProject,
+    handleSaveProject,
+    handleOpenProject,
+    handleLoadSavedProject,
+    handleSelectSavedProject,
+    handleDeleteSavedProject,
+    handleSurfaceChange,
+    handleImportCsv,
+    handleUpdateImportDraft,
+    handleApplyImportDraft,
+    handleRevokeImportDraft,
+    handleDeleteImportSource,
+  };
+}
