@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use base64::{engine::general_purpose, Engine as _};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -349,6 +350,129 @@ fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String
     Err(format!("Не удалось запустить Python solver. {}", errors.join(" | ")))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvAnalyzeRequest {
+    inputs: Vec<String>,
+    out_dir: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvAnalyzeFrame {
+    path: String,
+    source: String,
+    index: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvAnalyzeResult {
+    run_id: String,
+    out_dir: String,
+    frames: Vec<CvAnalyzeFrame>,
+}
+
+fn resolve_cv_root_dir() -> Result<PathBuf, String> {
+    let videos_dir = resolve_cv_videos_dir()?;
+    videos_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| "Не удалось определить корневую папку openCV (нет parent у openCV/videos).".to_string())
+}
+
+fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
+    let Ok(candidate) = candidate.canonicalize() else {
+        return false;
+    };
+    let Ok(dir) = dir.canonicalize() else {
+        return false;
+    };
+    candidate.starts_with(dir)
+}
+
+#[tauri::command]
+fn analyze_cv_videos(selected_paths: Vec<String>) -> Result<CvAnalyzeResult, String> {
+    if selected_paths.is_empty() {
+        return Err("Нужно выбрать хотя бы один файл.".to_string());
+    }
+
+    let videos_dir = resolve_cv_videos_dir()?;
+    let cv_root = resolve_cv_root_dir()?;
+
+    // Validate inputs: must be files inside openCV/videos
+    let mut inputs = Vec::<String>::new();
+    for path_str in selected_paths {
+        let path = PathBuf::from(&path_str);
+        if !path.is_file() {
+            return Err(format!("Файл не найден: {}", path_str));
+        }
+        if !is_path_inside_dir(&path, &videos_dir) {
+            return Err(format!("Файл не из openCV/videos: {}", path_str));
+        }
+        inputs.push(path.to_string_lossy().to_string());
+    }
+
+    // Create run folder: openCV/.runs/cv/<run_id>/
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let run_id = format!("cv_{}", now_ms);
+    let out_dir = cv_root.join(".runs").join("cv").join(&run_id);
+    fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку результата: {}", e))?;
+
+    let script_path = resolve_python_script("cv_analyze_selected.py")?;
+    let payload = serde_json::to_string(&CvAnalyzeRequest {
+        inputs,
+        out_dir: out_dir.to_string_lossy().to_string(),
+    })
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script(&script_path, &payload)?;
+    let mut parsed: CvAnalyzeResult = serde_json::from_str(raw.trim()).map_err(|e| {
+        format!(
+            "Не удалось разобрать ответ python: {} | raw={}",
+            e,
+            raw.trim()
+        )
+    })?;
+
+    // Ensure run_id/out_dir are consistent even if script doesn't fill them.
+    parsed.run_id = run_id;
+    parsed.out_dir = out_dir.to_string_lossy().to_string();
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn read_image_data_url(path: &str) -> Result<String, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let p = PathBuf::from(path);
+    if !p.is_file() {
+        return Err("Файл картинки не найден.".to_string());
+    }
+    if !is_path_inside_dir(&p, &cv_root) {
+        return Err("Запрещено читать файлы вне openCV/.".to_string());
+    }
+
+    let ext = p
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => "application/octet-stream",
+    };
+
+    let bytes = fs::read(&p).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
+    let b64 = general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:{};base64,{}", mime, b64))
+}
+
 #[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
@@ -402,6 +526,8 @@ pub fn run() {
             greet,
             list_media_files,
             list_cv_videos,
+            analyze_cv_videos,
+            read_image_data_url,
             compute_supporting_plane,
             compute_optimal_leveling_plane
         ])

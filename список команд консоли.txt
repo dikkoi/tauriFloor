@@ -1,0 +1,5 @@
+Запуск проекта из консоли, внутри папки
+npm run tauri dev
+
+ЗАпуск окружения
+.\.venv\Scripts\Activate.ps1

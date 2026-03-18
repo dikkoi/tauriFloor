@@ -20,12 +20,17 @@ export function CVTab() {
   const [status, setStatus] = useState("Ожидание чтения папки…");
   const [selected, setSelected] = useState(() => new Set());
   const [bulkActive, setBulkActive] = useState(false);
+  const [analyzeBusy, setAnalyzeBusy] = useState(false);
+  const [frames, setFrames] = useState([]);
+  const [activeFrameIdx, setActiveFrameIdx] = useState(0);
+  const [previewSrc, setPreviewSrc] = useState("");
 
   const shellRef = useRef(null);
   const draggingRef = useRef(false);
   const dragModeRef = useRef("add"); // "add" | "remove"
   const bulkActiveRef = useRef(false);
   const pointerSessionRef = useRef(null); // { pointerId, path, startX, startY, didDrag, startWasSelected }
+  const imageCacheRef = useRef(new Map()); // path -> dataUrl
 
   const selectedCount = selected.size;
 
@@ -80,6 +85,68 @@ export function CVTab() {
   const sortedItems = useMemo(() => {
     return [...items].sort((a, b) => String(a?.name ?? "").localeCompare(String(b?.name ?? "")));
   }, [items]);
+
+  const bulkLabel = bulkActive ? "bulk: клики добавляют/убирают" : "клик выбирает один";
+
+  const resolveImage = useCallback(async (path) => {
+    if (!path) return "";
+    const cached = imageCacheRef.current.get(path);
+    if (cached) return cached;
+    const dataUrl = await invoke("read_image_data_url", { path });
+    if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+      imageCacheRef.current.set(path, dataUrl);
+      return dataUrl;
+    }
+    return "";
+  }, []);
+
+  const handleAnalyze = useCallback(async () => {
+    const selectedPaths = Array.from(selected);
+    if (!selectedPaths.length) {
+      setStatus("Нужно выбрать хотя бы один файл для анализа.");
+      return;
+    }
+
+    setAnalyzeBusy(true);
+    setStatus("Запускаю анализ выбранных видео…");
+    setFrames([]);
+    setPreviewSrc("");
+    setActiveFrameIdx(0);
+    imageCacheRef.current = new Map();
+
+    try {
+      const result = await invoke("analyze_cv_videos", { selectedPaths });
+      const normalized = Array.isArray(result?.frames) ? result.frames : [];
+      setFrames(normalized);
+      setStatus(
+        normalized.length
+          ? `Анализ завершён • кадров: ${normalized.length}`
+          : "Анализ завершён, но кадры не были созданы."
+      );
+      setActiveFrameIdx(0);
+    } catch (e) {
+      setFrames([]);
+      setPreviewSrc("");
+      setStatus(`Ошибка анализа: ${String(e?.message ?? e)}`);
+    } finally {
+      setAnalyzeBusy(false);
+    }
+  }, [selected]);
+
+  useEffect(() => {
+    const active = frames?.[activeFrameIdx];
+    const path = active?.path;
+    if (!path) return;
+    let cancelled = false;
+    resolveImage(path)
+      .then((src) => {
+        if (!cancelled) setPreviewSrc(src);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFrameIdx, frames, resolveImage]);
 
   const applySelection = useCallback((path) => {
     if (!path) return;
@@ -170,11 +237,21 @@ export function CVTab() {
           <button type="button" className="actionBtn actionBtn--ghost" onClick={load} disabled={busy}>
             {busy ? "Обновляю…" : "Обновить"}
           </button>
+          <button
+            type="button"
+            className={analyzeBusy ? "actionBtn actionBtn--primary" : "actionBtn"}
+            onClick={handleAnalyze}
+            disabled={analyzeBusy || busy || selectedCount === 0}
+            title={selectedCount === 0 ? "Сначала выдели видео слева" : "Запустить анализ выделенных видео"}
+          >
+            {analyzeBusy ? "Анализ…" : "Анализ"}
+          </button>
         </div>
         <div>
           <div className="cvSubtitle">
             Папка: <span className="cvMono">openCV/videos</span> • {status}
             {selectedCount ? ` • выделено: ${selectedCount}` : ""}
+            {selectedCount ? ` • ${bulkLabel}` : ""}
           </div>
         </div>
       </div>
@@ -214,16 +291,46 @@ export function CVTab() {
         <div className="cvRight">
           <div className="cvPanelTitle">Просмотр</div>
           <div className="cvPreviewFrame" aria-label="Окно предпросмотра">
-            <div className="cvPreviewPlaceholder">
-              Здесь будет вывод изображения/кадра из скрипта обработки.
-            </div>
+            {previewSrc ? (
+              <img className="cvPreviewImg" alt="preview" src={previewSrc} />
+            ) : (
+              <div className="cvPreviewPlaceholder">
+                {analyzeBusy
+                  ? "Идёт анализ… Кадры появятся после обработки."
+                  : "Нажми «Анализ», чтобы получить кадры и увидеть предпросмотр."}
+              </div>
+            )}
           </div>
 
           <div className="cvThumbsTitle">Кадры</div>
           <div className="cvThumbs" aria-label="Лента thumbnail кадров">
-            <div className="cvThumbsPlaceholder">
-              Thumbnail-лента появится здесь и будет заполняться по мере прохождения видео.
-            </div>
+            {frames.length === 0 ? (
+              <div className="cvThumbsPlaceholder">
+                {analyzeBusy ? "Ожидание первых кадров…" : "Кадры появятся здесь после «Анализ»."}
+              </div>
+            ) : (
+              frames.map((frame, idx) => {
+                const active = idx === activeFrameIdx;
+                const framePath = frame?.path;
+                const title = `${frame?.source ?? ""}${frame?.index != null ? ` • #${frame.index}` : ""}`;
+                const cached = framePath ? imageCacheRef.current.get(framePath) : "";
+                return (
+                  <button
+                    key={framePath || `${idx}`}
+                    type="button"
+                    className={active ? "cvThumb cvThumb--active" : "cvThumb"}
+                    onClick={() => setActiveFrameIdx(idx)}
+                    title={title}
+                  >
+                    {cached ? (
+                      <img className="cvThumbImg" alt={title} src={cached} />
+                    ) : (
+                      <div className="cvThumbStub">#{idx + 1}</div>
+                    )}
+                  </button>
+                );
+              })
+            )}
           </div>
         </div>
       </div>

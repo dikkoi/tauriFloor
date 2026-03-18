@@ -142,6 +142,14 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   overflow: hidden;
 }
 
+.cvPreviewImg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #0b1220;
+}
+
 .cvPreviewPlaceholder {
   padding: 14px;
   text-align: center;
@@ -170,6 +178,45 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   align-items: center;
   gap: 8px;
   overflow-x: auto;
+}
+
+.cvThumb {
+  flex: 0 0 auto;
+  width: 104px;
+  height: 72px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.55);
+  background: #ffffff;
+  padding: 0;
+  overflow: hidden;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.cvThumb:hover {
+  border-color: rgba(37, 99, 235, 0.55);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+  transform: translateY(-1px);
+}
+
+.cvThumb--active {
+  border-color: rgba(37, 99, 235, 0.95);
+  box-shadow: 0 10px 26px rgba(37, 99, 235, 0.18);
+}
+
+.cvThumbImg {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cvThumbStub {
+  font-size: 12px;
+  color: #64748b;
+  font-weight: 800;
 }
 
 .cvThumbsPlaceholder {
