@@ -549,7 +549,7 @@ fn analyze_cv_videos(selected_paths: Vec<String>) -> Result<CvAnalyzeResult, Str
     }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
 
-    let _raw_stdout = run_python_script_in_dir(&script_path, &payload, &out_dir)?;
+    let _raw = run_python_script_in_dir(&script_path, &payload, &out_dir)?;
 
     let frames = list_debug_frames(&out_dir)?;
     Ok(CvAnalyzeResult {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 function formatBytes(bytes) {
@@ -26,8 +26,66 @@ export function CVTab() {
   const [previewSrc, setPreviewSrc] = useState("");
   const [previewMode, setPreviewMode] = useState("overlay"); // "overlay" | "mask"
   const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
+  const [previewTransform, dispatchPreviewTransform] = useReducer(
+    (state, action) => {
+      if (action?.type === "reset") return { zoom: 1, pan: { x: 0, y: 0 } };
+      if (action?.type === "panSet") {
+        if (!(state.zoom > 1.00001)) return state;
+        const x = Number(action?.x);
+        const y = Number(action?.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return state;
+        return { ...state, pan: { x, y } };
+      }
+      if (action?.type === "panBy") {
+        if (!(state.zoom > 1.00001)) return state;
+        const dx = Number(action?.dx) || 0;
+        const dy = Number(action?.dy) || 0;
+        if (!dx && !dy) return state;
+        return { ...state, pan: { x: state.pan.x + dx, y: state.pan.y + dy } };
+      }
+      if (action?.type !== "wheel") return state;
+      const { cx, cy, deltaY, fit } = action;
+      if (!fit) return state;
+
+      const dir = deltaY > 0 ? -1 : 1;
+      const factor = dir > 0 ? 1.12 : 1 / 1.12;
+
+      const z = state.zoom;
+      const rawNext = z * factor;
+      const next = Math.min(6, Math.max(1, rawNext));
+      if (next === z) return state;
+
+      const p = state.pan;
+      const S = fit.baseScale * z;
+      const Sp = fit.baseScale * next;
+      const Tx = fit.baseX + p.x;
+      const Ty = fit.baseY + p.y;
+
+      const ux = (cx - Tx) / Math.max(1e-9, S);
+      const uy = (cy - Ty) / Math.max(1e-9, S);
+      const nTx = cx - ux * Sp;
+      const nTy = cy - uy * Sp;
+      const nextPan = next <= 1.00001 ? { x: 0, y: 0 } : { x: nTx - fit.baseX, y: nTy - fit.baseY };
+
+      return { zoom: next, pan: nextPan };
+    },
+    { zoom: 1, pan: { x: 0, y: 0 } }
+  );
+  const [previewFit, setPreviewFit] = useState(() => ({
+    wrapW: 0,
+    wrapH: 0,
+    naturalW: 0,
+    naturalH: 0,
+    baseScale: 1,
+    baseX: 0,
+    baseY: 0,
+  }));
+  const [previewPanning, setPreviewPanning] = useState(false);
 
   const shellRef = useRef(null);
+  const previewFrameRef = useRef(null);
+  const previewImgRef = useRef(null);
+  const previewPanningRef = useRef(null); // { pointerId, startX, startY, startPanX, startPanY }
   const draggingRef = useRef(false);
   const dragModeRef = useRef("add"); // "add" | "remove"
   const bulkActiveRef = useRef(false);
@@ -142,9 +200,9 @@ export function CVTab() {
     setPreviewSrc("");
     setActiveFrameIdx(0);
     setPreviewMode("overlay");
+    dispatchPreviewTransform({ type: "reset" });
     imageCacheRef.current = new Map();
     setThumbVersion((v) => v + 1);
-
     try {
       const result = await invoke("analyze_cv_videos", { selectedPaths });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
@@ -155,6 +213,7 @@ export function CVTab() {
           : "Анализ завершён, но кадры не были созданы."
       );
       setActiveFrameIdx(0);
+      dispatchPreviewTransform({ type: "reset" });
     } catch (e) {
       setFrames([]);
       setPreviewSrc("");
@@ -178,6 +237,94 @@ export function CVTab() {
       cancelled = true;
     };
   }, [activeFrameIdx, frames, previewMode, resolveImage]);
+
+  useEffect(() => {
+    // Reset zoom when changing the actual image
+    dispatchPreviewTransform({ type: "reset" });
+  }, [previewSrc]);
+
+  useEffect(() => {
+    const el = previewFrameRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      const r = el.getBoundingClientRect();
+      setPreviewFit((prev) => ({ ...prev, wrapW: r.width, wrapH: r.height }));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    setPreviewFit((prev) => {
+      const { wrapW, wrapH, naturalW, naturalH } = prev;
+      if (!(wrapW > 0 && wrapH > 0 && naturalW > 0 && naturalH > 0)) return prev;
+      const scale = Math.min(wrapW / naturalW, wrapH / naturalH);
+      const drawW = naturalW * scale;
+      const drawH = naturalH * scale;
+      const baseX = (wrapW - drawW) / 2;
+      const baseY = (wrapH - drawH) / 2;
+      return { ...prev, baseScale: scale, baseX, baseY };
+    });
+  }, [previewFit.wrapW, previewFit.wrapH, previewFit.naturalW, previewFit.naturalH]);
+
+  const handlePreviewWheel = useCallback((e) => {
+    if (!previewSrc) return;
+    const frameEl = previewFrameRef.current;
+    if (!frameEl) return;
+    e.preventDefault();
+
+    const rect = frameEl.getBoundingClientRect();
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+
+    dispatchPreviewTransform({
+      type: "wheel",
+      cx,
+      cy,
+      deltaY: e.deltaY,
+      fit: previewFit,
+    });
+  }, [previewFit, previewSrc]);
+
+  const handlePreviewPointerDown = useCallback(
+    (e) => {
+      if (!previewSrc) return;
+      if (!(previewTransform.zoom > 1.00001)) return;
+      if (e.button !== 0) return;
+      const el = previewFrameRef.current;
+      if (!el) return;
+      e.preventDefault();
+      el.setPointerCapture?.(e.pointerId);
+      previewPanningRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startPanX: previewTransform.pan.x,
+        startPanY: previewTransform.pan.y,
+      };
+      setPreviewPanning(true);
+    },
+    [previewSrc, previewTransform.pan.x, previewTransform.pan.y, previewTransform.zoom]
+  );
+
+  const handlePreviewPointerMove = useCallback((e) => {
+    const session = previewPanningRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    const dx = e.clientX - session.startX;
+    const dy = e.clientY - session.startY;
+    // We want absolute pan relative to start (avoid drift from repeated adds)
+    const nextX = session.startPanX + dx;
+    const nextY = session.startPanY + dy;
+    dispatchPreviewTransform({ type: "panSet", x: nextX, y: nextY });
+  }, []);
+
+  const endPreviewPan = useCallback((e) => {
+    const session = previewPanningRef.current;
+    if (!session || session.pointerId !== e.pointerId) return;
+    previewPanningRef.current = null;
+    setPreviewPanning(false);
+  }, []);
 
   const applySelection = useCallback((path) => {
     if (!path) return;
@@ -340,12 +487,43 @@ export function CVTab() {
               </button>
             </div>
           )}
-          <div className="cvPreviewFrame" aria-label="Окно предпросмотра">
+          <div
+            className="cvPreviewFrame"
+            aria-label="Окно предпросмотра"
+            ref={previewFrameRef}
+            onWheel={handlePreviewWheel}
+            onPointerDown={handlePreviewPointerDown}
+            onPointerMove={handlePreviewPointerMove}
+            onPointerUp={endPreviewPan}
+            onPointerCancel={endPreviewPan}
+            onDoubleClick={() => {
+              dispatchPreviewTransform({ type: "reset" });
+            }}
+            style={{
+              cursor: previewTransform.zoom > 1 ? (previewPanning ? "grabbing" : "grab") : "default",
+            }}
+          >
             {previewSrc ? (
               <img
                 className="cvPreviewImg"
                 alt="preview"
                 src={previewSrc}
+                ref={previewImgRef}
+                style={{
+                  width: previewFit.naturalW ? `${previewFit.naturalW}px` : undefined,
+                  height: previewFit.naturalH ? `${previewFit.naturalH}px` : undefined,
+                  transform: `matrix(${previewFit.baseScale * previewTransform.zoom}, 0, 0, ${previewFit.baseScale * previewTransform.zoom}, ${previewFit.baseX + previewTransform.pan.x}, ${previewFit.baseY + previewTransform.pan.y})`,
+                }}
+                onLoad={(ev) => {
+                  const img = ev.currentTarget;
+                  if (img?.naturalWidth && img?.naturalHeight) {
+                    setPreviewFit((prev) => ({
+                      ...prev,
+                      naturalW: img.naturalWidth,
+                      naturalH: img.naturalHeight,
+                    }));
+                  }
+                }}
               />
             ) : (
               <div className="cvPreviewPlaceholder">
