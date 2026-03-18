@@ -24,6 +24,8 @@ export function CVTab() {
   const [frames, setFrames] = useState([]);
   const [activeFrameIdx, setActiveFrameIdx] = useState(0);
   const [previewSrc, setPreviewSrc] = useState("");
+  const [previewMode, setPreviewMode] = useState("overlay"); // "overlay" | "mask"
+  const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
 
   const shellRef = useRef(null);
   const draggingRef = useRef(false);
@@ -95,10 +97,37 @@ export function CVTab() {
     const dataUrl = await invoke("read_image_data_url", { path });
     if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
       imageCacheRef.current.set(path, dataUrl);
+      setThumbVersion((v) => v + 1);
       return dataUrl;
     }
     return "";
   }, []);
+
+  useEffect(() => {
+    if (!frames?.length) return;
+    const maxPreload = Math.min(18, frames.length);
+    const toPreload = frames
+      .slice(0, maxPreload)
+      .map((f) => f?.debugFramePath)
+      .filter(Boolean);
+    let cancelled = false;
+    (async () => {
+      for (const p of toPreload) {
+        if (cancelled) return;
+        if (!imageCacheRef.current.get(p)) {
+          try {
+            // eslint-disable-next-line no-await-in-loop
+            await resolveImage(p);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [frames, resolveImage]);
 
   const handleAnalyze = useCallback(async () => {
     const selectedPaths = Array.from(selected);
@@ -112,7 +141,9 @@ export function CVTab() {
     setFrames([]);
     setPreviewSrc("");
     setActiveFrameIdx(0);
+    setPreviewMode("overlay");
     imageCacheRef.current = new Map();
+    setThumbVersion((v) => v + 1);
 
     try {
       const result = await invoke("analyze_cv_videos", { selectedPaths });
@@ -135,7 +166,7 @@ export function CVTab() {
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
-    const path = active?.path;
+    const path = previewMode === "mask" ? active?.debugMaskPath : active?.debugFramePath;
     if (!path) return;
     let cancelled = false;
     resolveImage(path)
@@ -146,7 +177,7 @@ export function CVTab() {
     return () => {
       cancelled = true;
     };
-  }, [activeFrameIdx, frames, resolveImage]);
+  }, [activeFrameIdx, frames, previewMode, resolveImage]);
 
   const applySelection = useCallback((path) => {
     if (!path) return;
@@ -290,9 +321,32 @@ export function CVTab() {
 
         <div className="cvRight">
           <div className="cvPanelTitle">Просмотр</div>
+          {frames.length > 0 && (
+            <div className="cvPreviewModes" role="group" aria-label="Режим предпросмотра">
+              <button
+                type="button"
+                className={previewMode === "overlay" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={() => setPreviewMode("overlay")}
+              >
+                Overlay
+              </button>
+              <button
+                type="button"
+                className={previewMode === "mask" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={() => setPreviewMode("mask")}
+                disabled={!frames?.[activeFrameIdx]?.debugMaskPath}
+              >
+                Mask
+              </button>
+            </div>
+          )}
           <div className="cvPreviewFrame" aria-label="Окно предпросмотра">
             {previewSrc ? (
-              <img className="cvPreviewImg" alt="preview" src={previewSrc} />
+              <img
+                className="cvPreviewImg"
+                alt="preview"
+                src={previewSrc}
+              />
             ) : (
               <div className="cvPreviewPlaceholder">
                 {analyzeBusy
@@ -311,8 +365,8 @@ export function CVTab() {
             ) : (
               frames.map((frame, idx) => {
                 const active = idx === activeFrameIdx;
-                const framePath = frame?.path;
-                const title = `${frame?.source ?? ""}${frame?.index != null ? ` • #${frame.index}` : ""}`;
+                const framePath = frame?.debugFramePath;
+                const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
                 const cached = framePath ? imageCacheRef.current.get(framePath) : "";
                 return (
                   <button

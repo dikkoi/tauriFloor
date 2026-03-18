@@ -140,14 +140,29 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   display: grid;
   place-items: center;
   overflow: hidden;
+  position: relative;
 }
 
 .cvPreviewImg {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
   display: block;
   background: #0b1220;
+}
+
+.cvPreviewModes {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cvPreviewModes .miniModeBtn {
+  width: auto;
+  padding: 8px 10px;
+  text-align: center;
 }
 
 .cvPreviewPlaceholder {
