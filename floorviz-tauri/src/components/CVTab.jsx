@@ -121,32 +121,53 @@ export function CVTab() {
         </div>
       </div>
 
-      <div className="cvList" role="listbox" aria-label="Файлы папки openCV/videos">
-        {sortedItems.length === 0 && (
-          <div className="cvEmpty">Файлов нет. Нажми «Обновить», чтобы перечитать папку.</div>
-        )}
+      <div className="cvLayout">
+        <div className="cvLeft">
+          <div className="cvPanelTitle">Файлы</div>
+          <div className="cvList" role="listbox" aria-label="Файлы папки openCV/videos">
+            {sortedItems.length === 0 && (
+              <div className="cvEmpty">Файлов нет. Нажми «Обновить», чтобы перечитать папку.</div>
+            )}
 
-        {sortedItems.map((item) => {
-          const path = item?.path;
-          const active = path && selected.has(path);
-          return (
-            <div
-              key={path || item?.id || item?.name}
-              className={active ? "cvItem cvItem--selected" : "cvItem"}
-              onPointerDown={(e) => handleItemPointerDown(e, item)}
-              onPointerEnter={() => handleItemPointerEnter(item)}
-              role="option"
-              aria-selected={active ? "true" : "false"}
-              title={path || ""}
-            >
-              <div className="cvItemName">{item?.name ?? "—"}</div>
-              <div className="cvItemMeta">
-                {formatBytes(item?.size)}
-                {item?.modified_ms ? ` • ${formatTime(item.modified_ms)}` : ""}
-              </div>
+            {sortedItems.map((item) => {
+              const path = item?.path;
+              const active = path && selected.has(path);
+              return (
+                <div
+                  key={path || item?.id || item?.name}
+                  className={active ? "cvItem cvItem--selected" : "cvItem"}
+                  onPointerDown={(e) => handleItemPointerDown(e, item)}
+                  onPointerEnter={() => handleItemPointerEnter(item)}
+                  role="option"
+                  aria-selected={active ? "true" : "false"}
+                  title={path || ""}
+                >
+                  <div className="cvItemName">{item?.name ?? "—"}</div>
+                  <div className="cvItemMeta">
+                    {formatBytes(item?.size)}
+                    {item?.modified_ms ? ` • ${formatTime(item.modified_ms)}` : ""}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="cvRight">
+          <div className="cvPanelTitle">Просмотр</div>
+          <div className="cvPreviewFrame" aria-label="Окно предпросмотра">
+            <div className="cvPreviewPlaceholder">
+              Здесь будет вывод изображения/кадра из скрипта обработки.
             </div>
-          );
-        })}
+          </div>
+
+          <div className="cvThumbsTitle">Кадры</div>
+          <div className="cvThumbs" aria-label="Лента thumbnail кадров">
+            <div className="cvThumbsPlaceholder">
+              Thumbnail-лента появится здесь и будет заполняться по мере прохождения видео.
+            </div>
+          </div>
+        </div>
       </div>
     </section>
   );
