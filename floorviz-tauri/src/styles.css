@@ -214,6 +214,11 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   background: #dbeafe;
 }
 
+.cvItem--selected:hover {
+  border-color: rgba(37, 99, 235, 0.9);
+  background: #bfdbfe;
+}
+
 .cvItemName {
   font-size: 13px;
   font-weight: 800;
