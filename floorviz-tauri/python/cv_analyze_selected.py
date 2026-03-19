@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import csv
+import json
 import re
 from pathlib import Path
 
@@ -76,6 +77,14 @@ def safe_std(arr):
 def extract_numeric_part(name: str) -> str:
     nums = re.findall(r"\d+", name)
     return nums[-1] if nums else "000"
+
+
+def finite_or_none(value):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if np.isfinite(out) else None
 
 
 # -----------------------------------------------------------------------------
@@ -321,12 +330,14 @@ def analyze_frame(frame_bgr):
     laser_detected = mask_pixels >= MIN_MASK_PIXELS
 
     y_weighted_exg = np.nan
+    y_mask_median = np.nan
     band_px = np.nan
     slope_dy_dx = np.nan
     bbox = (np.nan, np.nan, np.nan, np.nan)
 
     if mask_pixels > 0:
         y_weighted_exg = weighted_y_from_mask(selected_mask, exg)
+        y_mask_median = float(np.median(ys)) if len(ys) else np.nan
         bbox = bbox_from_mask(selected_mask)
         band_px = float(np.percentile(ys, 90) - np.percentile(ys, 10))
         slope_dy_dx = fit_line_slope(selected_mask)
@@ -334,6 +345,7 @@ def analyze_frame(frame_bgr):
     signal_map = get_signal_map("intensity", exg, g, intensity)
     ridge_xs, ridge_ys, ridge_scores = extract_column_ridge(selected_mask, signal_map)
     geom = robust_line_from_points(ridge_xs, ridge_ys, ridge_scores)
+    y_ridge_mean = float(np.mean(ridge_ys)) if len(ridge_ys) else np.nan
 
     return {
         "frame_h": h,
@@ -349,6 +361,8 @@ def analyze_frame(frame_bgr):
         "laser_detected": bool(laser_detected),
         "mask_pixels": mask_pixels,
         "y_weighted_exg": y_weighted_exg,
+        "y_mask_median": y_mask_median,
+        "y_ridge_mean": y_ridge_mean,
         "band_px": band_px,
         "slope_dy_dx": slope_dy_dx,
         "bbox": bbox,
@@ -405,12 +419,26 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short):
         cy = int(round(y_meas))
         cv2.circle(roi, (cx, cy), 6, (255, 0, 255), -1)
 
+    y_ridge_mean = analysis.get("y_ridge_mean", np.nan)
+    if np.isfinite(y_ridge_mean):
+        cx = roi.shape[1] // 2
+        cy = int(round(y_ridge_mean))
+        cv2.circle(roi, (cx, cy), 6, (255, 255, 0), -1)
+
+    y_mask_median = analysis.get("y_mask_median", np.nan)
+    if np.isfinite(y_mask_median):
+        cx = roi.shape[1] // 2
+        cy = int(round(y_mask_median))
+        cv2.circle(roi, (cx, cy), 6, (0, 255, 255), -1)
+
     lines = [
         f"event={event_label}",
         f"status={status_short}",
         f"components={len(components)}",
         f"mask={analysis['mask_pixels']}",
         f"y={analysis['y_weighted_exg']:.1f}" if np.isfinite(analysis["y_weighted_exg"]) else "y=nan",
+        f"y_ridge={analysis['y_ridge_mean']:.1f}" if np.isfinite(analysis.get("y_ridge_mean", np.nan)) else "y_ridge=nan",
+        f"y_med={analysis['y_mask_median']:.1f}" if np.isfinite(analysis.get("y_mask_median", np.nan)) else "y_med=nan",
         f"band={analysis['band_px']:.1f}" if np.isfinite(analysis["band_px"]) else "band=nan",
         f"resid={geom['resid_std']:.2f}" if np.isfinite(geom["resid_std"]) else "resid=nan",
     ]
@@ -476,7 +504,7 @@ def iter_video_files(video_dir: Path):
     return [p for p in sorted(video_dir.iterdir()) if p.is_file() and p.suffix.lower() in VIDEO_EXTS]
 
 
-def process_video(video_path: Path, writer):
+def process_video(video_path: Path, writer, manifest_frames):
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         print(f"Не удалось открыть: {video_path.name}")
@@ -549,17 +577,79 @@ def process_video(video_path: Path, writer):
         metrics["fail_reason"] = fail_reason
 
         debug_name_base = f"{numeric_id}_ev{event_idx:03d}_{'ok' if status == 'OK' else 'bad'}"
+        raw_frame_path = DEBUG_FRAMES_DIR / f"{debug_name_base}_frame_raw.png"
         debug_frame_path = DEBUG_FRAMES_DIR / f"{debug_name_base}_frame_debug.png"
         debug_mask_path = DEBUG_MASKS_DIR / f"{debug_name_base}_frame_mask.png"
 
+        cv2.imwrite(str(raw_frame_path), rep["frame"])
         overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status)
         mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
         cv2.imwrite(str(debug_frame_path), overlay)
         cv2.imwrite(str(debug_mask_path), mask_preview)
 
+        roi_x0 = int(rep["analysis"]["roi_x0"])
+        roi_x1 = int(rep["analysis"]["roi_x1"])
+        y_weighted_exg = finite_or_none(metrics["y_weighted_exg"])
+        y_ridge_mean = finite_or_none(rep["analysis"].get("y_ridge_mean"))
+        y_mask_median = finite_or_none(rep["analysis"].get("y_mask_median"))
+        k = finite_or_none(rep["analysis"]["geom"].get("k"))
+        b = finite_or_none(rep["analysis"]["geom"].get("b"))
+        bbox = rep["analysis"]["bbox"]
+        bbox_x0 = finite_or_none(bbox[0])
+        bbox_y0 = finite_or_none(bbox[1])
+        bbox_x1 = finite_or_none(bbox[2])
+        bbox_y1 = finite_or_none(bbox[3])
+
+        metrics["label"] = debug_name_base
+        metrics["raw_frame_path"] = str(raw_frame_path).replace("\\", "/")
         metrics["debug_frame_path"] = str(debug_frame_path).replace("\\", "/")
         metrics["debug_mask_path"] = str(debug_mask_path).replace("\\", "/")
+        metrics["roi_x0"] = roi_x0
+        metrics["roi_x1"] = roi_x1
+        metrics["y_weighted_exg"] = y_weighted_exg
+        metrics["y_ridge_mean"] = y_ridge_mean
+        metrics["y_mask_median"] = y_mask_median
+        metrics["line_k"] = k
+        metrics["line_b"] = b
+        line_center_x = None
+        line_center_y = None
+        if k is not None and b is not None:
+            # k,b are fitted inside ROI coordinates (x in [0..roi_w)), convert to full-frame line equation:
+            # y = k*(x-roi_x0)+b => y = k*x + (b - k*roi_x0)
+            b_full = float(b) - float(k) * float(roi_x0)
+            x_center = 0.5 * (float(roi_x0) + float(roi_x1))
+            y_center = float(k) * x_center + b_full
+            line_center_x = finite_or_none(x_center)
+            line_center_y = finite_or_none(y_center)
+        metrics["line_center_x"] = line_center_x
+        metrics["line_center_y"] = line_center_y
+        metrics["bbox_x0"] = bbox_x0
+        metrics["bbox_y0"] = bbox_y0
+        metrics["bbox_x1"] = bbox_x1
+        metrics["bbox_y1"] = bbox_y1
         writer.writerow(metrics)
+
+        manifest_frames.append(
+            {
+                "label": debug_name_base,
+                "rawFramePath": metrics["raw_frame_path"],
+                "debugFramePath": metrics["debug_frame_path"],
+                "debugMaskPath": metrics["debug_mask_path"],
+                "roiX0": roi_x0,
+                "roiX1": roi_x1,
+                "yWeightedExg": y_weighted_exg,
+                "yRidgeMean": y_ridge_mean,
+                "yMaskMedian": y_mask_median,
+                "lineK": k,
+                "lineB": b,
+                "lineCenterX": line_center_x,
+                "lineCenterY": line_center_y,
+                "bboxX0": bbox_x0,
+                "bboxY0": bbox_y0,
+                "bboxX1": bbox_x1,
+                "bboxY1": bbox_y1,
+            }
+        )
 
     while True:
         ret, frame = cap.read()
@@ -648,20 +738,39 @@ def main():
         "laser_y_std_px",
         "laser_band_mean_px",
         "mask_pixels_mean",
+        "label",
+        "raw_frame_path",
         "debug_frame_path",
         "debug_mask_path",
+        "roi_x0",
+        "roi_x1",
+        "y_ridge_mean",
+        "y_mask_median",
+        "line_k",
+        "line_b",
+        "line_center_x",
+        "line_center_y",
+        "bbox_x0",
+        "bbox_y0",
+        "bbox_x1",
+        "bbox_y1",
     ]
 
+    manifest_frames = []
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
 
         for video_path in video_files:
-            process_video(video_path, writer)
+            process_video(video_path, writer, manifest_frames)
             print(f"Готово: {video_path.name}")
+
+    with open("analysis_manifest.json", "w", encoding="utf-8") as mf:
+        json.dump({"frames": manifest_frames}, mf, ensure_ascii=False, indent=2)
 
     print("\nСохранено:")
     print(f"  CSV: {OUTPUT_CSV}")
+    print("  Manifest: analysis_manifest.json")
     print(f"  Debug frames: {DEBUG_FRAMES_DIR}")
     print(f"  Debug masks: {DEBUG_MASKS_DIR}")
 

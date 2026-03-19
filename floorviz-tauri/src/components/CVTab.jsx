@@ -14,6 +14,13 @@ function formatTime(ms) {
   return new Date(ms).toLocaleString();
 }
 
+function formatMetric(value, digits = 3) {
+  if (value === null || value === undefined || value === "") return "—";
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return Number.isInteger(n) ? String(n) : n.toFixed(digits);
+}
+
 export function CVTab() {
   const [items, setItems] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -24,7 +31,7 @@ export function CVTab() {
   const [frames, setFrames] = useState([]);
   const [activeFrameIdx, setActiveFrameIdx] = useState(0);
   const [previewSrc, setPreviewSrc] = useState("");
-  const [previewMode, setPreviewMode] = useState("overlay"); // "overlay" | "mask"
+  const [previewMode, setPreviewMode] = useState("raw"); // "raw" | "overlay" | "mask"
   const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
   const [previewTransform, dispatchPreviewTransform] = useReducer(
     (state, action) => {
@@ -81,6 +88,19 @@ export function CVTab() {
     baseY: 0,
   }));
   const [previewPanning, setPreviewPanning] = useState(false);
+  const [svgOverlayOn, setSvgOverlayOn] = useState(false);
+  const [svgLayers, setSvgLayers] = useState(() => ({
+    roi: true,
+    bbox: true,
+    line: true,
+    lineCenter: true,
+    yWeighted: true,
+    yRidgeMean: true,
+    yMaskMedian: true,
+    manualCenter: true,
+  }));
+  const [manualCenters, setManualCenters] = useState(() => ({})); // key -> {x,y}
+  const [ctrlHover, setCtrlHover] = useState(null); // {cx,cy,x,y}
 
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
@@ -93,6 +113,132 @@ export function CVTab() {
   const imageCacheRef = useRef(new Map()); // path -> dataUrl
 
   const selectedCount = selected.size;
+  const activeFrame = frames?.[activeFrameIdx] ?? null;
+  const activeFrameKey = activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
+  const manualCenter = manualCenters?.[activeFrameKey] ?? null;
+
+  const getImageCoordsFromPointer = useCallback(
+    (e) => {
+      const frameEl = previewFrameRef.current;
+      if (!frameEl) return null;
+      const W = Number(previewFit?.naturalW);
+      const H = Number(previewFit?.naturalH);
+      if (!(W > 0 && H > 0)) return null;
+
+      const rect = frameEl.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+
+      const s = (previewFit.baseScale || 1) * (previewTransform.zoom || 1);
+      const tx = (previewFit.baseX || 0) + (previewTransform.pan?.x || 0);
+      const ty = (previewFit.baseY || 0) + (previewTransform.pan?.y || 0);
+      if (!(s > 1e-9)) return null;
+
+      const x = (cx - tx) / s;
+      const y = (cy - ty) / s;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+
+      return {
+        cx,
+        cy,
+        x: Math.max(0, Math.min(W, x)),
+        y: Math.max(0, Math.min(H, y)),
+      };
+    },
+    [previewFit, previewTransform.pan?.x, previewTransform.pan?.y, previewTransform.zoom]
+  );
+
+  const overlaySvg = useMemo(() => {
+    if (!svgOverlayOn) return null;
+    if (!previewFit?.naturalW || !previewFit?.naturalH) return null;
+    if (!activeFrame) return null;
+    if (!(previewMode === "raw" || previewMode === "overlay")) return null; // only meaningful on raw-ish views
+
+    const W = Number(previewFit.naturalW);
+    const H = Number(previewFit.naturalH);
+    if (!(W > 0 && H > 0)) return null;
+
+    const roiX0 = Number(activeFrame?.roiX0);
+    const roiX1 = Number(activeFrame?.roiX1);
+    const hasRoi = Number.isFinite(roiX0) && Number.isFinite(roiX1) && roiX1 > roiX0;
+    const roiW = hasRoi ? roiX1 - roiX0 : 0;
+
+    const bboxX0 = Number(activeFrame?.bboxX0);
+    const bboxY0 = Number(activeFrame?.bboxY0);
+    const bboxX1 = Number(activeFrame?.bboxX1);
+    const bboxY1 = Number(activeFrame?.bboxY1);
+    const hasBbox =
+      hasRoi && [bboxX0, bboxY0, bboxX1, bboxY1].every((v) => Number.isFinite(v)) && bboxX1 >= bboxX0 && bboxY1 >= bboxY0;
+
+    const k = Number(activeFrame?.lineK);
+    const b = Number(activeFrame?.lineB);
+    const hasLine = hasRoi && Number.isFinite(k) && Number.isFinite(b) && roiW > 1;
+
+    const y = Number(activeFrame?.yWeightedExg);
+    const hasY = hasRoi && Number.isFinite(y) && roiW > 0;
+
+    const yRidgeMean = Number(activeFrame?.yRidgeMean);
+    const hasYRidgeMean = hasRoi && Number.isFinite(yRidgeMean) && roiW > 0;
+
+    const yMaskMedian = Number(activeFrame?.yMaskMedian);
+    const hasYMaskMedian = hasRoi && Number.isFinite(yMaskMedian) && roiW > 0;
+
+    const lineX0 = roiX0;
+    const lineX1 = roiX1 - 1;
+    const lineY0 = hasLine ? k * 0 + b : 0;
+    const lineY1 = hasLine ? k * (roiW - 1) + b : 0;
+
+    const yCx = hasY ? roiX0 + roiW / 2 : 0;
+    const yCy = hasY ? y : 0;
+
+    const yRidgeCx = hasYRidgeMean ? roiX0 + roiW / 2 : 0;
+    const yRidgeCy = hasYRidgeMean ? yRidgeMean : 0;
+
+    const yMedCx = hasYMaskMedian ? roiX0 + roiW / 2 : 0;
+    const yMedCy = hasYMaskMedian ? yMaskMedian : 0;
+
+    const mcx = manualCenter?.x;
+    const mcy = manualCenter?.y;
+    const hasManualCenter = Number.isFinite(mcx) && Number.isFinite(mcy);
+
+    const lineCenterX = Number(activeFrame?.lineCenterX);
+    const lineCenterY = Number(activeFrame?.lineCenterY);
+    const hasLineCenter = Number.isFinite(lineCenterX) && Number.isFinite(lineCenterY);
+
+    return (
+      <svg className="cvPreviewSvg" viewBox={`0 0 ${W} ${H}`} width={W} height={H} aria-hidden="true">
+        {svgLayers.roi && hasRoi && (
+          <rect x={roiX0} y={0} width={roiW} height={H} fill="none" stroke="rgba(37,99,235,0.95)" strokeWidth="2" />
+        )}
+        {svgLayers.bbox && hasBbox && (
+          <rect
+            x={roiX0 + bboxX0}
+            y={bboxY0}
+            width={Math.max(0, bboxX1 - bboxX0)}
+            height={Math.max(0, bboxY1 - bboxY0)}
+            fill="none"
+            stroke="rgba(234,179,8,0.95)"
+            strokeWidth="2"
+          />
+        )}
+        {svgLayers.line && hasLine && (
+          <line
+            x1={lineX0}
+            y1={lineY0}
+            x2={lineX1}
+            y2={lineY1}
+            stroke="rgba(239,68,68,0.95)"
+            strokeWidth="2"
+          />
+        )}
+        {svgLayers.lineCenter && hasLineCenter && <circle cx={lineCenterX} cy={lineCenterY} r="6" fill="rgba(14,165,233,0.95)" />}
+        {svgLayers.yWeighted && hasY && <circle cx={yCx} cy={yCy} r="5" fill="rgba(217,70,239,0.95)" />}
+        {svgLayers.yRidgeMean && hasYRidgeMean && <circle cx={yRidgeCx} cy={yRidgeCy} r="5" fill="rgba(34,211,238,0.95)" />}
+        {svgLayers.yMaskMedian && hasYMaskMedian && <circle cx={yMedCx} cy={yMedCy} r="5" fill="rgba(34,197,94,0.95)" />}
+        {svgLayers.manualCenter && hasManualCenter && <circle cx={mcx} cy={mcy} r="6" fill="rgba(249,115,22,0.95)" />}
+      </svg>
+    );
+  }, [activeFrame, manualCenter, previewFit.naturalH, previewFit.naturalW, previewMode, svgLayers, svgOverlayOn]);
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -152,13 +298,17 @@ export function CVTab() {
     if (!path) return "";
     const cached = imageCacheRef.current.get(path);
     if (cached) return cached;
-    const dataUrl = await invoke("read_image_data_url", { path });
-    if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
-      imageCacheRef.current.set(path, dataUrl);
-      setThumbVersion((v) => v + 1);
-      return dataUrl;
+    try {
+      const dataUrl = await invoke("read_image_data_url", { path });
+      if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+        imageCacheRef.current.set(path, dataUrl);
+        setThumbVersion((v) => v + 1);
+        return dataUrl;
+      }
+      return "";
+    } catch (e) {
+      throw e;
     }
-    return "";
   }, []);
 
   useEffect(() => {
@@ -166,7 +316,7 @@ export function CVTab() {
     const maxPreload = Math.min(18, frames.length);
     const toPreload = frames
       .slice(0, maxPreload)
-      .map((f) => f?.debugFramePath)
+      .map((f) => f?.rawFramePath || f?.debugFramePath)
       .filter(Boolean);
     let cancelled = false;
     (async () => {
@@ -199,7 +349,7 @@ export function CVTab() {
     setFrames([]);
     setPreviewSrc("");
     setActiveFrameIdx(0);
-    setPreviewMode("overlay");
+    setPreviewMode("raw");
     dispatchPreviewTransform({ type: "reset" });
     imageCacheRef.current = new Map();
     setThumbVersion((v) => v + 1);
@@ -225,7 +375,10 @@ export function CVTab() {
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
-    const path = previewMode === "mask" ? active?.debugMaskPath : active?.debugFramePath;
+    let path = "";
+    if (previewMode === "raw") path = active?.rawFramePath || active?.debugFramePath;
+    else if (previewMode === "mask") path = active?.debugMaskPath || active?.debugFramePath;
+    else path = active?.debugFramePath || active?.rawFramePath;
     if (!path) return;
     let cancelled = false;
     resolveImage(path)
@@ -242,6 +395,10 @@ export function CVTab() {
     // Reset zoom when changing the actual image
     dispatchPreviewTransform({ type: "reset" });
   }, [previewSrc]);
+
+  useEffect(() => {
+    setSvgOverlayOn(false);
+  }, [activeFrameIdx, previewMode]);
 
   useEffect(() => {
     const el = previewFrameRef.current;
@@ -289,8 +446,20 @@ export function CVTab() {
   const handlePreviewPointerDown = useCallback(
     (e) => {
       if (!previewSrc) return;
-      if (!(previewTransform.zoom > 1.00001)) return;
       if (e.button !== 0) return;
+
+      if (e.ctrlKey) {
+        const coords = getImageCoordsFromPointer(e);
+        if (!coords) return;
+        e.preventDefault();
+        setManualCenters((prev) => ({
+          ...prev,
+          [activeFrameKey]: { x: coords.x, y: coords.y },
+        }));
+        return;
+      }
+
+      if (!(previewTransform.zoom > 1.00001)) return;
       const el = previewFrameRef.current;
       if (!el) return;
       e.preventDefault();
@@ -304,10 +473,20 @@ export function CVTab() {
       };
       setPreviewPanning(true);
     },
-    [previewSrc, previewTransform.pan.x, previewTransform.pan.y, previewTransform.zoom]
+    [activeFrameKey, getImageCoordsFromPointer, previewSrc, previewTransform.pan.x, previewTransform.pan.y, previewTransform.zoom]
   );
 
-  const handlePreviewPointerMove = useCallback((e) => {
+  const handlePreviewPointerMove = useCallback(
+    (e) => {
+      if (e.ctrlKey && previewSrc) {
+        const coords = getImageCoordsFromPointer(e);
+        if (coords) {
+          setCtrlHover(coords);
+        }
+      } else if (ctrlHover) {
+        setCtrlHover(null);
+      }
+
     const session = previewPanningRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
     e.preventDefault();
@@ -317,7 +496,9 @@ export function CVTab() {
     const nextX = session.startPanX + dx;
     const nextY = session.startPanY + dy;
     dispatchPreviewTransform({ type: "panSet", x: nextX, y: nextY });
-  }, []);
+    },
+    [ctrlHover, getImageCoordsFromPointer, previewSrc]
+  );
 
   const endPreviewPan = useCallback((e) => {
     const session = previewPanningRef.current;
@@ -472,8 +653,17 @@ export function CVTab() {
             <div className="cvPreviewModes" role="group" aria-label="Режим предпросмотра">
               <button
                 type="button"
+                className={previewMode === "raw" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={() => setPreviewMode("raw")}
+                disabled={!activeFrame?.rawFramePath && !activeFrame?.debugFramePath}
+              >
+                Raw
+              </button>
+              <button
+                type="button"
                 className={previewMode === "overlay" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
                 onClick={() => setPreviewMode("overlay")}
+                disabled={!activeFrame?.debugFramePath && !activeFrame?.rawFramePath}
               >
                 Overlay
               </button>
@@ -481,57 +671,230 @@ export function CVTab() {
                 type="button"
                 className={previewMode === "mask" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
                 onClick={() => setPreviewMode("mask")}
-                disabled={!frames?.[activeFrameIdx]?.debugMaskPath}
+                disabled={!activeFrame?.debugMaskPath}
               >
                 Mask
               </button>
             </div>
           )}
-          <div
-            className="cvPreviewFrame"
-            aria-label="Окно предпросмотра"
-            ref={previewFrameRef}
-            onWheel={handlePreviewWheel}
-            onPointerDown={handlePreviewPointerDown}
-            onPointerMove={handlePreviewPointerMove}
-            onPointerUp={endPreviewPan}
-            onPointerCancel={endPreviewPan}
-            onDoubleClick={() => {
-              dispatchPreviewTransform({ type: "reset" });
-            }}
-            style={{
-              cursor: previewTransform.zoom > 1 ? (previewPanning ? "grabbing" : "grab") : "default",
-            }}
-          >
-            {previewSrc ? (
-              <img
-                className="cvPreviewImg"
-                alt="preview"
-                src={previewSrc}
-                ref={previewImgRef}
-                style={{
-                  width: previewFit.naturalW ? `${previewFit.naturalW}px` : undefined,
-                  height: previewFit.naturalH ? `${previewFit.naturalH}px` : undefined,
-                  transform: `matrix(${previewFit.baseScale * previewTransform.zoom}, 0, 0, ${previewFit.baseScale * previewTransform.zoom}, ${previewFit.baseX + previewTransform.pan.x}, ${previewFit.baseY + previewTransform.pan.y})`,
-                }}
-                onLoad={(ev) => {
-                  const img = ev.currentTarget;
-                  if (img?.naturalWidth && img?.naturalHeight) {
-                    setPreviewFit((prev) => ({
-                      ...prev,
-                      naturalW: img.naturalWidth,
-                      naturalH: img.naturalHeight,
-                    }));
-                  }
-                }}
-              />
-            ) : (
-              <div className="cvPreviewPlaceholder">
-                {analyzeBusy
-                  ? "Идёт анализ… Кадры появятся после обработки."
-                  : "Нажми «Анализ», чтобы получить кадры и увидеть предпросмотр."}
+          <div className="cvPreviewRow">
+            <div
+              className="cvPreviewFrame"
+              aria-label="Окно предпросмотра"
+              ref={previewFrameRef}
+              onWheel={handlePreviewWheel}
+              onPointerDown={handlePreviewPointerDown}
+              onPointerMove={handlePreviewPointerMove}
+              onPointerUp={endPreviewPan}
+              onPointerCancel={endPreviewPan}
+              onPointerLeave={() => setCtrlHover(null)}
+              onDoubleClick={() => {
+                dispatchPreviewTransform({ type: "reset" });
+              }}
+              style={{
+                cursor: ctrlHover ? "default" : previewTransform.zoom > 1 ? (previewPanning ? "grabbing" : "grab") : "default",
+              }}
+            >
+              {previewSrc ? (
+                <>
+                  <img
+                    className="cvPreviewImg"
+                    alt="preview"
+                    src={previewSrc}
+                    ref={previewImgRef}
+                    style={{
+                      width: previewFit.naturalW ? `${previewFit.naturalW}px` : undefined,
+                      height: previewFit.naturalH ? `${previewFit.naturalH}px` : undefined,
+                      transform: `matrix(${previewFit.baseScale * previewTransform.zoom}, 0, 0, ${previewFit.baseScale * previewTransform.zoom}, ${previewFit.baseX + previewTransform.pan.x}, ${previewFit.baseY + previewTransform.pan.y})`,
+                    }}
+                    onLoad={(ev) => {
+                      const img = ev.currentTarget;
+                      if (img?.naturalWidth && img?.naturalHeight) {
+                        setPreviewFit((prev) => ({
+                          ...prev,
+                          naturalW: img.naturalWidth,
+                          naturalH: img.naturalHeight,
+                        }));
+                      }
+                    }}
+                  />
+                  {overlaySvg && (
+                    <div
+                      className="cvPreviewSvgWrap"
+                      style={{
+                        transform: `matrix(${previewFit.baseScale * previewTransform.zoom}, 0, 0, ${previewFit.baseScale * previewTransform.zoom}, ${previewFit.baseX + previewTransform.pan.x}, ${previewFit.baseY + previewTransform.pan.y})`,
+                      }}
+                    >
+                      {overlaySvg}
+                    </div>
+                  )}
+                  {ctrlHover && (
+                    <div className="cvCursorReadout" style={{ left: ctrlHover.cx + 12, top: ctrlHover.cy - 10 }}>
+                      y={formatMetric(ctrlHover.y, 1)} x={formatMetric(ctrlHover.x, 1)}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="cvPreviewPlaceholder">
+                  {analyzeBusy
+                    ? "Идёт анализ… Кадры появятся после обработки."
+                    : "Нажми «Анализ», чтобы получить кадры и увидеть предпросмотр."}
+                </div>
+              )}
+            </div>
+            <div className="cvFrameMeta" aria-label="Метрики кадра">
+              <div className="cvFrameMetaTitleRow">
+                <div className="cvFrameMetaTitle">Данные кадра</div>
+                <button
+                  type="button"
+                  className={svgOverlayOn ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                  disabled={!activeFrame || !previewSrc || !(previewMode === "raw" || previewMode === "overlay")}
+                  onClick={() => {
+                    setSvgOverlayOn((v) => {
+                      const next = !v;
+                      return next;
+                    });
+                  }}
+                  title="SVG overlay поверх Raw"
+                >
+                  SVG
+                </button>
               </div>
-            )}
+              <div className="cvFrameToggles" aria-label="Слои SVG overlay">
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.roi}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, roi: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span>ROI</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.bbox}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, bbox: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span>bbox</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.line}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, line: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span>line</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.lineCenter}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, lineCenter: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span className="cvLegendDot cvLegendDot--lc" /> <span>line center</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.yWeighted}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, yWeighted: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span className="cvLegendDot cvLegendDot--w" /> <span>weighted</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.yRidgeMean}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, yRidgeMean: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span className="cvLegendDot cvLegendDot--r" /> <span>ridge mean</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.yMaskMedian}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, yMaskMedian: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span className="cvLegendDot cvLegendDot--m" /> <span>mask median</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={!!svgLayers.manualCenter}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, manualCenter: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span className="cvLegendDot cvLegendDot--mc" /> <span>manual</span>
+                </label>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">ROI x0</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX0, 0)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">ROI x1</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX1, 0)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">y_weighted_exg</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yWeightedExg, 3)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">y_ridge_mean</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yRidgeMean, 3)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">y_mask_median</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yMaskMedian, 3)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">manual center</span>
+                <span className="cvFrameMetaVal">
+                  {manualCenter ? `y=${formatMetric(manualCenter.y, 1)} x=${formatMetric(manualCenter.x, 1)}` : "—"}
+                </span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">k (line)</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineK, 6)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">b (line)</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineB, 6)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">line center</span>
+                <span className="cvFrameMetaVal">
+                  {activeFrame?.lineCenterX !== null &&
+                  activeFrame?.lineCenterX !== undefined &&
+                  activeFrame?.lineCenterY !== null &&
+                  activeFrame?.lineCenterY !== undefined
+                    ? `y=${formatMetric(activeFrame?.lineCenterY, 1)} x=${formatMetric(activeFrame?.lineCenterX, 1)}`
+                    : "—"}
+                </span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">bbox</span>
+                <span className="cvFrameMetaVal">
+                  {activeFrame?.bboxX0 !== null &&
+                  activeFrame?.bboxX0 !== undefined &&
+                  activeFrame?.bboxY0 !== null &&
+                  activeFrame?.bboxY0 !== undefined &&
+                  activeFrame?.bboxX1 !== null &&
+                  activeFrame?.bboxX1 !== undefined &&
+                  activeFrame?.bboxY1 !== null &&
+                  activeFrame?.bboxY1 !== undefined
+                    ? `${formatMetric(activeFrame?.bboxX0, 1)}, ${formatMetric(activeFrame?.bboxY0, 1)}; ${formatMetric(activeFrame?.bboxX1, 1)}, ${formatMetric(activeFrame?.bboxY1, 1)}`
+                    : "—"}
+                </span>
+              </div>
+            </div>
           </div>
 
           <div className="cvThumbsTitle">Кадры</div>
@@ -543,7 +906,7 @@ export function CVTab() {
             ) : (
               frames.map((frame, idx) => {
                 const active = idx === activeFrameIdx;
-                const framePath = frame?.debugFramePath;
+                const framePath = frame?.rawFramePath || frame?.debugFramePath;
                 const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
                 const cached = framePath ? imageCacheRef.current.get(framePath) : "";
                 return (

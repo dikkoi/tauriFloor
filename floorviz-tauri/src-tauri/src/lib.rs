@@ -353,9 +353,43 @@ fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CvAnalyzeFrame {
+    #[serde(default)]
+    raw_frame_path: String,
     debug_frame_path: String,
     debug_mask_path: String,
     label: String,
+    #[serde(default)]
+    roi_x0: Option<i64>,
+    #[serde(default)]
+    roi_x1: Option<i64>,
+    #[serde(default)]
+    y_weighted_exg: Option<f64>,
+    #[serde(default)]
+    y_ridge_mean: Option<f64>,
+    #[serde(default)]
+    y_mask_median: Option<f64>,
+    #[serde(default)]
+    line_k: Option<f64>,
+    #[serde(default)]
+    line_b: Option<f64>,
+    #[serde(default)]
+    line_center_x: Option<f64>,
+    #[serde(default)]
+    line_center_y: Option<f64>,
+    #[serde(default)]
+    bbox_x0: Option<f64>,
+    #[serde(default)]
+    bbox_y0: Option<f64>,
+    #[serde(default)]
+    bbox_x1: Option<f64>,
+    #[serde(default)]
+    bbox_y1: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct CvAnalyzeManifest {
+    #[serde(default)]
+    frames: Vec<CvAnalyzeFrame>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -457,6 +491,38 @@ fn try_link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
+    let manifest_path = out_dir.join("analysis_manifest.json");
+    if manifest_path.is_file() {
+        let raw =
+            fs::read_to_string(&manifest_path).map_err(|e| format!("Не удалось прочитать manifest: {}", e))?;
+        let parsed: CvAnalyzeManifest =
+            serde_json::from_str(&raw).map_err(|e| format!("Не удалось разобрать manifest: {}", e))?;
+        if !parsed.frames.is_empty() {
+            let absolutize = |p: &str| -> String {
+                if p.is_empty() {
+                    return String::new();
+                }
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    return p.to_string();
+                }
+                out_dir.join(pb).to_string_lossy().to_string()
+            };
+
+            let mut frames = parsed.frames;
+            for f in &mut frames {
+                f.raw_frame_path = absolutize(&f.raw_frame_path);
+                f.debug_frame_path = absolutize(&f.debug_frame_path);
+                f.debug_mask_path = absolutize(&f.debug_mask_path);
+            }
+            let frames = frames
+                .into_iter()
+                .filter(|f| !f.debug_frame_path.is_empty())
+                .collect::<Vec<_>>();
+            return Ok(frames);
+        }
+    }
+
     let frames_dir = out_dir.join("debug_frames_fixed").join("frames");
     let masks_dir = out_dir.join("debug_frames_fixed").join("masks");
     if !frames_dir.is_dir() {
@@ -485,12 +551,32 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             .strip_suffix("_frame_debug.png")
             .unwrap_or(&file_name)
             .to_string();
+        let raw_name = file_name.replace("_frame_debug.png", "_frame_raw.png");
+        let raw_path = frames_dir.join(raw_name);
         let mask_name = file_name.replace("_frame_debug.png", "_frame_mask.png");
         let mask_path = masks_dir.join(mask_name);
         frames.push(CvAnalyzeFrame {
+            raw_frame_path: if raw_path.is_file() {
+                raw_path.to_string_lossy().to_string()
+            } else {
+                String::new()
+            },
             debug_frame_path: p.to_string_lossy().to_string(),
             debug_mask_path: mask_path.to_string_lossy().to_string(),
             label,
+            roi_x0: None,
+            roi_x1: None,
+            y_weighted_exg: None,
+            y_ridge_mean: None,
+            y_mask_median: None,
+            line_k: None,
+            line_b: None,
+            line_center_x: None,
+            line_center_y: None,
+            bbox_x0: None,
+            bbox_y0: None,
+            bbox_x1: None,
+            bbox_y1: None,
         });
     }
     Ok(frames)
