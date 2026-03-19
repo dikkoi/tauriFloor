@@ -288,6 +288,7 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 .cvLegendDot--w { background: rgba(217, 70, 239, 0.95); }
 .cvLegendDot--r { background: rgba(34, 211, 238, 0.95); }
 .cvLegendDot--m { background: rgba(34, 197, 94, 0.95); }
+.cvLegendDot--g { background: rgba(59, 130, 246, 0.95); }
 .cvLegendDot--mc { background: rgba(249, 115, 22, 0.95); }
 .cvLegendDot--lc { background: rgba(14, 165, 233, 0.95); }
 

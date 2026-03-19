@@ -369,6 +369,8 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     y_mask_median: Option<f64>,
     #[serde(default)]
+    y_gauss_subpixel: Option<f64>,
+    #[serde(default)]
     line_k: Option<f64>,
     #[serde(default)]
     line_b: Option<f64>,
@@ -569,6 +571,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             y_weighted_exg: None,
             y_ridge_mean: None,
             y_mask_median: None,
+            y_gauss_subpixel: None,
             line_k: None,
             line_b: None,
             line_center_x: None,

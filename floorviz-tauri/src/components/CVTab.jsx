@@ -97,6 +97,7 @@ export function CVTab() {
     yWeighted: true,
     yRidgeMean: true,
     yMaskMedian: true,
+    yGauss: true,
     manualCenter: true,
   }));
   const [manualCenters, setManualCenters] = useState(() => ({})); // key -> {x,y}
@@ -182,6 +183,8 @@ export function CVTab() {
 
     const yMaskMedian = Number(activeFrame?.yMaskMedian);
     const hasYMaskMedian = hasRoi && Number.isFinite(yMaskMedian) && roiW > 0;
+    const yGauss = Number(activeFrame?.yGaussSubpixel);
+    const hasYGauss = hasRoi && Number.isFinite(yGauss) && roiW > 0;
 
     const lineX0 = roiX0;
     const lineX1 = roiX1 - 1;
@@ -196,6 +199,8 @@ export function CVTab() {
 
     const yMedCx = hasYMaskMedian ? roiX0 + roiW / 2 : 0;
     const yMedCy = hasYMaskMedian ? yMaskMedian : 0;
+    const yGaussCx = hasYGauss ? roiX0 + roiW / 2 : 0;
+    const yGaussCy = hasYGauss ? yGauss : 0;
 
     const mcx = manualCenter?.x;
     const mcy = manualCenter?.y;
@@ -235,6 +240,7 @@ export function CVTab() {
         {svgLayers.yWeighted && hasY && <circle cx={yCx} cy={yCy} r="5" fill="rgba(217,70,239,0.95)" />}
         {svgLayers.yRidgeMean && hasYRidgeMean && <circle cx={yRidgeCx} cy={yRidgeCy} r="5" fill="rgba(34,211,238,0.95)" />}
         {svgLayers.yMaskMedian && hasYMaskMedian && <circle cx={yMedCx} cy={yMedCy} r="5" fill="rgba(34,197,94,0.95)" />}
+        {svgLayers.yGauss && hasYGauss && <circle cx={yGaussCx} cy={yGaussCy} r="5" fill="rgba(59,130,246,0.95)" />}
         {svgLayers.manualCenter && hasManualCenter && <circle cx={mcx} cy={mcy} r="6" fill="rgba(249,115,22,0.95)" />}
       </svg>
     );
@@ -827,6 +833,15 @@ export function CVTab() {
                 <label className="cvToggle">
                   <input
                     type="checkbox"
+                    checked={!!svgLayers.yGauss}
+                    onChange={(e) => setSvgLayers((p) => ({ ...p, yGauss: e.target.checked }))}
+                    disabled={!svgOverlayOn}
+                  />
+                  <span className="cvLegendDot cvLegendDot--g" /> <span>gauss</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
                     checked={!!svgLayers.manualCenter}
                     onChange={(e) => setSvgLayers((p) => ({ ...p, manualCenter: e.target.checked }))}
                     disabled={!svgOverlayOn}
@@ -853,6 +868,10 @@ export function CVTab() {
               <div className="cvFrameMetaRow">
                 <span className="cvFrameMetaKey">y_mask_median</span>
                 <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yMaskMedian, 3)}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">y_gauss_subpixel</span>
+                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yGaussSubpixel, 3)}</span>
               </div>
               <div className="cvFrameMetaRow">
                 <span className="cvFrameMetaKey">manual center</span>

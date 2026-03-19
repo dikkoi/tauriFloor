@@ -49,6 +49,9 @@ PLATEAU_MIN_INLIER_FRACTION = 0.60
 PLATEAU_MIN_X_SPAN = 90.0
 PLATEAU_MAX_COMPONENT_HEIGHT = 80
 Y_CONSENSUS_SPAN = 3.5
+GAUSS_PEAK_THRESHOLD = 40.0
+GAUSS_MIN_VALID_COLUMNS = 10
+REPEAT_GROUP_SIZE = 3
 
 # =========================
 # ПРАВИЛА СТАТУСА
@@ -219,6 +222,59 @@ def extract_column_ridge(mask, signal_map):
         np.asarray(ys_out, dtype=np.float32),
         np.asarray(scores_out, dtype=np.float32),
     )
+
+
+def gauss_subpixel_center_from_columns(mask, signal_map):
+    h, w = mask.shape
+    centers = []
+    weights = []
+
+    for x in range(w):
+        # Не рассматриваем столбцы без пикселей выбранной компоненты.
+        if not np.any(mask[:, x] > 0):
+            continue
+
+        prof = signal_map[:, x].astype(np.float32).copy()
+        prof -= np.median(prof)
+        np.maximum(prof, 0.0, out=prof)
+
+        y0 = int(np.argmax(prof))
+        i0 = float(prof[y0])
+        if i0 < GAUSS_PEAK_THRESHOLD:
+            continue
+        if y0 <= 0 or y0 >= h - 1:
+            continue
+
+        i_m1 = float(prof[y0 - 1])
+        i_p1 = float(prof[y0 + 1])
+        if i_m1 <= 0 or i0 <= 0 or i_p1 <= 0:
+            continue
+
+        li_m1 = np.log(i_m1)
+        li0 = np.log(i0)
+        li_p1 = np.log(i_p1)
+        denom = li_m1 - 2.0 * li0 + li_p1
+        if abs(denom) < 1e-12:
+            continue
+
+        delta = 0.5 * (li_m1 - li_p1) / denom
+        if not np.isfinite(delta):
+            continue
+
+        center_y = float(y0) + float(delta)
+        if not np.isfinite(center_y):
+            continue
+
+        centers.append(center_y)
+        weights.append(np.sqrt(i0))
+
+    if len(centers) < GAUSS_MIN_VALID_COLUMNS:
+        return np.nan
+
+    wsum = float(np.sum(weights))
+    if wsum <= 0:
+        return np.nan
+    return float(np.sum(np.asarray(centers) * np.asarray(weights)) / wsum)
 
 
 def fit_line_simple(xs, ys):
@@ -498,6 +554,7 @@ def analyze_frame(frame_bgr):
     ridge_xs, ridge_ys, ridge_scores = extract_column_ridge(selected_mask, signal_map)
     geom = robust_line_from_points(ridge_xs, ridge_ys, ridge_scores)
     y_ridge_mean = float(np.mean(ridge_ys)) if len(ridge_ys) else np.nan
+    y_gauss_subpixel = gauss_subpixel_center_from_columns(selected_mask, signal_map)
 
     return {
         "frame_h": h,
@@ -515,6 +572,7 @@ def analyze_frame(frame_bgr):
         "y_weighted_exg": y_weighted_exg,
         "y_mask_median": y_mask_median,
         "y_ridge_mean": y_ridge_mean,
+        "y_gauss_subpixel": y_gauss_subpixel,
         "band_px": band_px,
         "slope_dy_dx": slope_dy_dx,
         "bbox": bbox,
@@ -591,6 +649,12 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         cy = int(round(y_mask_median))
         cv2.circle(roi, (cx, cy), 6, (0, 255, 255), -1)
 
+    y_gauss = analysis.get("y_gauss_subpixel", np.nan)
+    if np.isfinite(y_gauss):
+        cx = roi.shape[1] // 2
+        cy = int(round(y_gauss))
+        cv2.circle(roi, (cx, cy), 6, (255, 128, 0), -1)
+
     lines = [
         f"event={event_label}",
         f"status={status_short}",
@@ -598,6 +662,7 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         f"mask={analysis['mask_pixels']}",
         f"plateau={'yes' if analysis.get('plateau_candidate') else 'no'}",
         f"y={analysis['y_weighted_exg']:.2f}" if np.isfinite(analysis["y_weighted_exg"]) else "y=nan",
+        f"y_gauss={analysis['y_gauss_subpixel']:.2f}" if np.isfinite(analysis.get("y_gauss_subpixel", np.nan)) else "y_gauss=nan",
         f"band={analysis['band_px']:.1f}" if np.isfinite(analysis["band_px"]) else "band=nan",
         f"resid={geom['resid_std']:.2f}" if np.isfinite(geom["resid_std"]) else "resid=nan",
     ]
@@ -684,6 +749,70 @@ def process_video(video_path: Path, writer, manifest_frames):
     laser_on = False
     gap_frames = 0
     event_frames = []
+    event_metrics_rows = []
+
+    def apply_repeatability_stats(rows):
+        if not rows:
+            return
+
+        method_specs = [
+            ("y_weighted_exg", "_repeat_y_weighted_exg"),
+            ("y_mask_median", "_repeat_y_mask_median"),
+            ("y_ridge_mean", "_repeat_y_ridge_mean"),
+            ("y_gauss_subpixel", "_repeat_y_gauss_subpixel"),
+        ]
+
+        groups = []
+        for start in range(0, len(rows), REPEAT_GROUP_SIZE):
+            group_rows = rows[start:start + REPEAT_GROUP_SIZE]
+            if len(group_rows) == REPEAT_GROUP_SIZE:
+                groups.append(group_rows)
+
+        for row in rows:
+            row["repeat_group_id"] = None
+            for public_name, _ in method_specs:
+                row[f"{public_name}_group_mean"] = np.nan
+                row[f"{public_name}_group_std"] = np.nan
+                row[f"{public_name}_group_range"] = np.nan
+                row[f"{public_name}_group_std_mean"] = np.nan
+                row[f"{public_name}_group_std_max"] = np.nan
+                row[f"{public_name}_group_range_mean"] = np.nan
+
+        for public_name, internal_name in method_specs:
+            grouped_stds = []
+            grouped_ranges = []
+            per_group_stats = []
+
+            for g_idx, group_rows in enumerate(groups, start=1):
+                vals = [r[internal_name] for r in group_rows if np.isfinite(r[internal_name])]
+                if len(vals) == 0:
+                    g_mean = np.nan
+                    g_std = np.nan
+                    g_range = np.nan
+                else:
+                    g_mean = float(np.mean(vals))
+                    g_std = float(np.std(vals))
+                    g_range = float(np.max(vals) - np.min(vals))
+                    grouped_stds.append(g_std)
+                    grouped_ranges.append(g_range)
+
+                per_group_stats.append((g_idx, g_mean, g_std, g_range))
+
+            global_std_mean = safe_mean(grouped_stds)
+            global_std_max = float(np.max(grouped_stds)) if len(grouped_stds) else np.nan
+            global_range_mean = safe_mean(grouped_ranges)
+
+            for row in rows:
+                row[f"{public_name}_group_std_mean"] = global_std_mean
+                row[f"{public_name}_group_std_max"] = global_std_max
+                row[f"{public_name}_group_range_mean"] = global_range_mean
+
+            for (g_idx, g_mean, g_std, g_range), group_rows in zip(per_group_stats, groups):
+                for row in group_rows:
+                    row["repeat_group_id"] = g_idx
+                    row[f"{public_name}_group_mean"] = g_mean
+                    row[f"{public_name}_group_std"] = g_std
+                    row[f"{public_name}_group_range"] = g_range
 
     def reset_event():
         nonlocal gap_frames, event_frames
@@ -707,6 +836,9 @@ def process_video(video_path: Path, writer, manifest_frames):
             return
 
         ys = [f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
+        y_masks = [f["analysis"]["y_mask_median"] for f in source_frames if np.isfinite(f["analysis"]["y_mask_median"])]
+        y_ridges = [f["analysis"]["y_ridge_mean"] for f in source_frames if np.isfinite(f["analysis"]["y_ridge_mean"])]
+        y_gauss = [f["analysis"]["y_gauss_subpixel"] for f in source_frames if np.isfinite(f["analysis"]["y_gauss_subpixel"])]
         bands = [f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]
         slopes = [f["analysis"]["slope_dy_dx"] for f in source_frames if np.isfinite(f["analysis"]["slope_dy_dx"])]
         masks = [f["analysis"]["mask_pixels"] for f in source_frames]
@@ -783,6 +915,7 @@ def process_video(video_path: Path, writer, manifest_frames):
         metrics["y_weighted_exg"] = y_weighted_exg
         metrics["y_ridge_mean"] = y_ridge_mean
         metrics["y_mask_median"] = y_mask_median
+        metrics["y_gauss_subpixel"] = finite_or_none(safe_median(y_gauss))
         metrics["line_k"] = k
         metrics["line_b"] = b
         line_center_x = None
@@ -799,7 +932,11 @@ def process_video(video_path: Path, writer, manifest_frames):
         metrics["bbox_y0"] = bbox_y0
         metrics["bbox_x1"] = bbox_x1
         metrics["bbox_y1"] = bbox_y1
-        writer.writerow(metrics)
+        metrics["_repeat_y_weighted_exg"] = float(metrics["y_weighted_exg"]) if metrics["y_weighted_exg"] is not None else np.nan
+        metrics["_repeat_y_mask_median"] = float(safe_median(y_masks))
+        metrics["_repeat_y_ridge_mean"] = float(safe_median(y_ridges))
+        metrics["_repeat_y_gauss_subpixel"] = float(safe_median(y_gauss))
+        event_metrics_rows.append(metrics)
 
         manifest_frames.append(
             {
@@ -812,6 +949,7 @@ def process_video(video_path: Path, writer, manifest_frames):
                 "yWeightedExg": y_weighted_exg,
                 "yRidgeMean": y_ridge_mean,
                 "yMaskMedian": y_mask_median,
+                "yGaussSubpixel": metrics["y_gauss_subpixel"],
                 "lineK": k,
                 "lineB": b,
                 "lineCenterX": line_center_x,
@@ -863,6 +1001,11 @@ def process_video(video_path: Path, writer, manifest_frames):
         laser_on = False
         finalize_event()
 
+    apply_repeatability_stats(event_metrics_rows)
+    for row in event_metrics_rows:
+        out_row = {k: row.get(k, None) for k in writer.fieldnames}
+        writer.writerow(out_row)
+
     cap.release()
 
 
@@ -908,6 +1051,32 @@ def main():
         "roi_x1",
         "y_ridge_mean",
         "y_mask_median",
+        "y_gauss_subpixel",
+        "repeat_group_id",
+        "y_weighted_exg_group_mean",
+        "y_weighted_exg_group_std",
+        "y_weighted_exg_group_range",
+        "y_weighted_exg_group_std_mean",
+        "y_weighted_exg_group_std_max",
+        "y_weighted_exg_group_range_mean",
+        "y_mask_median_group_mean",
+        "y_mask_median_group_std",
+        "y_mask_median_group_range",
+        "y_mask_median_group_std_mean",
+        "y_mask_median_group_std_max",
+        "y_mask_median_group_range_mean",
+        "y_ridge_mean_group_mean",
+        "y_ridge_mean_group_std",
+        "y_ridge_mean_group_range",
+        "y_ridge_mean_group_std_mean",
+        "y_ridge_mean_group_std_max",
+        "y_ridge_mean_group_range_mean",
+        "y_gauss_subpixel_group_mean",
+        "y_gauss_subpixel_group_std",
+        "y_gauss_subpixel_group_range",
+        "y_gauss_subpixel_group_std_mean",
+        "y_gauss_subpixel_group_std_max",
+        "y_gauss_subpixel_group_range_mean",
         "line_k",
         "line_b",
         "line_center_x",
