@@ -31,25 +31,35 @@ MIN_G = 60
 EXG_THRESHOLD = 60
 MIN_MASK_PIXELS = 120
 MIN_POINTS_FOR_FIT = 12
-MIN_COMPONENT_AREA = 20  # отсечь совсем мелкий мусор
+MIN_COMPONENT_AREA = 20
 
 # =========================
-# ЛОГИКА СОБЫТИЯ
+# ЛОГИКА СОБЫТИЯ / ПЛАТО
 # =========================
 MAX_GAP_FRAMES = 1
-MIN_EVENT_FRAMES = 1
-JUMP_PX = 12
-MIN_STABLE_FRAMES = 2
+MIN_EVENT_FRAMES = 2
+MIN_GOOD_FRAMES = 3
+
+PLATEAU_MIN_Y = 200.0
+PLATEAU_MAX_Y = 470.0
+PLATEAU_MIN_MASK_PIXELS = 150
+PLATEAU_MAX_BAND_PX = 35.0
+PLATEAU_MAX_RESID_STD = 3.5
+PLATEAU_MIN_INLIER_FRACTION = 0.60
+PLATEAU_MIN_X_SPAN = 90.0
+PLATEAU_MAX_COMPONENT_HEIGHT = 80
+Y_CONSENSUS_SPAN = 3.5
+REPEAT_GROUP_SIZE = 3
 
 # =========================
 # ПРАВИЛА СТАТУСА
 # =========================
 STATUS_MIN_MASK_MEAN = 150
-STATUS_MAX_BAND_MEAN = 60
-STATUS_MAX_Y_STD = 8.0
-STATUS_MAX_RESID_STD = 4.5
-STATUS_MIN_INLIER_FRACTION = 0.55
-STATUS_MIN_X_SPAN = 40
+STATUS_MAX_BAND_MEAN = 40
+STATUS_MAX_Y_STD = 1.25
+STATUS_MAX_RESID_STD = 3.5
+STATUS_MIN_INLIER_FRACTION = 0.60
+STATUS_MIN_X_SPAN = 50
 
 
 # -----------------------------------------------------------------------------
@@ -87,6 +97,10 @@ def finite_or_none(value):
     return out if np.isfinite(out) else None
 
 
+def clip_finite(value, default=0.0):
+    return float(value) if np.isfinite(value) else float(default)
+
+
 # -----------------------------------------------------------------------------
 # МАСКА / КАНАЛЫ
 # -----------------------------------------------------------------------------
@@ -99,14 +113,9 @@ def build_mask_and_channels(roi_bgr):
     exg = 2 * g - r - b
     intensity = r + g + b
 
-    # 1. Классический Excess Green для зеленого ореола
     cond_exg = (g >= MIN_G) & (exg >= EXG_THRESHOLD)
-    
-    # 2. Условие для пересвеченного (белого/светло-зеленого) центра луча
-    # Пиксель достаточно яркий, и зеленый канал сильнее или равен красному и синему
     cond_core = (intensity >= 600) & (g >= 230) & (g >= r) & (g >= b)
 
-    # Объединяем оба условия
     mask = (cond_exg | cond_core).astype(np.uint8) * 255
     mask = cv2.medianBlur(mask, 5)
 
@@ -186,12 +195,10 @@ def extract_column_ridge(mask, signal_map):
         y = int(col_idx[j])
         peak = float(vals[j])
 
-        # ---- субпиксельная корректировка (параболическая) ----
         if 1 <= y < h - 1:
             v1 = float(signal_map[y - 1, x])
             v2 = float(signal_map[y, x])
             v3 = float(signal_map[y + 1, x])
-
             denom = (v1 - 2 * v2 + v3)
             if abs(denom) > 1e-6:
                 dy = 0.5 * (v1 - v3) / denom
@@ -282,6 +289,146 @@ def robust_line_from_points(xs, ys, scores=None):
 
 
 # -----------------------------------------------------------------------------
+# ВЫБОР КОМПОНЕНТЫ / КАЧЕСТВО КАДРА
+# -----------------------------------------------------------------------------
+
+def component_score(comp, roi_w):
+    cx = float(comp["cx"])
+    dist_to_center = abs(cx - 0.5 * roi_w) / max(1.0, 0.5 * roi_w)
+    width_score = min(comp["w"], roi_w)
+    area_score = np.sqrt(max(1.0, comp["area"]))
+    aspect = comp["w"] / max(1.0, comp["h"])
+    height_penalty = max(0.0, comp["h"] - PLATEAU_MAX_COMPONENT_HEIGHT)
+    expected_y = 0.5 * (PLATEAU_MIN_Y + PLATEAU_MAX_Y)
+    y_penalty = abs(float(comp["cy"]) - expected_y)
+    return float(
+        2.0 * width_score
+        + 5.0 * area_score
+        + 25.0 * min(aspect, 20.0)
+        - 40.0 * dist_to_center
+        - 2.0 * height_penalty
+        - 5.0 * y_penalty
+    )
+
+
+def frame_is_plateau_candidate(analysis):
+    y = analysis["y_weighted_exg"]
+    geom = analysis["geom"]
+    comp = analysis.get("laser_component")
+
+    if not analysis["laser_detected"]:
+        return False
+    if not np.isfinite(y):
+        return False
+    if not (PLATEAU_MIN_Y < y < PLATEAU_MAX_Y):
+        return False
+    if analysis["mask_pixels"] < PLATEAU_MIN_MASK_PIXELS:
+        return False
+    if np.isfinite(analysis["band_px"]) and analysis["band_px"] > PLATEAU_MAX_BAND_PX:
+        return False
+    if comp is not None and comp["h"] > PLATEAU_MAX_COMPONENT_HEIGHT:
+        return False
+    if geom["status"] != "OK":
+        return False
+    if np.isfinite(geom["resid_std"]) and geom["resid_std"] > PLATEAU_MAX_RESID_STD:
+        return False
+    if np.isfinite(geom["inlier_fraction"]) and geom["inlier_fraction"] < PLATEAU_MIN_INLIER_FRACTION:
+        return False
+    if np.isfinite(geom["x_span_final"]) and geom["x_span_final"] < PLATEAU_MIN_X_SPAN:
+        return False
+    return True
+
+
+def choose_representative_frame(frames):
+    if not frames:
+        return None
+
+    ys = [f["analysis"]["y_weighted_exg"] for f in frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
+    y_med = safe_median(ys)
+    if not np.isfinite(y_med):
+        return max(frames, key=frame_quality_score)
+
+    best = None
+    best_score = -1e18
+    for item in frames:
+        a = item["analysis"]
+        y = a["y_weighted_exg"]
+        y_dev = abs(y - y_med) if np.isfinite(y) else 99.0
+        score = -1000.0 * y_dev + frame_quality_score(item)
+        if score > best_score:
+            best_score = score
+            best = item
+    return best
+
+
+def frame_quality_score(item):
+    a = item["analysis"]
+    geom = a["geom"]
+    return float(
+        a["mask_pixels"]
+        - clip_finite(a.get("band_px"), 100.0)
+        - clip_finite(geom.get("resid_std"), 10.0)
+        + clip_finite(geom.get("inlier_fraction"), 0.0)
+    )
+
+
+def find_consensus_group(good_frames):
+    if len(good_frames) < MIN_GOOD_FRAMES:
+        return []
+
+    ordered = sorted(
+        [(i, f["analysis"]["y_weighted_exg"]) for i, f in enumerate(good_frames)],
+        key=lambda t: t[1],
+    )
+    ys = [t[1] for t in ordered]
+    best_l = 0
+    best_r = -1
+    best_size = 0
+    best_score_sum = -1e18
+    l = 0
+
+    for r in range(len(ys)):
+        while ys[r] - ys[l] > Y_CONSENSUS_SPAN:
+            l += 1
+        idxs = [ordered[k][0] for k in range(l, r + 1)]
+        size = len(idxs)
+        score_sum = sum(frame_quality_score(good_frames[idx]) for idx in idxs)
+        if size > best_size or (size == best_size and score_sum > best_score_sum):
+            best_l = l
+            best_r = r
+            best_size = size
+            best_score_sum = score_sum
+
+    if best_r < best_l:
+        return []
+
+    span = ys[best_r] - ys[best_l]
+    size = best_r - best_l + 1
+    if size < MIN_GOOD_FRAMES or span > Y_CONSENSUS_SPAN:
+        return []
+
+    idx_set = {ordered[k][0] for k in range(best_l, best_r + 1)}
+    return [good_frames[i] for i in range(len(good_frames)) if i in idx_set]
+
+
+def select_measurement_frames(event_frames):
+    if not event_frames:
+        return [], [], "NO_EVENT"
+
+    good_frames = [f for f in event_frames if frame_is_plateau_candidate(f["analysis"])]
+    if len(good_frames) < MIN_GOOD_FRAMES:
+        return good_frames, [], "TOO_FEW_GOOD_FRAMES"
+
+    consensus_group = find_consensus_group(good_frames)
+    if len(consensus_group) < MIN_GOOD_FRAMES:
+        if len(good_frames) >= MIN_GOOD_FRAMES:
+            return good_frames, good_frames, "FALLBACK_GOOD_FRAMES"
+        return good_frames, [], "NO_CONSENSUS_GROUP"
+
+    return good_frames, consensus_group, "OK"
+
+
+# -----------------------------------------------------------------------------
 # АНАЛИЗ КАДРА
 # -----------------------------------------------------------------------------
 
@@ -317,9 +464,15 @@ def analyze_frame(frame_bgr):
             "area": comp_area,
             "cx": float(cx),
             "cy": float(cy),
+            "score": 0.0,
         })
 
-    laser_component = min(components, key=lambda c: c["y"]) if components else None
+    components = [c for c in components if PLATEAU_MIN_Y < c["cy"] < PLATEAU_MAX_Y]
+
+    for comp in components:
+        comp["score"] = component_score(comp, roi_w)
+
+    laser_component = max(components, key=lambda c: c["score"]) if components else None
 
     selected_mask = np.zeros_like(mask)
     if laser_component is not None:
@@ -369,10 +522,18 @@ def analyze_frame(frame_bgr):
         "ridge_xs": ridge_xs,
         "ridge_ys": ridge_ys,
         "geom": geom,
+        "plateau_candidate": frame_is_plateau_candidate({
+            "laser_detected": bool(laser_detected),
+            "y_weighted_exg": y_weighted_exg,
+            "mask_pixels": mask_pixels,
+            "band_px": band_px,
+            "laser_component": laser_component,
+            "geom": geom,
+        }),
     }
 
 
-def draw_debug_overlay(frame_bgr, analysis, event_label, status_short):
+def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_window=None):
     frame = frame_bgr.copy()
     x0 = int(analysis["roi_x0"])
     x1 = int(analysis["roi_x1"])
@@ -436,12 +597,13 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short):
         f"status={status_short}",
         f"components={len(components)}",
         f"mask={analysis['mask_pixels']}",
-        f"y={analysis['y_weighted_exg']:.1f}" if np.isfinite(analysis["y_weighted_exg"]) else "y=nan",
-        f"y_ridge={analysis['y_ridge_mean']:.1f}" if np.isfinite(analysis.get("y_ridge_mean", np.nan)) else "y_ridge=nan",
-        f"y_med={analysis['y_mask_median']:.1f}" if np.isfinite(analysis.get("y_mask_median", np.nan)) else "y_med=nan",
+        f"plateau={'yes' if analysis.get('plateau_candidate') else 'no'}",
+        f"y={analysis['y_weighted_exg']:.2f}" if np.isfinite(analysis["y_weighted_exg"]) else "y=nan",
         f"band={analysis['band_px']:.1f}" if np.isfinite(analysis["band_px"]) else "band=nan",
         f"resid={geom['resid_std']:.2f}" if np.isfinite(geom["resid_std"]) else "resid=nan",
     ]
+    if measure_window is not None:
+        lines.append(f"measure_window={measure_window}")
 
     y_txt = 28
     for line in lines:
@@ -487,8 +649,10 @@ def finalize_status(metrics):
         reasons.append("LOW_INLIERS")
     if np.isfinite(metrics["exg_x_span_final"]) and metrics["exg_x_span_final"] < STATUS_MIN_X_SPAN:
         reasons.append("SHORT_LINE")
-    if int(metrics["stable_frames"]) < MIN_STABLE_FRAMES:
-        reasons.append("NO_STABLE")
+    if int(metrics["stable_frames"]) < MIN_GOOD_FRAMES:
+        reasons.append("TOO_FEW_GOOD_FRAMES")
+    if int(metrics["measure_frames"]) < MIN_GOOD_FRAMES:
+        reasons.append("NO_CONSENSUS_GROUP")
 
     status = "OK" if not reasons else "BAD"
     return status, ";".join(reasons) if reasons else ""
@@ -520,34 +684,101 @@ def process_video(video_path: Path, writer, manifest_frames):
 
     laser_on = False
     gap_frames = 0
-
     event_frames = []
-    current_stable = []
-    best_stable = []
+    event_metrics_rows = []
 
-    def flush_stable():
-        nonlocal best_stable, current_stable
-        if len(current_stable) >= len(best_stable):
-            best_stable = current_stable[:]
+    def apply_repeatability_stats(rows):
+        if not rows:
+            return
+
+        method_specs = [
+            ("y_weighted_exg", "_method_y_weighted_exg"),
+            ("y_mask_median", "_method_y_mask_median"),
+            ("y_ridge_mean", "_method_y_ridge_mean"),
+        ]
+
+        groups = []
+        for start in range(0, len(rows), REPEAT_GROUP_SIZE):
+            group_rows = rows[start:start + REPEAT_GROUP_SIZE]
+            if len(group_rows) == REPEAT_GROUP_SIZE:
+                groups.append(group_rows)
+
+        for row in rows:
+            row["repeat_group_id"] = None
+            for public_name, _ in method_specs:
+                row[f"{public_name}_group_mean"] = np.nan
+                row[f"{public_name}_group_std"] = np.nan
+                row[f"{public_name}_group_range"] = np.nan
+                row[f"{public_name}_group_std_mean"] = np.nan
+                row[f"{public_name}_group_std_max"] = np.nan
+                row[f"{public_name}_group_range_mean"] = np.nan
+
+        for public_name, internal_name in method_specs:
+            grouped_stds = []
+            grouped_ranges = []
+            group_values = []
+
+            for g_idx, group_rows in enumerate(groups, start=1):
+                vals = [r[internal_name] for r in group_rows if np.isfinite(r[internal_name])]
+                if len(vals) == 0:
+                    g_mean = np.nan
+                    g_std = np.nan
+                    g_range = np.nan
+                else:
+                    g_mean = float(np.mean(vals))
+                    g_std = float(np.std(vals))
+                    g_range = float(np.max(vals) - np.min(vals))
+                    grouped_stds.append(g_std)
+                    grouped_ranges.append(g_range)
+
+                group_values.append((g_idx, g_mean, g_std, g_range))
+
+            global_std_mean = safe_mean(grouped_stds)
+            global_std_max = float(np.max(grouped_stds)) if len(grouped_stds) else np.nan
+            global_range_mean = safe_mean(grouped_ranges)
+
+            for row in rows:
+                row[f"{public_name}_group_std_mean"] = global_std_mean
+                row[f"{public_name}_group_std_max"] = global_std_max
+                row[f"{public_name}_group_range_mean"] = global_range_mean
+
+            for (g_idx, g_mean, g_std, g_range), group_rows in zip(group_values, groups):
+                for row in group_rows:
+                    row["repeat_group_id"] = g_idx
+                    row[f"{public_name}_group_mean"] = g_mean
+                    row[f"{public_name}_group_std"] = g_std
+                    row[f"{public_name}_group_range"] = g_range
 
     def reset_event():
-        nonlocal gap_frames, event_frames, current_stable, best_stable
+        nonlocal gap_frames, event_frames
         gap_frames = 0
         event_frames = []
-        current_stable = []
-        best_stable = []
 
     def finalize_event():
-        nonlocal event_idx, event_frames, current_stable, best_stable
+        nonlocal event_idx, event_frames
         if len(event_frames) < MIN_EVENT_FRAMES:
             return
 
-        flush_stable()
         event_idx += 1
+        good_frames, measure_frames, plateau_reason = select_measurement_frames(event_frames)
+        source_frames = measure_frames
+        rep = choose_representative_frame(source_frames)
+        if rep is None and good_frames:
+            rep = choose_representative_frame(good_frames)
+        if rep is None:
+            rep = choose_representative_frame(event_frames)
+        if rep is None:
+            return
 
-        stable_frames = best_stable if len(best_stable) >= MIN_STABLE_FRAMES else []
-        source_frames = stable_frames if stable_frames else event_frames
-        rep = source_frames[-1]
+        ys = [f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
+        y_masks = [f["analysis"]["y_mask_median"] for f in source_frames if np.isfinite(f["analysis"]["y_mask_median"])]
+        y_ridges = [f["analysis"]["y_ridge_mean"] for f in source_frames if np.isfinite(f["analysis"]["y_ridge_mean"])]
+        bands = [f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]
+        slopes = [f["analysis"]["slope_dy_dx"] for f in source_frames if np.isfinite(f["analysis"]["slope_dy_dx"])]
+        masks = [f["analysis"]["mask_pixels"] for f in source_frames]
+        resids = [f["analysis"]["geom"]["resid_std"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["resid_std"])]
+        inliers = [f["analysis"]["geom"]["inlier_fraction"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["inlier_fraction"])]
+        xspans = [f["analysis"]["geom"]["x_span_final"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["x_span_final"])]
 
         metrics = {
             "video_file": video_path.name,
@@ -558,21 +789,27 @@ def process_video(video_path: Path, writer, manifest_frames):
             "start_time_s": float(event_frames[0]["frame_idx"] / fps),
             "end_time_s": float(event_frames[-1]["frame_idx"] / fps),
             "frames_used": int(len(event_frames)),
-            "stable_frames": int(len(stable_frames)),
-            "y_weighted_exg": safe_median([f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]),
-            "band_px": safe_mean([f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]),
-            "slope_dy_dx": safe_mean([f["analysis"]["slope_dy_dx"] for f in source_frames if np.isfinite(f["analysis"]["slope_dy_dx"])]),
-            "mask_pixels": safe_mean([f["analysis"]["mask_pixels"] for f in source_frames]),
-            "exg_resid_std": safe_mean([f["analysis"]["geom"]["resid_std"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["resid_std"])]),
-            "exg_inlier_fraction": safe_mean([f["analysis"]["geom"]["inlier_fraction"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["inlier_fraction"])]),
-            "exg_x_span_final": safe_mean([f["analysis"]["geom"]["x_span_final"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["x_span_final"])]),
-            "laser_y_median_px": safe_median([f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]),
-            "laser_y_std_px": safe_std([f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]),
-            "laser_band_mean_px": safe_mean([f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]),
-            "mask_pixels_mean": safe_mean([f["analysis"]["mask_pixels"] for f in source_frames]),
+            "stable_frames": int(len(good_frames)),
+            "measure_frames": int(len(source_frames)),
+            "plateau_reason": plateau_reason,
+            "y_weighted_exg": safe_median(ys),
+            "band_px": safe_mean(bands),
+            "slope_dy_dx": safe_mean(slopes),
+            "mask_pixels": safe_mean(masks),
+            "exg_resid_std": safe_mean(resids),
+            "exg_inlier_fraction": safe_mean(inliers),
+            "exg_x_span_final": safe_mean(xspans),
+            "laser_y_median_px": safe_median(ys),
+            "laser_y_std_px": safe_std(ys),
+            "laser_band_mean_px": safe_mean(bands),
+            "mask_pixels_mean": safe_mean(masks),
         }
 
         status, fail_reason = finalize_status(metrics)
+        if plateau_reason != "OK":
+            fail_reason = f"{fail_reason};{plateau_reason}" if fail_reason else plateau_reason
+            if len(source_frames) < MIN_GOOD_FRAMES:
+                status = "BAD"
         metrics["status"] = status
         metrics["fail_reason"] = fail_reason
 
@@ -582,7 +819,10 @@ def process_video(video_path: Path, writer, manifest_frames):
         debug_mask_path = DEBUG_MASKS_DIR / f"{debug_name_base}_frame_mask.png"
 
         cv2.imwrite(str(raw_frame_path), rep["frame"])
-        overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status)
+        measure_window = None
+        if source_frames:
+            measure_window = f"{source_frames[0]['frame_idx']}..{source_frames[-1]['frame_idx']}"
+        overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status, measure_window=measure_window)
         mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
         cv2.imwrite(str(debug_frame_path), overlay)
         cv2.imwrite(str(debug_mask_path), mask_preview)
@@ -614,8 +854,6 @@ def process_video(video_path: Path, writer, manifest_frames):
         line_center_x = None
         line_center_y = None
         if k is not None and b is not None:
-            # k,b are fitted inside ROI coordinates (x in [0..roi_w)), convert to full-frame line equation:
-            # y = k*(x-roi_x0)+b => y = k*x + (b - k*roi_x0)
             b_full = float(b) - float(k) * float(roi_x0)
             x_center = 0.5 * (float(roi_x0) + float(roi_x1))
             y_center = float(k) * x_center + b_full
@@ -627,7 +865,10 @@ def process_video(video_path: Path, writer, manifest_frames):
         metrics["bbox_y0"] = bbox_y0
         metrics["bbox_x1"] = bbox_x1
         metrics["bbox_y1"] = bbox_y1
-        writer.writerow(metrics)
+        metrics["_method_y_weighted_exg"] = float(metrics["y_weighted_exg"]) if metrics["y_weighted_exg"] is not None else np.nan
+        metrics["_method_y_mask_median"] = safe_median(y_masks)
+        metrics["_method_y_ridge_mean"] = safe_median(y_ridges)
+        event_metrics_rows.append(metrics)
 
         manifest_frames.append(
             {
@@ -648,6 +889,9 @@ def process_video(video_path: Path, writer, manifest_frames):
                 "bboxY0": bbox_y0,
                 "bboxX1": bbox_x1,
                 "bboxY1": bbox_y1,
+                "plateauReason": plateau_reason,
+                "measureFrames": int(len(source_frames)),
+                "stableFrames": int(len(good_frames)),
             }
         )
 
@@ -669,28 +913,13 @@ def process_video(video_path: Path, writer, manifest_frames):
                 reset_event()
 
             gap_frames = 0
-            item = {
-                "frame_idx": frame_idx,
-                "frame": frame.copy(),
-                "analysis": analysis,
-            }
-            event_frames.append(item)
-
-            y_now = analysis["y_weighted_exg"]
-            if not np.isfinite(y_now):
-                flush_stable()
-                current_stable = []
-                continue
-
-            if not current_stable:
-                current_stable = [item]
-            else:
-                last_y = current_stable[-1]["analysis"]["y_weighted_exg"]
-                if np.isfinite(last_y) and abs(y_now - last_y) <= JUMP_PX:
-                    current_stable.append(item)
-                else:
-                    flush_stable()
-                    current_stable = [item]
+            event_frames.append(
+                {
+                    "frame_idx": frame_idx,
+                    "frame": frame.copy(),
+                    "analysis": analysis,
+                }
+            )
         else:
             if laser_on:
                 gap_frames += 1
@@ -702,6 +931,11 @@ def process_video(video_path: Path, writer, manifest_frames):
     if laser_on:
         laser_on = False
         finalize_event()
+
+    apply_repeatability_stats(event_metrics_rows)
+    for row in event_metrics_rows:
+        out_row = {k: row.get(k, None) for k in writer.fieldnames}
+        writer.writerow(out_row)
 
     cap.release()
 
@@ -725,6 +959,8 @@ def main():
         "end_time_s",
         "frames_used",
         "stable_frames",
+        "measure_frames",
+        "plateau_reason",
         "status",
         "fail_reason",
         "y_weighted_exg",
@@ -746,6 +982,25 @@ def main():
         "roi_x1",
         "y_ridge_mean",
         "y_mask_median",
+        "repeat_group_id",
+        "y_weighted_exg_group_mean",
+        "y_weighted_exg_group_std",
+        "y_weighted_exg_group_range",
+        "y_weighted_exg_group_std_mean",
+        "y_weighted_exg_group_std_max",
+        "y_weighted_exg_group_range_mean",
+        "y_mask_median_group_mean",
+        "y_mask_median_group_std",
+        "y_mask_median_group_range",
+        "y_mask_median_group_std_mean",
+        "y_mask_median_group_std_max",
+        "y_mask_median_group_range_mean",
+        "y_ridge_mean_group_mean",
+        "y_ridge_mean_group_std",
+        "y_ridge_mean_group_range",
+        "y_ridge_mean_group_std_mean",
+        "y_ridge_mean_group_std_max",
+        "y_ridge_mean_group_range_mean",
         "line_k",
         "line_b",
         "line_center_x",
