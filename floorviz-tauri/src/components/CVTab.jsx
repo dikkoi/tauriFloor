@@ -32,6 +32,8 @@ export function CVTab() {
   const [activeFrameIdx, setActiveFrameIdx] = useState(0);
   const [previewSrc, setPreviewSrc] = useState("");
   const [previewMode, setPreviewMode] = useState("raw"); // "raw" | "overlay" | "mask"
+  const [arucoBusy, setArucoBusy] = useState(false);
+  const [arucoResultByFrame, setArucoResultByFrame] = useState(() => ({}));
   const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
   const [previewTransform, dispatchPreviewTransform] = useReducer(
     (state, action) => {
@@ -117,6 +119,7 @@ export function CVTab() {
   const activeFrame = frames?.[activeFrameIdx] ?? null;
   const activeFrameKey = activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
   const manualCenter = manualCenters?.[activeFrameKey] ?? null;
+  const arucoResult = arucoResultByFrame?.[activeFrameKey] ?? null;
 
   const getImageCoordsFromPointer = useCallback(
     (e) => {
@@ -353,6 +356,7 @@ export function CVTab() {
     setAnalyzeBusy(true);
     setStatus("Запускаю анализ выбранных видео…");
     setFrames([]);
+    setArucoResultByFrame({});
     setPreviewSrc("");
     setActiveFrameIdx(0);
     setPreviewMode("raw");
@@ -378,6 +382,35 @@ export function CVTab() {
       setAnalyzeBusy(false);
     }
   }, [selected]);
+
+  const handleArucoDetect = useCallback(async () => {
+    const imagePath = activeFrame?.rawFramePath;
+    if (!imagePath) {
+      setStatus("Для Aruco нужен оригинальный кадр (rawFramePath).");
+      return;
+    }
+    setArucoBusy(true);
+    setStatus("Aruco: детекция маркеров на оригинальном кадре…");
+    try {
+      const result = await invoke("detect_aruco_on_frame", {
+        request: {
+          imagePath,
+          markerSizeMm: 30,
+          gapMm: 60,
+          expectedMarkers: 4,
+          arucoDictName: "DICT_4X4_50",
+        },
+      });
+      setArucoResultByFrame((prev) => ({ ...prev, [activeFrameKey]: result }));
+      const ok = !!result?.ok;
+      const msg = typeof result?.message === "string" ? result.message : "";
+      setStatus(ok ? `Aruco: OK • ${msg}` : `Aruco: ошибка • ${msg || "детекция не выполнена"}`);
+    } catch (e) {
+      setStatus(`Aruco: ошибка вызова • ${String(e?.message ?? e)}`);
+    } finally {
+      setArucoBusy(false);
+    }
+  }, [activeFrame?.rawFramePath, activeFrameKey]);
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
@@ -681,6 +714,15 @@ export function CVTab() {
               >
                 Mask
               </button>
+              <button
+                type="button"
+                className={arucoBusy ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={handleArucoDetect}
+                disabled={arucoBusy || !activeFrame?.rawFramePath}
+                title={!activeFrame?.rawFramePath ? "Для Aruco нужен оригинальный кадр" : "Детектировать Aruco на raw-кадре"}
+              >
+                {arucoBusy ? "Aruco…" : "Aruco"}
+              </button>
             </div>
           )}
           <div className="cvPreviewRow">
@@ -877,6 +919,19 @@ export function CVTab() {
                 <span className="cvFrameMetaKey">manual center</span>
                 <span className="cvFrameMetaVal">
                   {manualCenter ? `y=${formatMetric(manualCenter.y, 1)} x=${formatMetric(manualCenter.x, 1)}` : "—"}
+                </span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">aruco status</span>
+                <span className="cvFrameMetaVal">{arucoResult ? (arucoResult?.ok ? "ok" : "fail") : "—"}</span>
+              </div>
+              <div className="cvFrameMetaRow">
+                <span className="cvFrameMetaKey">aruco ids</span>
+                <span className="cvFrameMetaVal">
+                  {Array.isArray(arucoResult?.detectedIds || arucoResult?.detected_ids) &&
+                  (arucoResult?.detectedIds || arucoResult?.detected_ids).length
+                    ? (arucoResult?.detectedIds || arucoResult?.detected_ids).join(", ")
+                    : "—"}
                 </span>
               </div>
               <div className="cvFrameMetaRow">

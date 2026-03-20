@@ -88,6 +88,16 @@ struct PythonErrorPayload {
     error: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ArucoDetectRequest {
+    image_path: String,
+    marker_size_mm: Option<f64>,
+    gap_mm: Option<f64>,
+    expected_markers: Option<i64>,
+    aruco_dict_name: Option<String>,
+}
+
 #[tauri::command]
 fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
     let path = Path::new(folder_path);
@@ -678,6 +688,41 @@ fn read_image_data_url(path: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn detect_aruco_on_frame(request: ArucoDetectRequest) -> Result<serde_json::Value, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let image_path = PathBuf::from(&request.image_path);
+    if !image_path.is_file() {
+        return Err("Файл кадра не найден.".to_string());
+    }
+    if !is_path_inside_dir(&image_path, &cv_root) {
+        return Err("Запрещено читать файлы вне openCV/.".to_string());
+    }
+
+    let marker_size_mm = request.marker_size_mm.unwrap_or(30.0);
+    let gap_mm = request.gap_mm.unwrap_or(60.0);
+    let expected_markers = request.expected_markers.unwrap_or(4).max(1);
+    let aruco_dict_name = request
+        .aruco_dict_name
+        .unwrap_or_else(|| "DICT_4X4_50".to_string());
+
+    let script_path = resolve_python_script("aruco_calibration.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "mode": "image",
+        "imagePath": image_path.to_string_lossy().to_string(),
+        "markerSizeMm": marker_size_mm,
+        "gapMm": gap_mm,
+        "expectedMarkers": expected_markers,
+        "arucoDictName": aruco_dict_name
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script(&script_path, &payload)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    Ok(parsed)
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -732,6 +777,7 @@ pub fn run() {
             list_cv_videos,
             analyze_cv_videos,
             read_image_data_url,
+            detect_aruco_on_frame,
             compute_supporting_plane,
             compute_optimal_leveling_plane
         ])
