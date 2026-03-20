@@ -57,7 +57,6 @@ PLATEAU_MAX_COMPONENT_HEIGHT = 80
 Y_CONSENSUS_SPAN = 3.5
 GAUSS_PEAK_THRESHOLD = 20.0
 GAUSS_MIN_VALID_COLUMNS = 5
-REPEAT_GROUP_SIZE = 3
 
 
 def load_image_frame_with_orientation(path: Path):
@@ -117,6 +116,14 @@ def finite_or_none(value):
     except (TypeError, ValueError):
         return None
     return out if np.isfinite(out) else None
+
+
+def round_for_csv(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return round(float(value), 2)
+    return value
 
 
 def clip_finite(value, default=0.0):
@@ -806,69 +813,6 @@ def process_video(video_path: Path, writer, manifest_frames):
     event_frames = []
     event_metrics_rows = []
 
-    def apply_repeatability_stats(rows):
-        if not rows:
-            return
-
-        method_specs = [
-            ("y_weighted_exg", "_repeat_y_weighted_exg"),
-            ("y_mask_median", "_repeat_y_mask_median"),
-            ("y_ridge_mean", "_repeat_y_ridge_mean"),
-            ("y_gauss_subpixel", "_repeat_y_gauss_subpixel"),
-        ]
-
-        groups = []
-        for start in range(0, len(rows), REPEAT_GROUP_SIZE):
-            group_rows = rows[start:start + REPEAT_GROUP_SIZE]
-            if len(group_rows) == REPEAT_GROUP_SIZE:
-                groups.append(group_rows)
-
-        for row in rows:
-            row["repeat_group_id"] = None
-            for public_name, _ in method_specs:
-                row[f"{public_name}_group_mean"] = np.nan
-                row[f"{public_name}_group_std"] = np.nan
-                row[f"{public_name}_group_range"] = np.nan
-                row[f"{public_name}_group_std_mean"] = np.nan
-                row[f"{public_name}_group_std_max"] = np.nan
-                row[f"{public_name}_group_range_mean"] = np.nan
-
-        for public_name, internal_name in method_specs:
-            grouped_stds = []
-            grouped_ranges = []
-            per_group_stats = []
-
-            for g_idx, group_rows in enumerate(groups, start=1):
-                vals = [r[internal_name] for r in group_rows if np.isfinite(r[internal_name])]
-                if len(vals) == 0:
-                    g_mean = np.nan
-                    g_std = np.nan
-                    g_range = np.nan
-                else:
-                    g_mean = float(np.mean(vals))
-                    g_std = float(np.std(vals))
-                    g_range = float(np.max(vals) - np.min(vals))
-                    grouped_stds.append(g_std)
-                    grouped_ranges.append(g_range)
-
-                per_group_stats.append((g_idx, g_mean, g_std, g_range))
-
-            global_std_mean = safe_mean(grouped_stds)
-            global_std_max = float(np.max(grouped_stds)) if len(grouped_stds) else np.nan
-            global_range_mean = safe_mean(grouped_ranges)
-
-            for row in rows:
-                row[f"{public_name}_group_std_mean"] = global_std_mean
-                row[f"{public_name}_group_std_max"] = global_std_max
-                row[f"{public_name}_group_range_mean"] = global_range_mean
-
-            for (g_idx, g_mean, g_std, g_range), group_rows in zip(per_group_stats, groups):
-                for row in group_rows:
-                    row["repeat_group_id"] = g_idx
-                    row[f"{public_name}_group_mean"] = g_mean
-                    row[f"{public_name}_group_std"] = g_std
-                    row[f"{public_name}_group_range"] = g_range
-
     def reset_event():
         nonlocal gap_frames, event_frames
         gap_frames = 0
@@ -907,8 +851,8 @@ def process_video(video_path: Path, writer, manifest_frames):
             "event_id": event_idx,
             "start_frame": int(event_frames[0]["frame_idx"]),
             "end_frame": int(event_frames[-1]["frame_idx"]),
-            "start_time_s": float(event_frames[0]["frame_idx"] / fps),
-            "end_time_s": float(event_frames[-1]["frame_idx"] / fps),
+            "start_time_s": round(float(event_frames[0]["frame_idx"] / fps), 2),
+            "end_time_s": round(float(event_frames[-1]["frame_idx"] / fps), 2),
             "frames_used": int(len(event_frames)),
             "stable_frames": int(len(good_frames)),
             "measure_frames": int(len(source_frames)),
@@ -987,10 +931,6 @@ def process_video(video_path: Path, writer, manifest_frames):
         metrics["bbox_y0"] = bbox_y0
         metrics["bbox_x1"] = bbox_x1
         metrics["bbox_y1"] = bbox_y1
-        metrics["_repeat_y_weighted_exg"] = float(metrics["y_weighted_exg"]) if metrics["y_weighted_exg"] is not None else np.nan
-        metrics["_repeat_y_mask_median"] = float(safe_median(y_masks))
-        metrics["_repeat_y_ridge_mean"] = float(safe_median(y_ridges))
-        metrics["_repeat_y_gauss_subpixel"] = float(safe_median(y_gauss))
         event_metrics_rows.append(metrics)
 
         manifest_frames.append(
@@ -1057,9 +997,8 @@ def process_video(video_path: Path, writer, manifest_frames):
         laser_on = False
         finalize_event()
 
-    apply_repeatability_stats(event_metrics_rows)
     for row in event_metrics_rows:
-        out_row = {k: row.get(k, None) for k in writer.fieldnames}
+        out_row = {k: round_for_csv(row.get(k, None)) for k in writer.fieldnames}
         writer.writerow(out_row)
 
     cap.release()
@@ -1089,13 +1028,16 @@ def main():
         "status",
         "fail_reason",
         "y_weighted_exg",
+        "laser_y_median_px",
+        "y_ridge_mean",
+        "y_gauss_subpixel",
+        "line_center_y",
         "band_px",
         "slope_dy_dx",
         "mask_pixels",
         "exg_resid_std",
         "exg_inlier_fraction",
         "exg_x_span_final",
-        "laser_y_median_px",
         "laser_y_std_px",
         "laser_band_mean_px",
         "mask_pixels_mean",
@@ -1105,38 +1047,10 @@ def main():
         "debug_mask_path",
         "roi_x0",
         "roi_x1",
-        "y_ridge_mean",
         "y_mask_median",
-        "y_gauss_subpixel",
-        "repeat_group_id",
-        "y_weighted_exg_group_mean",
-        "y_weighted_exg_group_std",
-        "y_weighted_exg_group_range",
-        "y_weighted_exg_group_std_mean",
-        "y_weighted_exg_group_std_max",
-        "y_weighted_exg_group_range_mean",
-        "y_mask_median_group_mean",
-        "y_mask_median_group_std",
-        "y_mask_median_group_range",
-        "y_mask_median_group_std_mean",
-        "y_mask_median_group_std_max",
-        "y_mask_median_group_range_mean",
-        "y_ridge_mean_group_mean",
-        "y_ridge_mean_group_std",
-        "y_ridge_mean_group_range",
-        "y_ridge_mean_group_std_mean",
-        "y_ridge_mean_group_std_max",
-        "y_ridge_mean_group_range_mean",
-        "y_gauss_subpixel_group_mean",
-        "y_gauss_subpixel_group_std",
-        "y_gauss_subpixel_group_range",
-        "y_gauss_subpixel_group_std_mean",
-        "y_gauss_subpixel_group_std_max",
-        "y_gauss_subpixel_group_range_mean",
         "line_k",
         "line_b",
         "line_center_x",
-        "line_center_y",
         "bbox_x0",
         "bbox_y0",
         "bbox_x1",
