@@ -1,0 +1,27 @@
+{
+  "frames": [
+    {
+      "label": "173834_ev001_bad",
+      "rawFramePath": "debug_frames_fixed/frames/173834_ev001_bad_frame_raw.png",
+      "debugFramePath": "debug_frames_fixed/frames/173834_ev001_bad_frame_debug.png",
+      "debugMaskPath": "debug_frames_fixed/masks/173834_ev001_bad_frame_mask.png",
+      "roiX0": 216,
+      "roiX1": 504,
+      "yWeightedExg": null,
+      "yRidgeMean": 433.0232238769531,
+      "yMaskMedian": 437.0,
+      "yGaussSubpixel": null,
+      "lineK": 0.00979884805800771,
+      "lineB": 431.4706941275404,
+      "lineCenterX": 360.0,
+      "lineCenterY": 432.88172824789353,
+      "bboxX0": 0.0,
+      "bboxY0": 410.0,
+      "bboxX1": 287.0,
+      "bboxY1": 464.0,
+      "plateauReason": "TOO_FEW_GOOD_FRAMES",
+      "measureFrames": 0,
+      "stableFrames": 0
+    }
+  ]
+}

@@ -8,6 +8,11 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+try:
+    from PIL import Image, ImageOps
+except Exception:
+    Image = None
+    ImageOps = None
 
 # =========================
 # ВХОД / ВЫХОД
@@ -19,6 +24,7 @@ DEBUG_FRAMES_DIR = DEBUG_DIR / "frames"
 DEBUG_MASKS_DIR = DEBUG_DIR / "masks"
 
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".m4v"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 # =========================
 # ПАРАМЕТРЫ ДЕТЕКТА
@@ -49,9 +55,23 @@ PLATEAU_MIN_INLIER_FRACTION = 0.60
 PLATEAU_MIN_X_SPAN = 90.0
 PLATEAU_MAX_COMPONENT_HEIGHT = 80
 Y_CONSENSUS_SPAN = 3.5
-GAUSS_PEAK_THRESHOLD = 40.0
-GAUSS_MIN_VALID_COLUMNS = 10
+GAUSS_PEAK_THRESHOLD = 20.0
+GAUSS_MIN_VALID_COLUMNS = 5
 REPEAT_GROUP_SIZE = 3
+
+
+def load_image_frame_with_orientation(path: Path):
+    if Image is not None and ImageOps is not None:
+        try:
+            with Image.open(path) as img:
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                arr = np.array(img, dtype=np.uint8)
+            frame_bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+            return frame_bgr
+        except Exception:
+            pass
+
+    return cv2.imread(str(path))
 
 # =========================
 # ПРАВИЛА СТАТУСА
@@ -224,30 +244,44 @@ def extract_column_ridge(mask, signal_map):
     )
 
 
-def gauss_subpixel_center_from_columns(mask, signal_map):
+def gauss_subpixel_center_from_columns(mask, signal_map_gauss):
     h, w = mask.shape
     centers = []
     weights = []
+    margin = 5
 
-    for x in range(w):
-        # Не рассматриваем столбцы без пикселей выбранной компоненты.
-        if not np.any(mask[:, x] > 0):
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0 or len(ys) == 0:
+        return np.nan
+
+    x_min = int(np.min(xs))
+    x_max = int(np.max(xs))
+    y_min = int(np.min(ys))
+    y_max = int(np.max(ys))
+
+    y0_lim = max(0, y_min - margin)
+    y1_lim = min(h, y_max + margin + 1)
+    if y1_lim - y0_lim < 3:
+        return np.nan
+
+    for x in range(x_min, x_max + 1):
+        prof = signal_map_gauss[y0_lim:y1_lim, x].astype(np.float32).copy()
+        if prof.size < 3:
             continue
-
-        prof = signal_map[:, x].astype(np.float32).copy()
-        prof -= np.median(prof)
+        baseline = np.percentile(prof, 20)
+        prof -= baseline
         np.maximum(prof, 0.0, out=prof)
 
-        y0 = int(np.argmax(prof))
-        i0 = float(prof[y0])
+        local_y0 = int(np.argmax(prof))
+        i0 = float(prof[local_y0])
         if i0 < GAUSS_PEAK_THRESHOLD:
             continue
-        if y0 <= 0 or y0 >= h - 1:
+        if local_y0 <= 0 or local_y0 >= len(prof) - 1:
             continue
 
-        i_m1 = float(prof[y0 - 1])
-        i_p1 = float(prof[y0 + 1])
-        if i_m1 <= 0 or i0 <= 0 or i_p1 <= 0:
+        i_m1 = float(prof[local_y0 - 1])
+        i_p1 = float(prof[local_y0 + 1])
+        if not (i_m1 > 1e-3 and i0 > 1e-3 and i_p1 > 1e-3):
             continue
 
         li_m1 = np.log(i_m1)
@@ -261,7 +295,8 @@ def gauss_subpixel_center_from_columns(mask, signal_map):
         if not np.isfinite(delta):
             continue
 
-        center_y = float(y0) + float(delta)
+        global_y0 = y0_lim + local_y0
+        center_y = float(global_y0) + float(delta)
         if not np.isfinite(center_y):
             continue
 
@@ -551,10 +586,11 @@ def analyze_frame(frame_bgr):
         slope_dy_dx = fit_line_slope(selected_mask)
 
     signal_map = get_signal_map("intensity", exg, g, intensity)
+    signal_map_gauss = exg.astype(np.float32)
     ridge_xs, ridge_ys, ridge_scores = extract_column_ridge(selected_mask, signal_map)
     geom = robust_line_from_points(ridge_xs, ridge_ys, ridge_scores)
     y_ridge_mean = float(np.mean(ridge_ys)) if len(ridge_ys) else np.nan
-    y_gauss_subpixel = gauss_subpixel_center_from_columns(selected_mask, signal_map)
+    y_gauss_subpixel = gauss_subpixel_center_from_columns(selected_mask, signal_map_gauss)
 
     return {
         "frame_h": h,
@@ -729,11 +765,29 @@ def finalize_status(metrics):
 def iter_video_files(video_dir: Path):
     if not video_dir.exists():
         return []
-    return [p for p in sorted(video_dir.iterdir()) if p.is_file() and p.suffix.lower() in VIDEO_EXTS]
+    allowed_exts = VIDEO_EXTS | IMAGE_EXTS
+    return [p for p in sorted(video_dir.iterdir()) if p.is_file() and p.suffix.lower() in allowed_exts]
 
 
 def process_video(video_path: Path, writer, manifest_frames):
-    cap = cv2.VideoCapture(str(video_path))
+    is_image_input = video_path.suffix.lower() in IMAGE_EXTS
+    tmp_video_path = None
+    min_event_frames_required = 1 if is_image_input else MIN_EVENT_FRAMES
+    if is_image_input:
+        frame = load_image_frame_with_orientation(video_path)
+        if frame is not None:
+            tmp_video = video_path.with_suffix(".tmp_frame.mp4")
+            tmp_video_path = tmp_video
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer_tmp = cv2.VideoWriter(str(tmp_video), fourcc, 30.0, (frame.shape[1], frame.shape[0]))
+            if writer_tmp.isOpened():
+                for _ in range(3):
+                    writer_tmp.write(frame)
+                writer_tmp.release()
+        cap = cv2.VideoCapture(str(tmp_video_path)) if tmp_video_path is not None else cv2.VideoCapture()
+    else:
+        cap = cv2.VideoCapture(str(video_path))
+
     if not cap.isOpened():
         print(f"Не удалось открыть: {video_path.name}")
         return
@@ -745,6 +799,7 @@ def process_video(video_path: Path, writer, manifest_frames):
     numeric_id = extract_numeric_part(video_path.stem)
     frame_idx = 0
     event_idx = 0
+    read_frames = 0
 
     laser_on = False
     gap_frames = 0
@@ -821,7 +876,7 @@ def process_video(video_path: Path, writer, manifest_frames):
 
     def finalize_event():
         nonlocal event_idx, event_frames
-        if len(event_frames) < MIN_EVENT_FRAMES:
+        if len(event_frames) < min_event_frames_required:
             return
 
         event_idx += 1
@@ -968,6 +1023,7 @@ def process_video(video_path: Path, writer, manifest_frames):
         ret, frame = cap.read()
         if not ret:
             break
+        read_frames += 1
 
         frame_idx += 1
         if frame_idx % FRAME_STRIDE != 0:
@@ -1013,7 +1069,7 @@ def main():
     video_dir = Path(VIDEO_DIR)
     video_files = iter_video_files(video_dir)
     if not video_files:
-        raise FileNotFoundError(f"В папке '{VIDEO_DIR}' не найдено видео")
+        raise FileNotFoundError(f"В папке '{VIDEO_DIR}' не найдено видео/изображений")
 
     DEBUG_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
     DEBUG_MASKS_DIR.mkdir(parents=True, exist_ok=True)
