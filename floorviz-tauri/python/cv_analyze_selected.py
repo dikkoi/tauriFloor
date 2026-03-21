@@ -92,6 +92,48 @@ def image_point_xy_to_world_mm(x: float, y: float, h_i2w: np.ndarray):
     return float(w[0, 0, 0]), float(w[0, 0, 1])
 
 
+def load_floor_height_coeffs(marker_size_mm: float, gap_mm: float):
+    """
+    Коэффициенты h = a*x + b*y + c (мм над полом) по опорным точкам из height_model.
+    При ошибке импорта/подгонки — None.
+    """
+    try:
+        from height_model import default_reference_points_mm, fit_height_plane_robust
+
+        pts = default_reference_points_mm(marker_size_mm, gap_mm)
+        coeffs, _diag = fit_height_plane_robust(pts)
+        return coeffs
+    except Exception:
+        return None
+
+
+def real_floor_height_mm(floor_coeffs, x_px, y_px, h_i2w):
+    """
+    Высота над полом (мм) в выбранной точке кадра.
+
+    Важно про системы координат:
+    - Пиксель (x_px, y_px) сначала переводится гомографией H в (x_mm, y_mm) — это **координаты
+      в плоскости печати маркеров** (та же ось, что в aruco_calibration: x вправо, y «вниз»
+      по развёртке мишени), **не** «расстояние от верха кадра» и **не** вертикальная высота.
+    - Модель height_model: h_пол = a*x_mm + b*y_mm + c — **вертикальное** расстояние от пола
+      до точки **на плоскости мишени** в этих (x_mm, y_mm), откалиброванное по измеренным углам.
+
+    Ограничение: если лазер рисуется **не в плоскости маркеров** (например, только на полу перед
+    мишенью), одна гомография даёт пересечение луча с **плоскостью мишени**, а не истинную
+    точку на полу — тогда (x_mm, y_mm) и h_пол могут не соответствовать реальности.
+    """
+    if floor_coeffs is None or h_i2w is None:
+        return None
+    if x_px is None or y_px is None:
+        return None
+    if not np.isfinite(float(x_px)) or not np.isfinite(float(y_px)):
+        return None
+    x_mm, y_mm = image_point_xy_to_world_mm(float(x_px), float(y_px), h_i2w)
+    if x_mm is None or y_mm is None:
+        return None
+    return float(floor_coeffs.predict(x_mm, y_mm))
+
+
 def sanitize_homography_report(cal: dict) -> dict:
     """Убираем тяжёлый calibration_result из отчёта (при необходимости остаётся сводка)."""
     out = {k: v for k, v in cal.items() if k != "calibration_result"}
@@ -827,6 +869,7 @@ def process_video(
     expected_markers: int = DEFAULT_EXPECTED_MARKERS,
     initial_calibration_frame_count: int = DEFAULT_INITIAL_CALIBRATION_FRAMES,
     max_mean_abs_error_center_distance_mm: float = DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM,
+    floor_height_coeffs=None,
 ):
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
     tmp_video_path = None
@@ -1021,6 +1064,25 @@ def process_video(
         metrics["calibration_failure_detail"] = cal_report.get("failure_detail") or ""
         metrics["line_center_x_mm"] = line_center_x_mm
         metrics["line_center_y_mm"] = line_center_y_mm
+
+        xc_roi = 0.5 * (float(roi_x0) + float(roi_x1))
+        y_gauss_val = metrics["y_gauss_subpixel"]
+        metrics["y_weighted_exg_floor_mm"] = finite_or_none(
+            real_floor_height_mm(floor_height_coeffs, xc_roi, y_weighted_exg, h_i2w)
+        )
+        metrics["y_ridge_mean_floor_mm"] = finite_or_none(
+            real_floor_height_mm(floor_height_coeffs, xc_roi, y_ridge_mean, h_i2w)
+        )
+        metrics["y_mask_median_floor_mm"] = finite_or_none(
+            real_floor_height_mm(floor_height_coeffs, xc_roi, y_mask_median, h_i2w)
+        )
+        metrics["y_gauss_subpixel_floor_mm"] = finite_or_none(
+            real_floor_height_mm(floor_height_coeffs, xc_roi, y_gauss_val, h_i2w)
+        )
+        metrics["line_center_floor_mm"] = finite_or_none(
+            real_floor_height_mm(floor_height_coeffs, line_center_x, line_center_y, h_i2w)
+        )
+
         metrics["bbox_x0"] = bbox_x0
         metrics["bbox_y0"] = bbox_y0
         metrics["bbox_x1"] = bbox_x1
@@ -1039,6 +1101,11 @@ def process_video(
                 "yRidgeMean": y_ridge_mean,
                 "yMaskMedian": y_mask_median,
                 "yGaussSubpixel": metrics["y_gauss_subpixel"],
+                "yWeightedExgFloorMm": metrics["y_weighted_exg_floor_mm"],
+                "yRidgeMeanFloorMm": metrics["y_ridge_mean_floor_mm"],
+                "yMaskMedianFloorMm": metrics["y_mask_median_floor_mm"],
+                "yGaussSubpixelFloorMm": metrics["y_gauss_subpixel_floor_mm"],
+                "lineCenterFloorMm": metrics["line_center_floor_mm"],
                 "lineK": k,
                 "lineB": b,
                 "lineCenterX": line_center_x,
@@ -1046,6 +1113,9 @@ def process_video(
                 # serde rename_all camelCase: line_center_x_mm → lineCenterXMm
                 "lineCenterXMm": line_center_x_mm,
                 "lineCenterYMm": line_center_y_mm,
+                "floorHeightA": (float(floor_height_coeffs.a) if floor_height_coeffs is not None else None),
+                "floorHeightB": (float(floor_height_coeffs.b) if floor_height_coeffs is not None else None),
+                "floorHeightC": (float(floor_height_coeffs.c) if floor_height_coeffs is not None else None),
                 "homographyOk": bool(h_i2w is not None),
                 "calibrationFrameIdx": cal_report.get("calibration_frame_index"),
                 "calibrationMaeMm": cal_report.get("mean_abs_error_center_distance_mm"),
@@ -1123,6 +1193,8 @@ def main():
         payload.get("maxMeanAbsErrorCenterDistanceMm", DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM)
     )
 
+    floor_height_coeffs = load_floor_height_coeffs(marker_size_mm, gap_mm)
+
     video_dir = Path(VIDEO_DIR)
     video_files = iter_video_files(video_dir)
     if not video_files:
@@ -1177,6 +1249,11 @@ def main():
         "calibration_failure_detail",
         "line_center_x_mm",
         "line_center_y_mm",
+        "y_weighted_exg_floor_mm",
+        "y_ridge_mean_floor_mm",
+        "y_mask_median_floor_mm",
+        "y_gauss_subpixel_floor_mm",
+        "line_center_floor_mm",
         "bbox_x0",
         "bbox_y0",
         "bbox_x1",
@@ -1201,6 +1278,7 @@ def main():
                 expected_markers=expected_markers,
                 initial_calibration_frame_count=initial_calibration_frame_count,
                 max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
+                floor_height_coeffs=floor_height_coeffs,
             )
             print(f"Готово: {video_path.name}")
 
@@ -1216,6 +1294,15 @@ def main():
                 "expectedMarkers": expected_markers,
                 "initialCalibrationFrameCount": initial_calibration_frame_count,
                 "maxMeanAbsErrorCenterDistanceMm": max_mean_abs_error_center_distance_mm,
+                "floorHeightPlane": (
+                    {
+                        "a": floor_height_coeffs.a,
+                        "b": floor_height_coeffs.b,
+                        "c": floor_height_coeffs.c,
+                    }
+                    if floor_height_coeffs is not None
+                    else None
+                ),
                 "videos": calibration_reports,
             },
             hf,

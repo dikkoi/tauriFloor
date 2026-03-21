@@ -133,19 +133,43 @@ function imagePointToWorldMm(x, y, H) {
 
 function formatMmPair(xMm, yMm, digits = 1) {
   if (!Number.isFinite(xMm) || !Number.isFinite(yMm)) return "";
+  /* x_mm, y_mm — координаты в плоскости печати (как в Aruco), не пиксели «от верха кадра» */
   return `x=${formatMetric(xMm, digits)} mm, y=${formatMetric(yMm, digits)} mm`;
 }
 
-function formatYMetricWithMm(yPx, roiX0, roiX1, H, homographyOk) {
+function formatFloorHeightMm(hMm) {
+  if (!Number.isFinite(Number(hMm))) return "";
+  return `высота над полом: ${formatMetric(Number(hMm), 1)} mm`;
+}
+
+function predictFloorHeightMm(xMm, yMm, floorPlane) {
+  if (!floorPlane) return null;
+  const a = Number(floorPlane.a);
+  const b = Number(floorPlane.b);
+  const c = Number(floorPlane.c);
+  const x = Number(xMm);
+  const y = Number(yMm);
+  if (![a, b, c, x, y].every(Number.isFinite)) return null;
+  return a * x + b * y + c;
+}
+
+function formatYMetricWithMm(yPx, roiX0, roiX1, H, homographyOk, floorMm) {
   const px = formatMetric(yPx, 3);
-  if (!homographyOk || !H) return px;
+  if (!homographyOk || !H) {
+    if (Number.isFinite(Number(floorMm))) return `${px} (${formatFloorHeightMm(floorMm)})`;
+    return px;
+  }
   const x0 = Number(roiX0);
   const x1 = Number(roiX1);
   if (!Number.isFinite(yPx) || !Number.isFinite(x0) || !Number.isFinite(x1)) return px;
   const xc = 0.5 * (x0 + x1);
   const w = imagePointToWorldMm(xc, Number(yPx), H);
   if (!w) return px;
-  return `${px} (${formatMmPair(w.xMm, w.yMm)})`;
+  let s = `${px} (${formatMmPair(w.xMm, w.yMm)})`;
+  if (Number.isFinite(Number(floorMm))) {
+    s += ` (${formatFloorHeightMm(floorMm)})`;
+  }
+  return s;
 }
 
 function formatBLineWithMm(b, roiX0, H, homographyOk) {
@@ -175,13 +199,16 @@ function formatKLineWithMm(k, b, roiX0, roiX1, H, homographyOk) {
   return `${px} (slope ${formatMetric(slopeMm, 4)} mm/mm)`;
 }
 
-function formatManualCenterWithMm(manual, H, homographyOk) {
+function formatManualCenterWithMm(manual, H, homographyOk, floorPlane) {
   if (!manual || !Number.isFinite(Number(manual.x)) || !Number.isFinite(Number(manual.y))) return "—";
   const base = `y=${formatMetric(manual.y, 1)} x=${formatMetric(manual.x, 1)}`;
   if (!homographyOk || !H) return base;
   const w = imagePointToWorldMm(Number(manual.x), Number(manual.y), H);
   if (!w) return base;
-  return `${base} (${formatMmPair(w.xMm, w.yMm)})`;
+  let out = `${base} (${formatMmPair(w.xMm, w.yMm)})`;
+  const floorMm = predictFloorHeightMm(w.xMm, w.yMm, floorPlane);
+  if (Number.isFinite(Number(floorMm))) out += ` (${formatFloorHeightMm(floorMm)})`;
+  return out;
 }
 
 function formatLineCenterWithMm(activeFrame, H, homographyOk) {
@@ -189,8 +216,10 @@ function formatLineCenterWithMm(activeFrame, H, homographyOk) {
   const ly = Number(activeFrame?.lineCenterY);
   const xmm = activeFrame?.lineCenterXMm ?? activeFrame?.line_center_x_mm;
   const ymm = activeFrame?.lineCenterYMm ?? activeFrame?.line_center_y_mm;
+  const floorMm = activeFrame?.lineCenterFloorMm ?? activeFrame?.line_center_floor_mm;
   if (!Number.isFinite(lx) || !Number.isFinite(ly)) return "—";
   const base = `y=${formatMetric(ly, 1)} x=${formatMetric(lx, 1)}`;
+  let out = base;
   if (
     homographyOk &&
     xmm != null &&
@@ -198,13 +227,15 @@ function formatLineCenterWithMm(activeFrame, H, homographyOk) {
     Number.isFinite(Number(xmm)) &&
     Number.isFinite(Number(ymm))
   ) {
-    return `${base} (${formatMmPair(Number(xmm), Number(ymm))})`;
-  }
-  if (homographyOk && H) {
+    out = `${base} (${formatMmPair(Number(xmm), Number(ymm))})`;
+  } else if (homographyOk && H) {
     const w = imagePointToWorldMm(lx, ly, H);
-    if (w) return `${base} (${formatMmPair(w.xMm, w.yMm)})`;
+    if (w) out = `${base} (${formatMmPair(w.xMm, w.yMm)})`;
   }
-  return base;
+  if (Number.isFinite(Number(floorMm))) {
+    out += ` (${formatFloorHeightMm(floorMm)})`;
+  }
+  return out;
 }
 
 export function CVTab() {
@@ -218,7 +249,9 @@ export function CVTab() {
   const [activeFrameIdx, setActiveFrameIdx] = useState(0);
   const [previewSrc, setPreviewSrc] = useState("");
   const [previewMode, setPreviewMode] = useState("raw"); // "raw" | "overlay" | "mask"
-  const [arucoBusy, setArucoBusy] = useState(false);
+  /** null | «frame» — текущий кадр, «video» — обход видео */
+  const [arucoBusyMode, setArucoBusyMode] = useState(null);
+  const arucoBusy = arucoBusyMode !== null;
   const [arucoResultByFrame, setArucoResultByFrame] = useState(() => ({}));
   /** Пути к видео последнего успешного analyze_cv_videos — для ArUco по всему видео (каждый N-й кадр). */
   const [lastAnalyzeVideoPaths, setLastAnalyzeVideoPaths] = useState(() => []);
@@ -322,6 +355,11 @@ export function CVTab() {
 
   const homographyH = activeFrame?.homographyImageToWorld ?? activeFrame?.homography_image_to_world;
   const homographyOk = activeFrame?.homographyOk === true || activeFrame?.homography_ok === true;
+  const floorPlane = {
+    a: activeFrame?.floorHeightA ?? activeFrame?.floor_height_a,
+    b: activeFrame?.floorHeightB ?? activeFrame?.floor_height_b,
+    c: activeFrame?.floorHeightC ?? activeFrame?.floor_height_c,
+  };
 
   const getImageCoordsFromPointer = useCallback(
     (e) => {
@@ -758,82 +796,84 @@ export function CVTab() {
     }
   }, [selected]);
 
-  const handleArucoDetect = useCallback(async () => {
-    const arucoParams = {
+  const arucoParamsBase = useMemo(
+    () => ({
       markerSizeMm: 30,
       gapMm: 60,
       expectedMarkers: 4,
       arucoDictName: "DICT_4X4_50",
-    };
+    }),
+    []
+  );
 
-    if (lastAnalyzeVideoPaths.length > 0) {
-      setArucoBusy(true);
-      setArucoVideoSampleResult(null);
-      setStatus(
-        `Aruco: обход видео (каждый 10-й кадр), файлов: ${lastAnalyzeVideoPaths.length}…`
-      );
-      try {
-        const outJson =
-          lastAnalyzeOutDir && typeof lastAnalyzeOutDir === "string"
-            ? `${lastAnalyzeOutDir.replace(/[/\\]+$/, "")}/aruco_video_sample.json`
-            : undefined;
-        const result = await invoke("detect_aruco_video_sampled", {
-          request: {
-            videoPaths: lastAnalyzeVideoPaths,
-            frameStride: 10,
-            ...arucoParams,
-            ...(outJson ? { outputJsonPath: outJson } : {}),
-          },
-        });
-        setArucoVideoSampleResult(result);
-        const ok = !!result?.ok;
-        const msg = typeof result?.message === "string" ? result.message : "";
-        const nv = Array.isArray(result?.videos) ? result.videos.length : 0;
-        const aggAll = pickAruco(result, "aggregateAllVideos", "aggregate_all_videos");
-        const bk = aggAll?.by_key ?? aggAll?.byKey;
-        const nKeys = bk && typeof bk === "object" ? Object.keys(bk).length : 0;
-        setStatus(
-          ok
-            ? `Aruco (видео): OK • ${msg} • видео: ${nv} • метрик в сводке: ${nKeys}${outJson ? ` • JSON: aruco_video_sample.json` : ""}`
-            : `Aruco (видео): ${msg || "ошибка"}`
-        );
-      } catch (e) {
-        setStatus(`Aruco (видео): ошибка • ${String(e?.message ?? e)}`);
-      } finally {
-        setArucoBusy(false);
-      }
-      return;
-    }
-
+  /** Только текущий кадр во вьювере (raw); после успеха — SVG ArUco и режим Raw. */
+  const handleArucoDetect = useCallback(async () => {
     const imagePath = activeFrame?.rawFramePath;
     if (!imagePath) {
-      setStatus("Для Aruco нужен оригинальный кадр (rawFramePath) или сначала запустите анализ видео.");
+      setStatus("Для Aruco нужен оригинальный кадр (raw): сначала запустите анализ видео.");
       return;
     }
-    setArucoBusy(true);
-    setStatus("Aruco: детекция маркеров на оригинальном кадре…");
+    setArucoBusyMode("frame");
+    setStatus("Aruco: детекция маркеров на текущем кадре…");
     try {
       const result = await invoke("detect_aruco_on_frame", {
         request: {
           imagePath,
-          ...arucoParams,
+          ...arucoParamsBase,
         },
       });
       setArucoResultByFrame((prev) => ({ ...prev, [activeFrameKey]: result }));
       const ok = !!result?.ok;
       const msg = typeof result?.message === "string" ? result.message : "";
+      if (ok) {
+        setPreviewMode("raw");
+        setSvgArucoOverlayOn(true);
+      }
       setStatus(ok ? `Aruco: OK • ${msg}` : `Aruco: ошибка • ${msg || "детекция не выполнена"}`);
     } catch (e) {
       setStatus(`Aruco: ошибка вызова • ${String(e?.message ?? e)}`);
     } finally {
-      setArucoBusy(false);
+      setArucoBusyMode(null);
     }
-  }, [
-    activeFrame?.rawFramePath,
-    activeFrameKey,
-    lastAnalyzeVideoPaths,
-    lastAnalyzeOutDir,
-  ]);
+  }, [activeFrame?.rawFramePath, activeFrameKey, arucoParamsBase]);
+
+  /** Обход всех видео последнего анализа (каждый N-й кадр) — отдельная кнопка. */
+  const handleArucoVideoSampled = useCallback(async () => {
+    if (lastAnalyzeVideoPaths.length === 0) return;
+    setArucoBusyMode("video");
+    setArucoVideoSampleResult(null);
+    setStatus(`Aruco: обход видео (каждый 10-й кадр), файлов: ${lastAnalyzeVideoPaths.length}…`);
+    try {
+      const outJson =
+        lastAnalyzeOutDir && typeof lastAnalyzeOutDir === "string"
+          ? `${lastAnalyzeOutDir.replace(/[/\\]+$/, "")}/aruco_video_sample.json`
+          : undefined;
+      const result = await invoke("detect_aruco_video_sampled", {
+        request: {
+          videoPaths: lastAnalyzeVideoPaths,
+          frameStride: 10,
+          ...arucoParamsBase,
+          ...(outJson ? { outputJsonPath: outJson } : {}),
+        },
+      });
+      setArucoVideoSampleResult(result);
+      const ok = !!result?.ok;
+      const msg = typeof result?.message === "string" ? result.message : "";
+      const nv = Array.isArray(result?.videos) ? result.videos.length : 0;
+      const aggAll = pickAruco(result, "aggregateAllVideos", "aggregate_all_videos");
+      const bk = aggAll?.by_key ?? aggAll?.byKey;
+      const nKeys = bk && typeof bk === "object" ? Object.keys(bk).length : 0;
+      setStatus(
+        ok
+          ? `Aruco (видео): OK • ${msg} • видео: ${nv} • метрик в сводке: ${nKeys}${outJson ? ` • JSON: aruco_video_sample.json` : ""}`
+          : `Aruco (видео): ${msg || "ошибка"}`
+      );
+    } catch (e) {
+      setStatus(`Aruco (видео): ошибка • ${String(e?.message ?? e)}`);
+    } finally {
+      setArucoBusyMode(null);
+    }
+  }, [arucoParamsBase, lastAnalyzeVideoPaths, lastAnalyzeOutDir]);
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
@@ -1051,6 +1091,17 @@ export function CVTab() {
     [applySelection]
   );
 
+  const canGoPrevFrame = frames.length > 0 && activeFrameIdx > 0;
+  const canGoNextFrame = frames.length > 0 && activeFrameIdx < frames.length - 1;
+
+  const goPrevFrame = useCallback(() => {
+    setActiveFrameIdx((idx) => Math.max(0, idx - 1));
+  }, []);
+
+  const goNextFrame = useCallback(() => {
+    setActiveFrameIdx((idx) => Math.min(Math.max(0, frames.length - 1), idx + 1));
+  }, [frames.length]);
+
   return (
     <section className="cvShell" ref={shellRef}>
       <div className="cvHeader">
@@ -1142,19 +1193,19 @@ export function CVTab() {
                 type="button"
                 className={arucoBusy ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
                 onClick={handleArucoDetect}
-                disabled={
-                  arucoBusy ||
-                  (!activeFrame?.rawFramePath && lastAnalyzeVideoPaths.length === 0)
-                }
-                title={
-                  lastAnalyzeVideoPaths.length > 0
-                    ? "ArUco: каждый 10-й кадр по загруженным видео + сводка (JSON в папке прогона)"
-                    : !activeFrame?.rawFramePath
-                      ? "Нужен raw-кадр или сначала анализ видео"
-                      : "Детектировать Aruco на текущем raw-кадре"
-                }
+                disabled={arucoBusy || !activeFrame?.rawFramePath}
+                title="ArUco на текущем кадре во вьювере (raw). После OK включается SVG на Raw."
               >
-                {arucoBusy ? "Aruco…" : "Aruco"}
+                {arucoBusyMode === "frame" ? "Aruco…" : "Aruco"}
+              </button>
+              <button
+                type="button"
+                className={arucoBusy ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={handleArucoVideoSampled}
+                disabled={arucoBusy || lastAnalyzeVideoPaths.length === 0}
+                title="ArUco: каждый 10-й кадр по всем видео последнего анализа + сводка (JSON в папке прогона)"
+              >
+                {arucoBusyMode === "video" ? "Видео…" : "Видео"}
               </button>
             </div>
           )}
@@ -1178,6 +1229,32 @@ export function CVTab() {
             >
               {previewSrc ? (
                 <>
+                  {frames.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        className="cvPreviewNav cvPreviewNav--left"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={goPrevFrame}
+                        disabled={!canGoPrevFrame}
+                        aria-label="Предыдущий кадр"
+                        title="Предыдущий кадр"
+                      >
+                        ‹
+                      </button>
+                      <button
+                        type="button"
+                        className="cvPreviewNav cvPreviewNav--right"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={goNextFrame}
+                        disabled={!canGoNextFrame}
+                        aria-label="Следующий кадр"
+                        title="Следующий кадр"
+                      >
+                        ›
+                      </button>
+                    </>
+                  )}
                   <img
                     className="cvPreviewImg"
                     alt="preview"
@@ -1346,6 +1423,12 @@ export function CVTab() {
                       : "—"}
                   </span>
                 </div>
+                <div className="cvFrameMetaRow cvFrameMetaRow--hint">
+                  <span className="cvFrameMetaVal cvFrameMetaVal--hint" title="Гомография переводит пиксель в мм в плоскости печати; высота над полом — по модели по углам (вертикаль от пола).">
+                    (x,y) мм — в плоскости мишени; «высота над полом» — вертикально от пола. Если лазер не
+                    лежит в этой плоскости (только пол), оценка может смещаться.
+                  </span>
+                </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">y_weighted_exg</span>
                   <span className="cvFrameMetaVal">
@@ -1354,7 +1437,8 @@ export function CVTab() {
                       activeFrame?.roiX0,
                       activeFrame?.roiX1,
                       homographyH,
-                      homographyOk
+                      homographyOk,
+                      activeFrame?.yWeightedExgFloorMm ?? activeFrame?.y_weighted_exg_floor_mm
                     )}
                   </span>
                 </div>
@@ -1366,7 +1450,8 @@ export function CVTab() {
                       activeFrame?.roiX0,
                       activeFrame?.roiX1,
                       homographyH,
-                      homographyOk
+                      homographyOk,
+                      activeFrame?.yRidgeMeanFloorMm ?? activeFrame?.y_ridge_mean_floor_mm
                     )}
                   </span>
                 </div>
@@ -1378,7 +1463,8 @@ export function CVTab() {
                       activeFrame?.roiX0,
                       activeFrame?.roiX1,
                       homographyH,
-                      homographyOk
+                      homographyOk,
+                      activeFrame?.yMaskMedianFloorMm ?? activeFrame?.y_mask_median_floor_mm
                     )}
                   </span>
                 </div>
@@ -1390,7 +1476,8 @@ export function CVTab() {
                       activeFrame?.roiX0,
                       activeFrame?.roiX1,
                       homographyH,
-                      homographyOk
+                      homographyOk,
+                      activeFrame?.yGaussSubpixelFloorMm ?? activeFrame?.y_gauss_subpixel_floor_mm
                     )}
                   </span>
                 </div>
@@ -1398,7 +1485,7 @@ export function CVTab() {
                   <span className="cvFrameMetaKey">manual center</span>
                   <span className="cvFrameMetaVal">
                     {manualCenter
-                      ? formatManualCenterWithMm(manualCenter, homographyH, homographyOk)
+                      ? formatManualCenterWithMm(manualCenter, homographyH, homographyOk, floorPlane)
                       : "—"}
                   </span>
                 </div>
@@ -1450,7 +1537,7 @@ export function CVTab() {
                     className={svgArucoOverlayOn ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
                     disabled={!arucoResult || !previewSrc || previewMode !== "raw"}
                     onClick={() => setSvgArucoOverlayOn((v) => !v)}
-                    title="SVG overlay ArUco (только на Raw, после детекции)"
+                    title="SVG overlay ArUco (только на Raw, после детекции кнопкой Aruco)"
                   >
                     SVG
                   </button>

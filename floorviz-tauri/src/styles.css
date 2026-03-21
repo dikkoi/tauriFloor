@@ -157,6 +157,48 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   will-change: transform;
 }
 
+.cvPreviewNav {
+  position: absolute;
+  top: 50%;
+  z-index: 8;
+  transform: translateY(-50%);
+  width: 34px;
+  height: 44px;
+  border: 1px solid rgba(148, 163, 184, 0.7);
+  border-radius: 12px;
+  background: rgba(248, 250, 252, 0.92);
+  color: #0f172a;
+  font-size: 26px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.cvPreviewNav:hover:not(:disabled) {
+  background: rgba(219, 234, 254, 0.95);
+  border-color: rgba(37, 99, 235, 0.6);
+}
+
+.cvPreviewNav:active:not(:disabled) {
+  transform: translateY(-50%) scale(0.98);
+}
+
+.cvPreviewNav:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cvPreviewNav--left {
+  left: 10px;
+}
+
+.cvPreviewNav--right {
+  right: 10px;
+}
+
 .cvPreviewModes {
   display: flex;
   gap: 8px;
@@ -279,6 +321,19 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   color: #102033;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   word-break: break-word;
+}
+
+.cvFrameMetaRow--hint {
+  grid-template-columns: 1fr;
+  padding: 4px 0 10px;
+  border-bottom: 1px dashed #e2e8f0;
+}
+
+.cvFrameMetaVal--hint {
+  font-family: inherit;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.4;
 }
 
 .cvFrameMeta--aruco .cvFrameMetaRow {

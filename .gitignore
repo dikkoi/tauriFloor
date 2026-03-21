@@ -90,7 +90,20 @@ Thumbs.db
 # Data exports / measurements
 *.csv
 
+# JSON (data / generated; keep project configs tracked)
+*.json
+!**/package.json
+!**/package-lock.json
+!**/tsconfig.json
+!**/tsconfig.*.json
+!**/jsconfig.json
+!**/components.json
+!**/tauri.conf.json
+!**/capabilities/**/*.json
+!**/.vscode/extensions.json
+
 # Project-specific generated assets
 openCV/videos/
+openCV/.runs/
 *.mp4.json
 *.ogg.json

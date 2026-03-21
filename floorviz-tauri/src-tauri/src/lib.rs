@@ -409,6 +409,22 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     line_center_y_mm: Option<f64>,
     #[serde(default)]
+    floor_height_a: Option<f64>,
+    #[serde(default)]
+    floor_height_b: Option<f64>,
+    #[serde(default)]
+    floor_height_c: Option<f64>,
+    #[serde(default)]
+    y_weighted_exg_floor_mm: Option<f64>,
+    #[serde(default)]
+    y_ridge_mean_floor_mm: Option<f64>,
+    #[serde(default)]
+    y_mask_median_floor_mm: Option<f64>,
+    #[serde(default)]
+    y_gauss_subpixel_floor_mm: Option<f64>,
+    #[serde(default)]
+    line_center_floor_mm: Option<f64>,
+    #[serde(default)]
     homography_ok: Option<bool>,
     #[serde(default)]
     calibration_frame_idx: Option<i64>,
@@ -1010,6 +1026,14 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             line_center_y: None,
             line_center_x_mm: None,
             line_center_y_mm: None,
+            floor_height_a: None,
+            floor_height_b: None,
+            floor_height_c: None,
+            y_weighted_exg_floor_mm: None,
+            y_ridge_mean_floor_mm: None,
+            y_mask_median_floor_mm: None,
+            y_gauss_subpixel_floor_mm: None,
+            line_center_floor_mm: None,
             homography_ok: None,
             calibration_frame_idx: None,
             calibration_mae_mm: None,
