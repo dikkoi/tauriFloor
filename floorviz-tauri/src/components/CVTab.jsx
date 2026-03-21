@@ -21,6 +21,27 @@ function formatMetric(value, digits = 3) {
   return Number.isInteger(n) ? String(n) : n.toFixed(digits);
 }
 
+function pickAruco(obj, camel, snake) {
+  if (!obj || typeof obj !== "object") return undefined;
+  if (obj[camel] !== undefined && obj[camel] !== null) return obj[camel];
+  if (obj[snake] !== undefined && obj[snake] !== null) return obj[snake];
+  return undefined;
+}
+
+function formatMatrix3(m) {
+  if (!m || !Array.isArray(m)) return "—";
+  return m
+    .map((row) => (Array.isArray(row) ? row.map((v) => formatMetric(v, 5)).join(" ") : "—"))
+    .join(" | ");
+}
+
+function formatPointsPxShort(pts) {
+  if (!Array.isArray(pts) || !pts.length) return "—";
+  return pts
+    .map((p) => (Array.isArray(p) && p.length >= 2 ? `${formatMetric(p[0], 1)},${formatMetric(p[1], 1)}` : "—"))
+    .join(" | ");
+}
+
 export function CVTab() {
   const [items, setItems] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -91,6 +112,7 @@ export function CVTab() {
   }));
   const [previewPanning, setPreviewPanning] = useState(false);
   const [svgOverlayOn, setSvgOverlayOn] = useState(false);
+  const [svgArucoOverlayOn, setSvgArucoOverlayOn] = useState(false);
   const [svgLayers, setSvgLayers] = useState(() => ({
     roi: true,
     bbox: true,
@@ -101,6 +123,12 @@ export function CVTab() {
     yMaskMedian: true,
     yGauss: true,
     manualCenter: true,
+  }));
+  const [arucoSvgLayers, setArucoSvgLayers] = useState(() => ({
+    markerFrames: true,
+    markerIds: true,
+    orderedCenters: true,
+    orderedQuad: true,
   }));
   const [manualCenters, setManualCenters] = useState(() => ({})); // key -> {x,y}
   const [ctrlHover, setCtrlHover] = useState(null); // {cx,cy,x,y}
@@ -248,6 +276,113 @@ export function CVTab() {
       </svg>
     );
   }, [activeFrame, manualCenter, previewFit.naturalH, previewFit.naturalW, previewMode, svgLayers, svgOverlayOn]);
+
+  const arucoOverlaySvg = useMemo(() => {
+    if (!svgArucoOverlayOn) return null;
+    if (!previewFit?.naturalW || !previewFit?.naturalH) return null;
+    if (previewMode !== "raw") return null;
+    if (!arucoResult) return null;
+
+    const W = Number(previewFit.naturalW);
+    const H = Number(previewFit.naturalH);
+    if (!(W > 0 && H > 0)) return null;
+
+    const markers = pickAruco(arucoResult, "markers", "markers");
+    const imgPts = pickAruco(arucoResult, "imagePointsPxTlTrBrBl", "image_points_px_tl_tr_br_bl");
+
+    const stroke = "rgba(34, 197, 94, 0.95)";
+    const fill = "rgba(34, 197, 94, 0.12)";
+
+    const markerNodes = [];
+    if (Array.isArray(markers) && (arucoSvgLayers.markerFrames || arucoSvgLayers.markerIds)) {
+      markers.forEach((m, idx) => {
+        const corners = m?.corners;
+        if (!Array.isArray(corners) || corners.length < 4) return;
+        const pts = corners.map((c) => `${formatMetric(c[0], 3)},${formatMetric(c[1], 3)}`).join(" ");
+        let cx = 0;
+        let cy = 0;
+        corners.forEach((c) => {
+          cx += Number(c[0]);
+          cy += Number(c[1]);
+        });
+        cx /= corners.length;
+        cy /= corners.length;
+        markerNodes.push(
+          <g key={`mk-${m?.id ?? idx}`}>
+            {arucoSvgLayers.markerFrames && (
+              <polygon points={pts} fill={fill} stroke={stroke} strokeWidth="2" />
+            )}
+            {arucoSvgLayers.markerIds && (
+              <text
+                x={cx}
+                y={cy}
+                fill="rgba(15, 23, 42, 0.95)"
+                fontSize="14"
+                fontWeight="700"
+                textAnchor="middle"
+                dominantBaseline="middle"
+                stroke="rgba(255,255,255,0.85)"
+                strokeWidth="3"
+                paintOrder="stroke"
+              >
+                {String(m?.id ?? "")}
+              </text>
+            )}
+          </g>
+        );
+      });
+    }
+
+    const centerNodes = [];
+    if (Array.isArray(imgPts) && imgPts.length >= 2 && arucoSvgLayers.orderedCenters) {
+      imgPts.forEach((p, i) => {
+        if (!Array.isArray(p) || p.length < 2) return;
+        const x = Number(p[0]);
+        const y = Number(p[1]);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        centerNodes.push(
+          <circle key={`oc-${i}`} cx={x} cy={y} r="5" fill="rgba(250, 204, 21, 0.95)" stroke="rgba(15,23,42,0.5)" strokeWidth="1" />
+        );
+      });
+    }
+
+    let quadLine = null;
+    if (Array.isArray(imgPts) && imgPts.length >= 4 && arucoSvgLayers.orderedQuad) {
+      const pts = imgPts
+        .slice(0, 4)
+        .map((p) => (Array.isArray(p) && p.length >= 2 ? `${formatMetric(p[0], 3)},${formatMetric(p[1], 3)}` : null))
+        .filter(Boolean);
+      if (pts.length === 4) {
+        quadLine = (
+          <polyline
+            points={pts.join(" ")}
+            fill="none"
+            stroke="rgba(234, 179, 8, 0.95)"
+            strokeWidth="2"
+            strokeDasharray="6 4"
+          />
+        );
+      }
+    }
+
+    return (
+      <svg className="cvPreviewSvg cvPreviewSvg--aruco" viewBox={`0 0 ${W} ${H}`} width={W} height={H} aria-hidden="true">
+        {quadLine}
+        {centerNodes}
+        {markerNodes}
+      </svg>
+    );
+  }, [
+    arucoResult,
+    arucoSvgLayers.markerFrames,
+    arucoSvgLayers.markerIds,
+    arucoSvgLayers.orderedCenters,
+    arucoSvgLayers.orderedQuad,
+    previewFit.naturalH,
+    previewFit.naturalW,
+    previewMode,
+    svgArucoOverlayOn,
+  ]);
 
   const load = useCallback(async () => {
     setBusy(true);
@@ -437,6 +572,7 @@ export function CVTab() {
 
   useEffect(() => {
     setSvgOverlayOn(false);
+    setSvgArucoOverlayOn(false);
   }, [activeFrameIdx, previewMode]);
 
   useEffect(() => {
@@ -766,7 +902,7 @@ export function CVTab() {
                       }
                     }}
                   />
-                  {overlaySvg && (
+                  {(overlaySvg || arucoOverlaySvg) && (
                     <div
                       className="cvPreviewSvgWrap"
                       style={{
@@ -774,6 +910,7 @@ export function CVTab() {
                       }}
                     >
                       {overlaySvg}
+                      {arucoOverlaySvg}
                     </div>
                   )}
                   {ctrlHover && (
@@ -790,183 +927,296 @@ export function CVTab() {
                 </div>
               )}
             </div>
-            <div className="cvFrameMeta" aria-label="Метрики кадра">
-              <div className="cvFrameMetaTitleRow">
-                <div className="cvFrameMetaTitle">Данные кадра</div>
-                <button
-                  type="button"
-                  className={svgOverlayOn ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
-                  disabled={!activeFrame || !previewSrc || !(previewMode === "raw" || previewMode === "overlay")}
-                  onClick={() => {
-                    setSvgOverlayOn((v) => {
-                      const next = !v;
-                      return next;
-                    });
-                  }}
-                  title="SVG overlay поверх Raw"
-                >
-                  SVG
-                </button>
+            <div className="cvFrameMetaColumns" aria-label="Метрики кадра и ArUco">
+              <div className="cvFrameMeta cvFrameMeta--laser" aria-label="Метрики лазера">
+                <div className="cvFrameMetaTitleRow">
+                  <div className="cvFrameMetaTitle">Данные кадра</div>
+                  <button
+                    type="button"
+                    className={svgOverlayOn ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                    disabled={!activeFrame || !previewSrc || !(previewMode === "raw" || previewMode === "overlay")}
+                    onClick={() => {
+                      setSvgOverlayOn((v) => !v);
+                    }}
+                    title="SVG overlay (лазер): Raw / Overlay"
+                  >
+                    SVG
+                  </button>
+                </div>
+                <div className="cvFrameToggles" aria-label="Слои SVG overlay лазера">
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.roi}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, roi: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span>ROI</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.bbox}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, bbox: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span>bbox</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.line}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, line: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span>line</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.lineCenter}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, lineCenter: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--lc" /> <span>line center</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.yWeighted}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, yWeighted: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--w" /> <span>weighted</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.yRidgeMean}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, yRidgeMean: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--r" /> <span>ridge mean</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.yMaskMedian}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, yMaskMedian: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--m" /> <span>mask median</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.yGauss}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, yGauss: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--g" /> <span>gauss</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!svgLayers.manualCenter}
+                      onChange={(e) => setSvgLayers((p) => ({ ...p, manualCenter: e.target.checked }))}
+                      disabled={!svgOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--mc" /> <span>manual</span>
+                  </label>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">ROI x0</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX0, 0)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">ROI x1</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX1, 0)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">y_weighted_exg</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yWeightedExg, 3)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">y_ridge_mean</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yRidgeMean, 3)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">y_mask_median</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yMaskMedian, 3)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">y_gauss_subpixel</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yGaussSubpixel, 3)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">manual center</span>
+                  <span className="cvFrameMetaVal">
+                    {manualCenter ? `y=${formatMetric(manualCenter.y, 1)} x=${formatMetric(manualCenter.x, 1)}` : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">k (line)</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineK, 6)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">b (line)</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineB, 6)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">line center</span>
+                  <span className="cvFrameMetaVal">
+                    {activeFrame?.lineCenterX !== null &&
+                    activeFrame?.lineCenterX !== undefined &&
+                    activeFrame?.lineCenterY !== null &&
+                    activeFrame?.lineCenterY !== undefined
+                      ? `y=${formatMetric(activeFrame?.lineCenterY, 1)} x=${formatMetric(activeFrame?.lineCenterX, 1)}`
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">bbox</span>
+                  <span className="cvFrameMetaVal">
+                    {activeFrame?.bboxX0 !== null &&
+                    activeFrame?.bboxX0 !== undefined &&
+                    activeFrame?.bboxY0 !== null &&
+                    activeFrame?.bboxY0 !== undefined &&
+                    activeFrame?.bboxX1 !== null &&
+                    activeFrame?.bboxX1 !== undefined &&
+                    activeFrame?.bboxY1 !== null &&
+                    activeFrame?.bboxY1 !== undefined
+                      ? `${formatMetric(activeFrame?.bboxX0, 1)}, ${formatMetric(activeFrame?.bboxY0, 1)}; ${formatMetric(activeFrame?.bboxX1, 1)}, ${formatMetric(activeFrame?.bboxY1, 1)}`
+                      : "—"}
+                  </span>
+                </div>
               </div>
-              <div className="cvFrameToggles" aria-label="Слои SVG overlay">
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.roi}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, roi: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span>ROI</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.bbox}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, bbox: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span>bbox</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.line}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, line: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span>line</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.lineCenter}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, lineCenter: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span className="cvLegendDot cvLegendDot--lc" /> <span>line center</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.yWeighted}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, yWeighted: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span className="cvLegendDot cvLegendDot--w" /> <span>weighted</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.yRidgeMean}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, yRidgeMean: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span className="cvLegendDot cvLegendDot--r" /> <span>ridge mean</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.yMaskMedian}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, yMaskMedian: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span className="cvLegendDot cvLegendDot--m" /> <span>mask median</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.yGauss}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, yGauss: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span className="cvLegendDot cvLegendDot--g" /> <span>gauss</span>
-                </label>
-                <label className="cvToggle">
-                  <input
-                    type="checkbox"
-                    checked={!!svgLayers.manualCenter}
-                    onChange={(e) => setSvgLayers((p) => ({ ...p, manualCenter: e.target.checked }))}
-                    disabled={!svgOverlayOn}
-                  />
-                  <span className="cvLegendDot cvLegendDot--mc" /> <span>manual</span>
-                </label>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">ROI x0</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX0, 0)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">ROI x1</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX1, 0)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">y_weighted_exg</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yWeightedExg, 3)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">y_ridge_mean</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yRidgeMean, 3)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">y_mask_median</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yMaskMedian, 3)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">y_gauss_subpixel</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yGaussSubpixel, 3)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">manual center</span>
-                <span className="cvFrameMetaVal">
-                  {manualCenter ? `y=${formatMetric(manualCenter.y, 1)} x=${formatMetric(manualCenter.x, 1)}` : "—"}
-                </span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">aruco status</span>
-                <span className="cvFrameMetaVal">{arucoResult ? (arucoResult?.ok ? "ok" : "fail") : "—"}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">aruco ids</span>
-                <span className="cvFrameMetaVal">
-                  {Array.isArray(arucoResult?.detectedIds || arucoResult?.detected_ids) &&
-                  (arucoResult?.detectedIds || arucoResult?.detected_ids).length
-                    ? (arucoResult?.detectedIds || arucoResult?.detected_ids).join(", ")
-                    : "—"}
-                </span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">k (line)</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineK, 6)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">b (line)</span>
-                <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineB, 6)}</span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">line center</span>
-                <span className="cvFrameMetaVal">
-                  {activeFrame?.lineCenterX !== null &&
-                  activeFrame?.lineCenterX !== undefined &&
-                  activeFrame?.lineCenterY !== null &&
-                  activeFrame?.lineCenterY !== undefined
-                    ? `y=${formatMetric(activeFrame?.lineCenterY, 1)} x=${formatMetric(activeFrame?.lineCenterX, 1)}`
-                    : "—"}
-                </span>
-              </div>
-              <div className="cvFrameMetaRow">
-                <span className="cvFrameMetaKey">bbox</span>
-                <span className="cvFrameMetaVal">
-                  {activeFrame?.bboxX0 !== null &&
-                  activeFrame?.bboxX0 !== undefined &&
-                  activeFrame?.bboxY0 !== null &&
-                  activeFrame?.bboxY0 !== undefined &&
-                  activeFrame?.bboxX1 !== null &&
-                  activeFrame?.bboxX1 !== undefined &&
-                  activeFrame?.bboxY1 !== null &&
-                  activeFrame?.bboxY1 !== undefined
-                    ? `${formatMetric(activeFrame?.bboxX0, 1)}, ${formatMetric(activeFrame?.bboxY0, 1)}; ${formatMetric(activeFrame?.bboxX1, 1)}, ${formatMetric(activeFrame?.bboxY1, 1)}`
-                    : "—"}
-                </span>
+
+              <div className="cvFrameMeta cvFrameMeta--aruco" aria-label="ArUco">
+                <div className="cvFrameMetaTitleRow">
+                  <div className="cvFrameMetaTitle">ArUco</div>
+                  <button
+                    type="button"
+                    className={svgArucoOverlayOn ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                    disabled={!arucoResult || !previewSrc || previewMode !== "raw"}
+                    onClick={() => setSvgArucoOverlayOn((v) => !v)}
+                    title="SVG overlay ArUco (только на Raw, после детекции)"
+                  >
+                    SVG
+                  </button>
+                </div>
+                <div className="cvFrameToggles" aria-label="Слои SVG ArUco">
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!arucoSvgLayers.markerFrames}
+                      onChange={(e) => setArucoSvgLayers((p) => ({ ...p, markerFrames: e.target.checked }))}
+                      disabled={!svgArucoOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--arucoFrame" /> <span>рамки</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!arucoSvgLayers.markerIds}
+                      onChange={(e) => setArucoSvgLayers((p) => ({ ...p, markerIds: e.target.checked }))}
+                      disabled={!svgArucoOverlayOn}
+                    />
+                    <span>id</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!arucoSvgLayers.orderedCenters}
+                      onChange={(e) => setArucoSvgLayers((p) => ({ ...p, orderedCenters: e.target.checked }))}
+                      disabled={!svgArucoOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--arucoCenter" /> <span>центры</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!arucoSvgLayers.orderedQuad}
+                      onChange={(e) => setArucoSvgLayers((p) => ({ ...p, orderedQuad: e.target.checked }))}
+                      disabled={!svgArucoOverlayOn}
+                    />
+                    <span>TL→BL</span>
+                  </label>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">ok</span>
+                  <span className="cvFrameMetaVal">{arucoResult ? (arucoResult?.ok ? "true" : "false") : "—"}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">message</span>
+                  <span className="cvFrameMetaVal cvFrameMetaVal--clip" title={pickAruco(arucoResult, "message", "message") || ""}>
+                    {pickAruco(arucoResult, "message", "message") != null ? String(pickAruco(arucoResult, "message", "message")) : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">detected_ids</span>
+                  <span className="cvFrameMetaVal">
+                    {Array.isArray(pickAruco(arucoResult, "detectedIds", "detected_ids"))
+                      ? pickAruco(arucoResult, "detectedIds", "detected_ids").join(", ")
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">ordered_ids</span>
+                  <span className="cvFrameMetaVal">
+                    {Array.isArray(pickAruco(arucoResult, "orderedIdsTlTrBrBl", "ordered_ids_tl_tr_br_bl"))
+                      ? pickAruco(arucoResult, "orderedIdsTlTrBrBl", "ordered_ids_tl_tr_br_bl").join(", ")
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">image_points_px</span>
+                  <span className="cvFrameMetaVal cvFrameMetaVal--clip" title={formatPointsPxShort(pickAruco(arucoResult, "imagePointsPxTlTrBrBl", "image_points_px_tl_tr_br_bl"))}>
+                    {formatPointsPxShort(pickAruco(arucoResult, "imagePointsPxTlTrBrBl", "image_points_px_tl_tr_br_bl"))}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">world_points_mm</span>
+                  <span className="cvFrameMetaVal cvFrameMetaVal--clip" title={formatPointsPxShort(pickAruco(arucoResult, "worldPointsMmTlTrBrBl", "world_points_mm_tl_tr_br_bl"))}>
+                    {formatPointsPxShort(pickAruco(arucoResult, "worldPointsMmTlTrBrBl", "world_points_mm_tl_tr_br_bl"))}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">marker_size_mm</span>
+                  <span className="cvFrameMetaVal">{formatMetric(pickAruco(arucoResult, "markerSizeMm", "marker_size_mm"), 2)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">gap_mm</span>
+                  <span className="cvFrameMetaVal">{formatMetric(pickAruco(arucoResult, "gapMm", "gap_mm"), 2)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">first_frame_size</span>
+                  <span className="cvFrameMetaVal">
+                    {Array.isArray(pickAruco(arucoResult, "firstFrameSize", "first_frame_size"))
+                      ? pickAruco(arucoResult, "firstFrameSize", "first_frame_size").join(" × ")
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">markers</span>
+                  <span className="cvFrameMetaVal">
+                    {Array.isArray(pickAruco(arucoResult, "markers", "markers"))
+                      ? `${pickAruco(arucoResult, "markers", "markers").length} шт.`
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">H i→w</span>
+                  <span className="cvFrameMetaVal cvFrameMetaVal--clip" title={formatMatrix3(pickAruco(arucoResult, "homographyImageToWorld", "homography_image_to_world"))}>
+                    {formatMatrix3(pickAruco(arucoResult, "homographyImageToWorld", "homography_image_to_world"))}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">H w→i</span>
+                  <span className="cvFrameMetaVal cvFrameMetaVal--clip" title={formatMatrix3(pickAruco(arucoResult, "homographyWorldToImage", "homography_world_to_image"))}>
+                    {formatMatrix3(pickAruco(arucoResult, "homographyWorldToImage", "homography_world_to_image"))}
+                  </span>
+                </div>
               </div>
             </div>
           </div>

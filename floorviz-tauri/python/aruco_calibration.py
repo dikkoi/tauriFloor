@@ -57,6 +57,15 @@ def _detect_markers(
     return corners, ids, rejected
 
 
+def _markers_json_from_detection(corners: list[np.ndarray], ids: np.ndarray) -> list[dict[str, Any]]:
+    """Serialize detected markers with 4 corners each (for UI / SVG)."""
+    out: list[dict[str, Any]] = []
+    for i in range(len(ids)):
+        pts = np.asarray(corners[i], dtype=np.float32).reshape(4, 2)
+        out.append({"id": int(ids.flatten()[i]), "corners": pts.tolist()})
+    return out
+
+
 def _marker_centers(corners: list[np.ndarray], ids: np.ndarray) -> list[dict[str, Any]]:
     markers: list[dict[str, Any]] = []
     for i, marker_id in enumerate(ids.flatten().tolist()):
@@ -112,6 +121,7 @@ def _calibrate_from_frame(
     expected_markers: int,
 ) -> Dict[str, Any]:
     corners, ids, _ = _detect_markers(frame, aruco_dict_name)
+    markers_json = _markers_json_from_detection(corners, ids) if ids is not None else []
     if ids is None or len(ids) < expected_markers:
         detected_ids = [] if ids is None else [int(v) for v in ids.flatten().tolist()]
         return {
@@ -123,6 +133,9 @@ def _calibrate_from_frame(
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
             "world_points_mm_tl_tr_br_bl": None,
+            "markers": markers_json,
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": [int(frame.shape[1]), int(frame.shape[0])],
         }
 
@@ -146,6 +159,9 @@ def _calibrate_from_frame(
             "ordered_ids_tl_tr_br_bl": [int(m["id"]) for m in ordered],
             "image_points_px_tl_tr_br_bl": image_points.tolist(),
             "world_points_mm_tl_tr_br_bl": world_points.tolist(),
+            "markers": markers_json,
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": [int(frame.shape[1]), int(frame.shape[0])],
         }
 
@@ -158,6 +174,9 @@ def _calibrate_from_frame(
         "ordered_ids_tl_tr_br_bl": [int(m["id"]) for m in ordered],
         "image_points_px_tl_tr_br_bl": image_points.tolist(),
         "world_points_mm_tl_tr_br_bl": world_points.tolist(),
+        "markers": markers_json,
+        "marker_size_mm": float(marker_size_mm),
+        "gap_mm": float(gap_mm),
         "first_frame_size": [int(frame.shape[1]), int(frame.shape[0])],
     }
 
@@ -195,6 +214,9 @@ def calibrate_from_video_first_frame(
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
             "world_points_mm_tl_tr_br_bl": None,
+            "markers": [],
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": None,
         }
 
@@ -209,6 +231,9 @@ def calibrate_from_video_first_frame(
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
             "world_points_mm_tl_tr_br_bl": None,
+            "markers": [],
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": None,
         }
 
@@ -227,6 +252,9 @@ def calibrate_from_video_first_frame(
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
             "world_points_mm_tl_tr_br_bl": None,
+            "markers": [],
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": None,
         }
 
@@ -280,6 +308,9 @@ def calibrate_from_image_path(
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
             "world_points_mm_tl_tr_br_bl": None,
+            "markers": [],
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": None,
         }
 
@@ -294,6 +325,9 @@ def calibrate_from_image_path(
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
             "world_points_mm_tl_tr_br_bl": None,
+            "markers": [],
+            "marker_size_mm": float(marker_size_mm),
+            "gap_mm": float(gap_mm),
             "first_frame_size": None,
         }
 

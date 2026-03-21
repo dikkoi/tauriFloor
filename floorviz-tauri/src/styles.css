@@ -71,7 +71,9 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   border: 1px solid #d9e1ee;
   border-radius: 16px;
   padding: 12px;
-  width: min(1180px, calc(100vw - 28px));
+  width: 100%;
+  max-width: calc(100vw - 28px);
+  box-sizing: border-box;
 }
 
 .cvHeader {
@@ -169,7 +171,8 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 
 .cvPreviewRow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 260px;
+  /* Превью заметно шире блока метрик (справа два столбца данных) */
+  grid-template-columns: minmax(0, 1.85fr) minmax(340px, 1fr);
   gap: 10px;
   align-items: stretch;
 }
@@ -183,12 +186,26 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   max-width: 520px;
 }
 
+.cvFrameMetaColumns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  min-width: 0;
+  align-items: start;
+}
+
 .cvFrameMeta {
   border: 1px solid #d8e0eb;
   border-radius: 14px;
   background: #ffffff;
   padding: 10px 12px;
   min-height: 420px;
+  min-width: 0;
+}
+
+.cvFrameMeta--aruco {
+  border-color: rgba(34, 197, 94, 0.35);
+  background: linear-gradient(180deg, rgba(240, 253, 244, 0.65) 0%, #ffffff 48px);
 }
 
 .cvFrameMetaTitle {
@@ -225,6 +242,15 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   pointer-events: none;
 }
 
+.cvPreviewSvgWrap .cvPreviewSvg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  width: auto;
+  height: auto;
+}
+
 .cvPreviewSvg {
   display: block;
   width: auto;
@@ -253,6 +279,27 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   color: #102033;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
   word-break: break-word;
+}
+
+.cvFrameMeta--aruco .cvFrameMetaRow {
+  grid-template-columns: minmax(72px, 1fr) minmax(0, 1.4fr);
+}
+
+.cvFrameMetaVal--clip {
+  max-height: 4.8em;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  line-height: 1.35;
+}
+
+.cvLegendDot--arucoFrame {
+  background: rgba(34, 197, 94, 0.95);
+}
+
+.cvLegendDot--arucoCenter {
+  background: rgba(250, 204, 21, 0.95);
 }
 
 .cvFrameToggles {
@@ -388,6 +435,10 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 
   .cvFrameMeta {
     min-height: 0;
+  }
+
+  .cvFrameMetaColumns {
+    grid-template-columns: 1fr;
   }
 }
 
