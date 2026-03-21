@@ -238,29 +238,6 @@ def _stack_ordered_corners_image(ordered: list[dict[str, Any]]) -> np.ndarray:
     return np.vstack(rows)
 
 
-def _load_camera_calibration(path: str | Path | None) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Load camera matrix and distortion coefficients from .npz file."""
-    if path is None:
-        return None, None
-    p = Path(path)
-    if not p.is_file():
-        return None, None
-    try:
-        data = np.load(str(p))
-        K = data.get("cameraMatrix")
-        dist = data.get("distCoeffs")
-        if K is not None and dist is not None:
-            return np.asarray(K, dtype=np.float64), np.asarray(dist, dtype=np.float64)
-    except Exception:
-        pass
-    return None, None
-
-
-def _undistort_frame_bgr(frame: np.ndarray, K: np.ndarray, dist: np.ndarray) -> np.ndarray:
-    """Full-frame lens correction (same resolution as input). Used before ArUco on calibrated path."""
-    return cv2.undistort(frame, K, dist)
-
-
 def _seg_len_mm(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)))
 
@@ -506,48 +483,22 @@ def _compute_homographies_and_eval(
     }
 
 
-def _pipeline_result_to_json(r: dict[str, Any]) -> dict[str, Any]:
-    """Serialize a _compute_homographies_and_eval result into JSON-safe dict."""
-    return {
-        "homography_image_to_world_from_centers": None if r["h_i2w_c"] is None else r["h_i2w_c"].tolist(),
-        "homography_world_to_image_from_centers": None if r["h_w2i_c"] is None else r["h_w2i_c"].tolist(),
-        "homography_image_to_world_from_corners": None if r["h_i2w_k"] is None else r["h_i2w_k"].tolist(),
-        "homography_world_to_image_from_corners": None if r["h_w2i_k"] is None else r["h_w2i_k"].tolist(),
-        "image_points_px_tl_tr_br_bl": r["image_points_centers"].tolist(),
-        "image_points_corners_px": r["image_points_corners"].reshape(-1, 2).tolist(),
-        "evaluation": {
-            "from_centers": r["ev_c"],
-            "from_corners": r["ev_k"],
-            "comparison": r["comparison"],
-        },
-    }
-
-
 def _calibrate_from_frame(
     frame: np.ndarray,
     marker_size_mm: float,
     gap_mm: float,
     aruco_dict_name: str,
     expected_markers: int,
-    camera_matrix: np.ndarray | None = None,
-    dist_coeffs: np.ndarray | None = None,
 ) -> Dict[str, Any]:
-    """
-    Raw pipeline: detectMarkers(frame) → homography.
-
-    If camera_matrix + dist_coeffs are set, a second result is built as:
-    undistort(frame) → detectMarkers(undistorted_frame) → homography.
-    """
+    """detectMarkers(frame) → homography (centers + corners) + evaluation."""
     corners, ids, _ = _detect_markers(frame, aruco_dict_name)
     markers_json = _markers_json_from_detection(corners, ids) if ids is not None else []
-    has_calib = camera_matrix is not None and dist_coeffs is not None
 
     base_meta: dict[str, Any] = {
         "markers": markers_json,
         "marker_size_mm": float(marker_size_mm),
         "gap_mm": float(gap_mm),
         "first_frame_size": [int(frame.shape[1]), int(frame.shape[0])],
-        "camera_calibration_used": has_calib,
     }
 
     if ids is None or len(ids) < expected_markers:
@@ -563,7 +514,6 @@ def _calibrate_from_frame(
             "homography_image_to_world_from_corners": None,
             "homography_world_to_image_from_corners": None,
             "evaluation": None,
-            "undistorted": None,
             "detected_ids": detected_ids,
             "ordered_ids_tl_tr_br_bl": None,
             "image_points_px_tl_tr_br_bl": None,
@@ -593,7 +543,6 @@ def _calibrate_from_frame(
             "homography_image_to_world_from_corners": None,
             "homography_world_to_image_from_corners": None,
             "evaluation": None,
-            "undistorted": None,
             "detected_ids": [int(m["id"]) for m in marker_data],
             "ordered_ids_tl_tr_br_bl": [int(m["id"]) for m in ordered],
             "image_points_px_tl_tr_br_bl": raw["image_points_centers"].tolist(),
@@ -602,34 +551,6 @@ def _calibrate_from_frame(
             "world_points_corners_mm": raw["world_points_corners"].reshape(-1, 2).tolist(),
             **base_meta,
         }
-
-    undist_block: dict[str, Any] | None = None
-    if has_calib:
-        # Calibrated path: undistort full frame → detect markers → homography (not undistortPoints on corners).
-        frame_u = _undistort_frame_bgr(frame, camera_matrix, dist_coeffs)
-        corners_u, ids_u, _ = _detect_markers(frame_u, aruco_dict_name)
-        if ids_u is None or len(ids_u) < expected_markers:
-            n_det = 0 if ids_u is None else int(len(ids_u.flatten()))
-            undist_block = {
-                "pipeline": "undistort_frame_then_detect_markers",
-                "error": f"Detected {n_det} markers on undistorted frame, expected {expected_markers}.",
-            }
-        else:
-            markers_json_u = _markers_json_from_detection(corners_u, ids_u)
-            marker_data_u = _marker_centers(corners_u, ids_u)[:expected_markers]
-            ordered_u = _order_markers_clockwise_from_top_left(marker_data_u)
-            u = _compute_homographies_and_eval(ordered_u, marker_size_mm, gap_mm)
-            if u["centers_ok"]:
-                undist_block = {
-                    **_pipeline_result_to_json(u),
-                    "pipeline": "undistort_frame_then_detect_markers",
-                    "markers": markers_json_u,
-                }
-            else:
-                undist_block = {
-                    "pipeline": "undistort_frame_then_detect_markers",
-                    "error": "Failed to compute homography (centers) on undistorted frame.",
-                }
 
     return {
         "ok": True,
@@ -646,7 +567,6 @@ def _calibrate_from_frame(
             "from_corners": raw["ev_k"],
             "comparison": raw["comparison"],
         },
-        "undistorted": undist_block,
         "detected_ids": [int(v) for v in ids.flatten().tolist()],
         "ordered_ids_tl_tr_br_bl": [int(m["id"]) for m in ordered],
         "image_points_px_tl_tr_br_bl": raw["image_points_centers"].tolist(),
@@ -664,13 +584,8 @@ def calibrate_from_video_first_frame(
     aruco_dict_name: str = DEFAULT_ARUCO_DICT,
     expected_markers: int = 4,
     output_homography_path: str | Path | None = None,
-    camera_calibration_path: str | Path | None = None,
 ) -> Dict[str, Any]:
-    """
-    Detect ArUco markers on the first frame and compute homography.
-    If camera_calibration_path is provided, also produces undistorted results.
-    """
-    K, dist = _load_camera_calibration(camera_calibration_path)
+    """Detect ArUco markers on the first frame and compute homography."""
     path = Path(video_path)
     if not path.exists():
         return {
@@ -732,8 +647,6 @@ def calibrate_from_video_first_frame(
         gap_mm=gap_mm,
         aruco_dict_name=aruco_dict_name,
         expected_markers=expected_markers,
-        camera_matrix=K,
-        dist_coeffs=dist,
     )
 
     if result["ok"] and output_homography_path is not None:
@@ -780,9 +693,7 @@ def calibrate_from_image_path(
     gap_mm: float = GAP_MM,
     aruco_dict_name: str = DEFAULT_ARUCO_DICT,
     expected_markers: int = 4,
-    camera_calibration_path: str | Path | None = None,
 ) -> Dict[str, Any]:
-    K, dist = _load_camera_calibration(camera_calibration_path)
     path = Path(image_path)
     if not path.exists():
         return {
@@ -823,8 +734,6 @@ def calibrate_from_image_path(
         gap_mm=gap_mm,
         aruco_dict_name=aruco_dict_name,
         expected_markers=expected_markers,
-        camera_matrix=K,
-        dist_coeffs=dist,
     )
 
 
@@ -840,12 +749,6 @@ def _run_from_stdin_payload() -> bool:
     expected_markers = int(payload.get("expectedMarkers", 4))
     aruco_dict_name = str(payload.get("arucoDictName", DEFAULT_ARUCO_DICT))
 
-    cam_calib_path: str | None = payload.get("cameraCalibrationPath")
-    if cam_calib_path is None:
-        auto = Path(__file__).resolve().parent / "camera_calibration.npz"
-        if auto.is_file():
-            cam_calib_path = str(auto)
-
     if mode == "image":
         image_path = payload.get("imagePath")
         if not image_path:
@@ -856,7 +759,6 @@ def _run_from_stdin_payload() -> bool:
             gap_mm=gap_mm,
             aruco_dict_name=aruco_dict_name,
             expected_markers=expected_markers,
-            camera_calibration_path=cam_calib_path,
         )
     else:
         video_path = payload.get("videoPath")
@@ -870,7 +772,6 @@ def _run_from_stdin_payload() -> bool:
             aruco_dict_name=aruco_dict_name,
             expected_markers=expected_markers,
             output_homography_path=output_h_path,
-            camera_calibration_path=cam_calib_path,
         )
 
     print(json.dumps(result, ensure_ascii=True))
@@ -883,7 +784,7 @@ if __name__ == "__main__":
             raise SystemExit(0)
 
         # Fallback manual run:
-        # python aruco_calibration.py "path/to/video.mp4" "camera_calibration_h.npz"
+        # python aruco_calibration.py <video_path> [output_homography_npz]
         if len(sys.argv) < 2:
             print("Usage: python aruco_calibration.py <video_path> [output_homography_npz]")
             raise SystemExit(1)

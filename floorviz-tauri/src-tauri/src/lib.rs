@@ -97,7 +97,6 @@ struct ArucoDetectRequest {
     gap_mm: Option<f64>,
     expected_markers: Option<i64>,
     aruco_dict_name: Option<String>,
-    camera_calibration_path: Option<String>,
 }
 
 #[tauri::command]
@@ -700,56 +699,41 @@ fn json_eval_summary_num(summary: Option<&serde_json::Map<String, serde_json::Va
         .unwrap_or_default()
 }
 
-fn write_eval_rows(
-    lines: &mut Vec<String>,
-    rec: &ArucoCalibrationFrameRecord,
-    ev: &serde_json::Map<String, serde_json::Value>,
-    variant: &str,
-) {
-    let comp = ev
-        .get("comparison")
-        .and_then(|c| c.get("overall"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    for (method_key, method_label) in [("from_centers", "from_centers"), ("from_corners", "from_corners")] {
-        let part = ev.get(method_key).and_then(|v| v.as_object());
-        let summary = part.and_then(|p| p.get("summary")).and_then(|s| s.as_object());
-        let row = format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{}",
-            rec.saved_at_ms,
-            csv_escape_cell(&rec.label),
-            csv_escape_cell(&rec.raw_frame_path),
-            variant,
-            method_label,
-            json_eval_summary_num(summary, "mean_abs_error_width_mm"),
-            json_eval_summary_num(summary, "mean_abs_error_height_mm"),
-            json_eval_summary_num(summary, "mean_abs_error_center_distance_mm"),
-            json_eval_summary_num(summary, "rms_error_width_mm"),
-            json_eval_summary_num(summary, "rms_error_height_mm"),
-            json_eval_summary_num(summary, "rms_error_center_distance_mm"),
-            csv_escape_cell(comp)
-        );
-        lines.push(row);
-    }
-}
-
 fn write_aruco_evaluation_csv(path: &Path, store: &ArucoCalibrationStore) -> Result<(), String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push(
-        "saved_at_ms,frame_label,raw_frame_path,variant,method,mean_abs_error_width_mm,mean_abs_error_height_mm,mean_abs_error_center_distance_mm,rms_error_width_mm,rms_error_height_mm,rms_error_center_distance_mm,comparison_overall".to_string(),
+        "saved_at_ms,frame_label,raw_frame_path,method,mean_abs_error_width_mm,mean_abs_error_height_mm,mean_abs_error_center_distance_mm,rms_error_width_mm,rms_error_height_mm,rms_error_center_distance_mm,comparison_overall".to_string(),
     );
 
     for rec in store.frames.values() {
         let result = &rec.result;
+        let Some(ev) = result.get("evaluation").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let comp = ev
+            .get("comparison")
+            .and_then(|c| c.get("overall"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
 
-        if let Some(ev) = result.get("evaluation").and_then(|v| v.as_object()) {
-            write_eval_rows(&mut lines, rec, ev, "raw");
-        }
-
-        if let Some(undist) = result.get("undistorted").and_then(|v| v.as_object()) {
-            if let Some(ev) = undist.get("evaluation").and_then(|v| v.as_object()) {
-                write_eval_rows(&mut lines, rec, ev, "undistorted");
-            }
+        for (method_key, method_label) in [("from_centers", "from_centers"), ("from_corners", "from_corners")] {
+            let part = ev.get(method_key).and_then(|v| v.as_object());
+            let summary = part.and_then(|p| p.get("summary")).and_then(|s| s.as_object());
+            let row = format!(
+                "{},{},{},{},{},{},{},{},{},{},{}",
+                rec.saved_at_ms,
+                csv_escape_cell(&rec.label),
+                csv_escape_cell(&rec.raw_frame_path),
+                method_label,
+                json_eval_summary_num(summary, "mean_abs_error_width_mm"),
+                json_eval_summary_num(summary, "mean_abs_error_height_mm"),
+                json_eval_summary_num(summary, "mean_abs_error_center_distance_mm"),
+                json_eval_summary_num(summary, "rms_error_width_mm"),
+                json_eval_summary_num(summary, "rms_error_height_mm"),
+                json_eval_summary_num(summary, "rms_error_center_distance_mm"),
+                csv_escape_cell(comp)
+            );
+            lines.push(row);
         }
     }
 
@@ -1093,18 +1077,14 @@ fn detect_aruco_on_frame(request: ArucoDetectRequest) -> Result<serde_json::Valu
         .unwrap_or_else(|| "DICT_4X4_50".to_string());
 
     let script_path = resolve_python_script("aruco_calibration.py")?;
-    let mut payload_json = serde_json::json!({
+    let payload = serde_json::to_string(&serde_json::json!({
         "mode": "image",
         "imagePath": image_path.to_string_lossy().to_string(),
         "markerSizeMm": marker_size_mm,
         "gapMm": gap_mm,
         "expectedMarkers": expected_markers,
         "arucoDictName": aruco_dict_name
-    });
-    if let Some(ref cam_path) = request.camera_calibration_path {
-        payload_json["cameraCalibrationPath"] = serde_json::Value::String(cam_path.clone());
-    }
-    let payload = serde_json::to_string(&payload_json)
+    }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
 
     let raw = run_python_script(&script_path, &payload)?;
