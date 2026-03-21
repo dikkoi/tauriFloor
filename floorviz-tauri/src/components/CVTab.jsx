@@ -83,6 +83,10 @@ export function CVTab() {
   const [previewMode, setPreviewMode] = useState("raw"); // "raw" | "overlay" | "mask"
   const [arucoBusy, setArucoBusy] = useState(false);
   const [arucoResultByFrame, setArucoResultByFrame] = useState(() => ({}));
+  /** Пути к видео последнего успешного analyze_cv_videos — для ArUco по всему видео (каждый N-й кадр). */
+  const [lastAnalyzeVideoPaths, setLastAnalyzeVideoPaths] = useState(() => []);
+  const [lastAnalyzeOutDir, setLastAnalyzeOutDir] = useState("");
+  const [arucoVideoSampleResult, setArucoVideoSampleResult] = useState(null);
   const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
   const [previewTransform, dispatchPreviewTransform] = useReducer(
     (state, action) => {
@@ -592,6 +596,10 @@ export function CVTab() {
       const result = await invoke("analyze_cv_videos", { selectedPaths });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
       setFrames(normalized);
+      const outDir = result?.outDir ?? result?.out_dir ?? "";
+      setLastAnalyzeVideoPaths(selectedPaths);
+      setLastAnalyzeOutDir(typeof outDir === "string" ? outDir : "");
+      setArucoVideoSampleResult(null);
       setStatus(
         normalized.length
           ? `Анализ завершён • кадров: ${normalized.length}`
@@ -601,6 +609,8 @@ export function CVTab() {
       dispatchPreviewTransform({ type: "reset" });
     } catch (e) {
       setFrames([]);
+      setLastAnalyzeVideoPaths([]);
+      setLastAnalyzeOutDir("");
       setPreviewSrc("");
       setStatus(`Ошибка анализа: ${String(e?.message ?? e)}`);
     } finally {
@@ -609,9 +619,55 @@ export function CVTab() {
   }, [selected]);
 
   const handleArucoDetect = useCallback(async () => {
+    const arucoParams = {
+      markerSizeMm: 30,
+      gapMm: 60,
+      expectedMarkers: 4,
+      arucoDictName: "DICT_4X4_50",
+    };
+
+    if (lastAnalyzeVideoPaths.length > 0) {
+      setArucoBusy(true);
+      setArucoVideoSampleResult(null);
+      setStatus(
+        `Aruco: обход видео (каждый 10-й кадр), файлов: ${lastAnalyzeVideoPaths.length}…`
+      );
+      try {
+        const outJson =
+          lastAnalyzeOutDir && typeof lastAnalyzeOutDir === "string"
+            ? `${lastAnalyzeOutDir.replace(/[/\\]+$/, "")}/aruco_video_sample.json`
+            : undefined;
+        const result = await invoke("detect_aruco_video_sampled", {
+          request: {
+            videoPaths: lastAnalyzeVideoPaths,
+            frameStride: 10,
+            ...arucoParams,
+            ...(outJson ? { outputJsonPath: outJson } : {}),
+          },
+        });
+        setArucoVideoSampleResult(result);
+        const ok = !!result?.ok;
+        const msg = typeof result?.message === "string" ? result.message : "";
+        const nv = Array.isArray(result?.videos) ? result.videos.length : 0;
+        const aggAll = pickAruco(result, "aggregateAllVideos", "aggregate_all_videos");
+        const bk = aggAll?.by_key ?? aggAll?.byKey;
+        const nKeys = bk && typeof bk === "object" ? Object.keys(bk).length : 0;
+        setStatus(
+          ok
+            ? `Aruco (видео): OK • ${msg} • видео: ${nv} • метрик в сводке: ${nKeys}${outJson ? ` • JSON: aruco_video_sample.json` : ""}`
+            : `Aruco (видео): ${msg || "ошибка"}`
+        );
+      } catch (e) {
+        setStatus(`Aruco (видео): ошибка • ${String(e?.message ?? e)}`);
+      } finally {
+        setArucoBusy(false);
+      }
+      return;
+    }
+
     const imagePath = activeFrame?.rawFramePath;
     if (!imagePath) {
-      setStatus("Для Aruco нужен оригинальный кадр (rawFramePath).");
+      setStatus("Для Aruco нужен оригинальный кадр (rawFramePath) или сначала запустите анализ видео.");
       return;
     }
     setArucoBusy(true);
@@ -620,10 +676,7 @@ export function CVTab() {
       const result = await invoke("detect_aruco_on_frame", {
         request: {
           imagePath,
-          markerSizeMm: 30,
-          gapMm: 60,
-          expectedMarkers: 4,
-          arucoDictName: "DICT_4X4_50",
+          ...arucoParams,
         },
       });
       setArucoResultByFrame((prev) => ({ ...prev, [activeFrameKey]: result }));
@@ -635,7 +688,12 @@ export function CVTab() {
     } finally {
       setArucoBusy(false);
     }
-  }, [activeFrame?.rawFramePath, activeFrameKey]);
+  }, [
+    activeFrame?.rawFramePath,
+    activeFrameKey,
+    lastAnalyzeVideoPaths,
+    lastAnalyzeOutDir,
+  ]);
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
@@ -944,8 +1002,17 @@ export function CVTab() {
                 type="button"
                 className={arucoBusy ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
                 onClick={handleArucoDetect}
-                disabled={arucoBusy || !activeFrame?.rawFramePath}
-                title={!activeFrame?.rawFramePath ? "Для Aruco нужен оригинальный кадр" : "Детектировать Aruco на raw-кадре"}
+                disabled={
+                  arucoBusy ||
+                  (!activeFrame?.rawFramePath && lastAnalyzeVideoPaths.length === 0)
+                }
+                title={
+                  lastAnalyzeVideoPaths.length > 0
+                    ? "ArUco: каждый 10-й кадр по загруженным видео + сводка (JSON в папке прогона)"
+                    : !activeFrame?.rawFramePath
+                      ? "Нужен raw-кадр или сначала анализ видео"
+                      : "Детектировать Aruco на текущем raw-кадре"
+                }
               >
                 {arucoBusy ? "Aruco…" : "Aruco"}
               </button>
@@ -1195,6 +1262,31 @@ export function CVTab() {
                     SVG
                   </button>
                 </div>
+                {arucoVideoSampleResult && (
+                  <div className="cvFrameMetaRow">
+                    <span className="cvFrameMetaKey">видео (все кадры)</span>
+                    <span
+                      className="cvFrameMetaVal cvFrameMetaVal--clip"
+                      title={JSON.stringify(
+                        pickAruco(arucoVideoSampleResult, "aggregateAllVideos", "aggregate_all_videos") ?? null
+                      )}
+                    >
+                      {arucoVideoSampleResult?.ok ? "OK" : "fail"} • stride{" "}
+                      {pickAruco(arucoVideoSampleResult, "frameStride", "frame_stride") ?? "—"} •{" "}
+                      {(() => {
+                        const agg = pickAruco(
+                          arucoVideoSampleResult,
+                          "aggregateAllVideos",
+                          "aggregate_all_videos"
+                        );
+                        const bk = agg?.by_key ?? agg?.byKey;
+                        return bk && typeof bk === "object"
+                          ? `${Object.keys(bk).length} метрик`
+                          : "—";
+                      })()}
+                    </span>
+                  </div>
+                )}
                 <div className="cvFrameToggles" aria-label="Слои SVG ArUco">
                   <label className="cvToggle">
                     <input

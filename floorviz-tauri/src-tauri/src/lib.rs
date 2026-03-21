@@ -99,6 +99,21 @@ struct ArucoDetectRequest {
     aruco_dict_name: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArucoVideoSampleRequest {
+    video_paths: Vec<String>,
+    #[serde(default)]
+    frame_stride: Option<u32>,
+    marker_size_mm: Option<f64>,
+    gap_mm: Option<f64>,
+    expected_markers: Option<i64>,
+    aruco_dict_name: Option<String>,
+    /// If set, full JSON is written here (must be under openCV/).
+    #[serde(default)]
+    output_json_path: Option<String>,
+}
+
 #[tauri::command]
 fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
     let path = Path::new(folder_path);
@@ -419,6 +434,24 @@ fn resolve_cv_root_dir() -> Result<PathBuf, String> {
         .parent()
         .map(|p| p.to_path_buf())
         .ok_or_else(|| "Не удалось определить корневую папку openCV (нет parent у openCV/videos).".to_string())
+}
+
+/// Проверка, что путь (или существующий префикс-предок) лежит внутри `dir` (для новых файлов).
+fn path_is_under_dir(out_path: &Path, dir: &Path) -> bool {
+    let Ok(root) = dir.canonicalize() else {
+        return false;
+    };
+    let mut base = out_path;
+    while let Some(p) = base.parent() {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(can) = p.canonicalize() {
+            return can.starts_with(&root);
+        }
+        base = p;
+    }
+    false
 }
 
 fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
@@ -1102,6 +1135,63 @@ fn detect_aruco_on_frame(request: ArucoDetectRequest) -> Result<serde_json::Valu
 }
 
 #[tauri::command]
+fn detect_aruco_video_sampled(request: ArucoVideoSampleRequest) -> Result<serde_json::Value, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    if request.video_paths.is_empty() {
+        return Err("Нужен хотя бы один путь к видео.".to_string());
+    }
+    for vp in &request.video_paths {
+        let p = PathBuf::from(vp);
+        if !p.is_file() {
+            return Err(format!("Видео не найдено: {}", vp));
+        }
+        if !is_path_inside_dir(&p, &cv_root) {
+            return Err(format!("Запрещено: файл вне openCV/: {}", vp));
+        }
+    }
+
+    let marker_size_mm = request.marker_size_mm.unwrap_or(30.0);
+    let gap_mm = request.gap_mm.unwrap_or(60.0);
+    let expected_markers = request.expected_markers.unwrap_or(4).max(1);
+    let aruco_dict_name = request
+        .aruco_dict_name
+        .clone()
+        .unwrap_or_else(|| "DICT_4X4_50".to_string());
+    let frame_stride = request.frame_stride.unwrap_or(10).max(1);
+
+    let script_path = resolve_python_script("aruco_calibration.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "mode": "video_sample",
+        "videoPaths": request.video_paths,
+        "frameStride": frame_stride,
+        "markerSizeMm": marker_size_mm,
+        "gapMm": gap_mm,
+        "expectedMarkers": expected_markers,
+        "arucoDictName": aruco_dict_name
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script(&script_path, &payload)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+
+    if let Some(ref out_str) = request.output_json_path {
+        let out_path = PathBuf::from(out_str);
+        if !path_is_under_dir(&out_path, &cv_root) {
+            return Err("outputJsonPath должен быть внутри openCV/.".to_string());
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку для JSON: {}", e))?;
+        }
+        let pretty = serde_json::to_string_pretty(&parsed)
+            .map_err(|e| format!("Не удалось сериализовать JSON: {}", e))?;
+        fs::write(&out_path, pretty).map_err(|e| format!("Не удалось записать aruco JSON: {}", e))?;
+    }
+
+    Ok(parsed)
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -1157,6 +1247,7 @@ pub fn run() {
             analyze_cv_videos,
             read_image_data_url,
             detect_aruco_on_frame,
+            detect_aruco_video_sampled,
             compute_supporting_plane,
             compute_optimal_leveling_plane
         ])

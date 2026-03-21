@@ -577,6 +577,218 @@ def _calibrate_from_frame(
     }
 
 
+def _metrics_for_aggregate(result: dict[str, Any]) -> dict[str, float]:
+    """Скалярные метрики из одного успешного кадра для последующей агрегации min/max/mean/range."""
+    out: dict[str, float] = {}
+    if not result.get("ok"):
+        return out
+
+    ev = result.get("evaluation") or {}
+    for src in ("from_centers", "from_corners"):
+        part = ev.get(src) or {}
+        summ = part.get("summary") or {}
+        for k, v in summ.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[f"{src}.summary.{k}"] = float(v)
+        for pm in part.get("per_marker") or []:
+            role = str(pm.get("marker_role", "?"))
+            if pm.get("width_mm") is not None:
+                out[f"{src}.per_marker.{role}.width_mm"] = float(pm["width_mm"])
+            if pm.get("height_mm") is not None:
+                out[f"{src}.per_marker.{role}.height_mm"] = float(pm["height_mm"])
+            cw = pm.get("center_world_mm")
+            if isinstance(cw, (list, tuple)) and len(cw) >= 2:
+                out[f"{src}.per_marker.{role}.center_world_x_mm"] = float(cw[0])
+                out[f"{src}.per_marker.{role}.center_world_y_mm"] = float(cw[1])
+        for cd in part.get("center_distances_mm") or []:
+            pair = str(cd.get("pair", "?"))
+            if cd.get("distance_mm") is not None:
+                out[f"{src}.center_dist_mm.{pair}"] = float(cd["distance_mm"])
+
+    px = result.get("pixel_data") or {}
+    for m in px.get("markers_ordered") or []:
+        role = str(m.get("marker_role", "?"))
+        sz = m.get("size_in_image_px") or {}
+        for k in ("mean_edge_px", "bbox_width_px", "bbox_height_px"):
+            if sz.get(k) is not None:
+                out[f"pixel.{role}.{k}"] = float(sz[k])
+
+    img_pts = result.get("image_points_px_tl_tr_br_bl") or []
+    roles = ("TL", "TR", "BR", "BL")
+    for i, role in enumerate(roles):
+        if i < len(img_pts) and isinstance(img_pts[i], (list, tuple)) and len(img_pts[i]) >= 2:
+            out[f"image_center_px.{role}.x"] = float(img_pts[i][0])
+            out[f"image_center_px.{role}.y"] = float(img_pts[i][1])
+
+    ipc = result.get("image_points_corners_px") or []
+    for i, xy in enumerate(ipc):
+        if isinstance(xy, (list, tuple)) and len(xy) >= 2:
+            out[f"image_corner_px.{i}.x"] = float(xy[0])
+            out[f"image_corner_px.{i}.y"] = float(xy[1])
+
+    wmm = result.get("world_points_corners_mm") or []
+    for i, xy in enumerate(wmm):
+        if isinstance(xy, (list, tuple)) and len(xy) >= 2:
+            out[f"world_corner_mm.{i}.x"] = float(xy[0])
+            out[f"world_corner_mm.{i}.y"] = float(xy[1])
+
+    return out
+
+
+def _aggregate_numeric_series(rows: list[dict[str, float]]) -> dict[str, Any]:
+    """По списку flat-словарей метрик: min, max, mean, range (max-min) для каждого ключа."""
+    if not rows:
+        return {"keys": [], "by_key": {}}
+
+    all_keys: set[str] = set()
+    for r in rows:
+        all_keys.update(r.keys())
+    by_key: dict[str, Any] = {}
+    for key in sorted(all_keys):
+        vals = [r[key] for r in rows if key in r and np.isfinite(r[key])]
+        if not vals:
+            continue
+        arr = np.asarray(vals, dtype=np.float64)
+        mn = float(np.min(arr))
+        mx = float(np.max(arr))
+        by_key[key] = {
+            "min": round(mn, 6),
+            "max": round(mx, 6),
+            "mean": round(float(np.mean(arr)), 6),
+            "range": round(mx - mn, 6),
+            "count": len(vals),
+        }
+    return {"keys": list(by_key.keys()), "by_key": by_key}
+
+
+def calibrate_video_sampled_frames(
+    video_path: str | Path,
+    marker_size_mm: float = MARKER_SIZE_MM,
+    gap_mm: float = GAP_MM,
+    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
+    expected_markers: int = 4,
+    frame_stride: int = 10,
+) -> Dict[str, Any]:
+    """
+    Для каждого кадра с индексом 0, frame_stride, 2*frame_stride, ... — вызов _calibrate_from_frame.
+    Возвращает JSON с результатами по кадрам и агрегатами по всем успешным кадрам.
+    """
+    path = Path(video_path)
+    if not path.is_file():
+        return {
+            "ok": False,
+            "message": f"Video file not found: {path}",
+            "video_path": str(path),
+            "frame_stride": int(frame_stride),
+            "frames": [],
+            "aggregate": None,
+        }
+
+    stride = max(1, int(frame_stride))
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return {
+            "ok": False,
+            "message": f"Cannot open video: {path}",
+            "video_path": str(path),
+            "frame_stride": stride,
+            "frames": [],
+            "aggregate": None,
+        }
+
+    total_guess = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    frames_out: list[dict[str, Any]] = []
+    metric_rows: list[dict[str, float]] = []
+
+    idx = 0
+    while True:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            break
+
+        one = _calibrate_from_frame(
+            frame=frame,
+            marker_size_mm=marker_size_mm,
+            gap_mm=gap_mm,
+            aruco_dict_name=aruco_dict_name,
+            expected_markers=expected_markers,
+        )
+        entry: dict[str, Any] = {
+            "frame_index": idx,
+            "result": one,
+        }
+        if one.get("ok"):
+            entry["metrics_flat"] = _metrics_for_aggregate(one)
+            metric_rows.append(entry["metrics_flat"])
+
+        frames_out.append(entry)
+
+        idx += stride
+        if total_guess > 0 and idx >= total_guess:
+            break
+
+    cap.release()
+
+    agg = _aggregate_numeric_series(metric_rows)
+    ok_any = any((f["result"].get("ok") for f in frames_out))
+
+    return {
+        "ok": ok_any,
+        "message": f"Sampled {len(frames_out)} frame(s) (stride={stride}).",
+        "video_path": str(path.resolve()),
+        "frame_stride": stride,
+        "video_frame_count_reported": total_guess,
+        "frames_sampled": len(frames_out),
+        "marker_size_mm": float(marker_size_mm),
+        "gap_mm": float(gap_mm),
+        "frames": frames_out,
+        "aggregate": agg,
+    }
+
+
+def calibrate_videos_sampled_batch(
+    video_paths: list[str | Path],
+    marker_size_mm: float = MARKER_SIZE_MM,
+    gap_mm: float = GAP_MM,
+    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
+    expected_markers: int = 4,
+    frame_stride: int = 10,
+) -> Dict[str, Any]:
+    """Несколько видео: для каждого — calibrate_video_sampled_frames, плюс aggregate_all_videos по всем успешным кадрам."""
+    paths = [Path(p) for p in video_paths]
+    stride = max(1, int(frame_stride))
+    videos: list[dict[str, Any]] = []
+    all_metric_rows: list[dict[str, float]] = []
+
+    for p in paths:
+        one = calibrate_video_sampled_frames(
+            video_path=p,
+            marker_size_mm=marker_size_mm,
+            gap_mm=gap_mm,
+            aruco_dict_name=aruco_dict_name,
+            expected_markers=expected_markers,
+            frame_stride=stride,
+        )
+        videos.append(one)
+        for fr in one.get("frames") or []:
+            if fr.get("result", {}).get("ok") and fr.get("metrics_flat"):
+                all_metric_rows.append(fr["metrics_flat"])
+
+    agg_all = _aggregate_numeric_series(all_metric_rows)
+    ok_any = any(bool(v.get("ok")) for v in videos)
+
+    return {
+        "ok": ok_any,
+        "message": f"Processed {len(videos)} video(s), stride={stride}.",
+        "frame_stride": stride,
+        "marker_size_mm": float(marker_size_mm),
+        "gap_mm": float(gap_mm),
+        "videos": videos,
+        "aggregate_all_videos": agg_all,
+    }
+
+
 def calibrate_from_video_first_frame(
     video_path: str | Path,
     marker_size_mm: float = MARKER_SIZE_MM,
@@ -760,10 +972,25 @@ def _run_from_stdin_payload() -> bool:
             aruco_dict_name=aruco_dict_name,
             expected_markers=expected_markers,
         )
+    elif mode == "video_sample":
+        vpaths = payload.get("videoPaths") or payload.get("video_paths")
+        if not vpaths:
+            raise ValueError("videoPaths is required when mode='video_sample'.")
+        if isinstance(vpaths, str):
+            vpaths = [vpaths]
+        frame_stride = int(payload.get("frameStride", payload.get("frame_stride", 10)))
+        result = calibrate_videos_sampled_batch(
+            video_paths=list(vpaths),
+            marker_size_mm=marker_size_mm,
+            gap_mm=gap_mm,
+            aruco_dict_name=aruco_dict_name,
+            expected_markers=expected_markers,
+            frame_stride=frame_stride,
+        )
     else:
         video_path = payload.get("videoPath")
         if not video_path:
-            raise ValueError("videoPath is required when mode is not 'image'.")
+            raise ValueError("videoPath is required when mode is not 'image' or 'video_sample'.")
         output_h_path = payload.get("outputHomographyPath")
         result = calibrate_from_video_first_frame(
             video_path=video_path,
