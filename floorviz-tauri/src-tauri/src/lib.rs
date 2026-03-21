@@ -384,6 +384,9 @@ struct CvAnalyzeFrame {
     debug_frame_path: String,
     debug_mask_path: String,
     label: String,
+    /// Имя исходного видеофайла (для группировки кадров при bulk-анализе).
+    #[serde(default)]
+    video_file: Option<String>,
     #[serde(default)]
     roi_x0: Option<i64>,
     #[serde(default)]
@@ -1014,6 +1017,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             debug_frame_path: p.to_string_lossy().to_string(),
             debug_mask_path: mask_path.to_string_lossy().to_string(),
             label,
+            video_file: None,
             roi_x0: None,
             roi_x1: None,
             y_weighted_exg: None,

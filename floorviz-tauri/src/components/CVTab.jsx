@@ -238,6 +238,12 @@ function formatLineCenterWithMm(activeFrame, H, homographyOk) {
   return out;
 }
 
+function getFrameVideoFile(frame) {
+  if (!frame || typeof frame !== "object") return "";
+  const v = frame.videoFile ?? frame.video_file;
+  return typeof v === "string" && v.length ? v : "";
+}
+
 export function CVTab() {
   const [items, setItems] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -258,6 +264,8 @@ export function CVTab() {
   const [lastAnalyzeOutDir, setLastAnalyzeOutDir] = useState("");
   const [arucoVideoSampleResult, setArucoVideoSampleResult] = useState(null);
   const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
+  /** «combined» — одна лента; «perVideo» — отдельная лента на каждый файл (при bulk-анализе). */
+  const [thumbStripMode, setThumbStripMode] = useState("combined");
   const [previewTransform, dispatchPreviewTransform] = useReducer(
     (state, action) => {
       if (action?.type === "reset") return { zoom: 1, pan: { x: 0, y: 0 } };
@@ -710,30 +718,55 @@ export function CVTab() {
 
   const bulkLabel = bulkActive ? "bulk: клики добавляют/убирают" : "клик выбирает один";
 
+  const showThumbStripModeSwitch = lastAnalyzeVideoPaths.length > 1 && frames.length > 0;
+
+  const thumbStripGroups = useMemo(() => {
+    if (!frames.length) return [];
+    if (!showThumbStripModeSwitch || thumbStripMode !== "perVideo") {
+      return [{ key: "__all__", label: "", indices: frames.map((_, i) => i) }];
+    }
+    const order = new Map();
+    lastAnalyzeVideoPaths.forEach((p, i) => {
+      const base = String(p).split(/[/\\]/).pop() || String(p);
+      if (!order.has(base)) order.set(base, i);
+    });
+    const bucket = new Map();
+    for (let i = 0; i < frames.length; i++) {
+      const vf = getFrameVideoFile(frames[i]);
+      const key = vf || "__unknown__";
+      if (!bucket.has(key)) bucket.set(key, []);
+      bucket.get(key).push(i);
+    }
+    const keys = [...bucket.keys()];
+    keys.sort((a, b) => {
+      const ia = order.has(a) ? order.get(a) : 9999;
+      const ib = order.has(b) ? order.get(b) : 9999;
+      if (ia !== ib) return ia - ib;
+      return String(a).localeCompare(String(b));
+    });
+    return keys.map((key) => ({
+      key,
+      label: key === "__unknown__" ? "видео не указано" : key,
+      indices: bucket.get(key),
+    }));
+  }, [frames, lastAnalyzeVideoPaths, showThumbStripModeSwitch, thumbStripMode]);
+
   const resolveImage = useCallback(async (path) => {
     if (!path) return "";
     const cached = imageCacheRef.current.get(path);
     if (cached) return cached;
-    try {
-      const dataUrl = await invoke("read_image_data_url", { path });
-      if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
-        imageCacheRef.current.set(path, dataUrl);
-        setThumbVersion((v) => v + 1);
-        return dataUrl;
-      }
-      return "";
-    } catch (e) {
-      throw e;
+    const dataUrl = await invoke("read_image_data_url", { path });
+    if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
+      imageCacheRef.current.set(path, dataUrl);
+      setThumbVersion((v) => v + 1);
+      return dataUrl;
     }
+    return "";
   }, []);
 
   useEffect(() => {
     if (!frames?.length) return;
-    const maxPreload = Math.min(18, frames.length);
-    const toPreload = frames
-      .slice(0, maxPreload)
-      .map((f) => f?.rawFramePath || f?.debugFramePath)
-      .filter(Boolean);
+    const toPreload = frames.map((f) => f?.rawFramePath || f?.debugFramePath).filter(Boolean);
     let cancelled = false;
     (async () => {
       for (const p of toPreload) {
@@ -762,6 +795,7 @@ export function CVTab() {
 
     setAnalyzeBusy(true);
     setStatus("Запускаю анализ выбранных видео…");
+    setThumbStripMode("combined");
     setFrames([]);
     setArucoResultByFrame({});
     setPreviewSrc("");
@@ -1740,36 +1774,74 @@ export function CVTab() {
             </div>
           </div>
 
-          <div className="cvThumbsTitle">Кадры</div>
-          <div className="cvThumbs" aria-label="Лента thumbnail кадров">
-            {frames.length === 0 ? (
+          <div className="cvThumbsHeader">
+            <div className="cvThumbsTitle">Кадры</div>
+            {showThumbStripModeSwitch ? (
+              <div className="cvThumbsViewSwitch" role="group" aria-label="Вид ленты кадров при нескольких видео">
+                <button
+                  type="button"
+                  className={
+                    thumbStripMode === "combined" ? "cvThumbsViewBtn cvThumbsViewBtn--active" : "cvThumbsViewBtn"
+                  }
+                  onClick={() => setThumbStripMode("combined")}
+                >
+                  Общая лента
+                </button>
+                <button
+                  type="button"
+                  className={
+                    thumbStripMode === "perVideo" ? "cvThumbsViewBtn cvThumbsViewBtn--active" : "cvThumbsViewBtn"
+                  }
+                  onClick={() => setThumbStripMode("perVideo")}
+                >
+                  По видео
+                </button>
+              </div>
+            ) : null}
+          </div>
+          {frames.length === 0 ? (
+            <div className="cvThumbs cvThumbs--empty" aria-label="Лента thumbnail кадров">
               <div className="cvThumbsPlaceholder">
                 {analyzeBusy ? "Ожидание первых кадров…" : "Кадры появятся здесь после «Анализ»."}
               </div>
-            ) : (
-              frames.map((frame, idx) => {
-                const active = idx === activeFrameIdx;
-                const framePath = frame?.rawFramePath || frame?.debugFramePath;
-                const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
-                const cached = framePath ? imageCacheRef.current.get(framePath) : "";
-                return (
-                  <button
-                    key={framePath || `${idx}`}
-                    type="button"
-                    className={active ? "cvThumb cvThumb--active" : "cvThumb"}
-                    onClick={() => setActiveFrameIdx(idx)}
-                    title={title}
-                  >
-                    {cached ? (
-                      <img className="cvThumbImg" alt={title} src={cached} />
-                    ) : (
-                      <div className="cvThumbStub">#{idx + 1}</div>
-                    )}
-                  </button>
-                );
-              })
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="cvThumbsStack" aria-label="Ленты thumbnail кадров">
+              {thumbStripGroups.map((g) => (
+                <div key={g.key} className="cvThumbsBlock">
+                  {thumbStripMode === "perVideo" && thumbStripGroups.length > 1 && g.label ? (
+                    <div className="cvThumbsVideoCaption" title={g.label}>
+                      {g.label}
+                    </div>
+                  ) : null}
+                  <div className="cvThumbs">
+                    {g.indices.map((idx) => {
+                      const frame = frames[idx];
+                      const active = idx === activeFrameIdx;
+                      const framePath = frame?.rawFramePath || frame?.debugFramePath;
+                      const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
+                      const cached = framePath ? imageCacheRef.current.get(framePath) : "";
+                      return (
+                        <button
+                          key={framePath || `${idx}`}
+                          type="button"
+                          className={active ? "cvThumb cvThumb--active" : "cvThumb"}
+                          onClick={() => setActiveFrameIdx(idx)}
+                          title={title}
+                        >
+                          {cached ? (
+                            <img className="cvThumbImg" alt={title} src={cached} />
+                          ) : (
+                            <div className="cvThumbStub">#{idx + 1}</div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </section>

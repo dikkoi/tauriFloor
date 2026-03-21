@@ -1228,6 +1228,7 @@ def process_video(
         manifest_frames.append(
             {
                 "label": debug_name_base,
+                "videoFile": video_path.name,
                 "rawFramePath": metrics["raw_frame_path"],
                 "debugFramePath": metrics["debug_frame_path"],
                 "debugMaskPath": metrics["debug_mask_path"],
