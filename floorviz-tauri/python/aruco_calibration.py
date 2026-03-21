@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import cv2
 import numpy as np
@@ -947,6 +947,152 @@ def calibrate_from_image_path(
         aruco_dict_name=aruco_dict_name,
         expected_markers=expected_markers,
     )
+
+
+def _mean_abs_error_center_distance_mm_from_result(result: Dict[str, Any]) -> Optional[float]:
+    ev = result.get("evaluation") or {}
+    fc = ev.get("from_centers") or {}
+    summ = fc.get("summary") or {}
+    v = summ.get("mean_abs_error_center_distance_mm")
+    if v is None or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def _rewind_capture(cap: cv2.VideoCapture) -> None:
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+
+def find_homography_for_video_analysis(
+    cap: cv2.VideoCapture,
+    marker_size_mm: float = MARKER_SIZE_MM,
+    gap_mm: float = GAP_MM,
+    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
+    expected_markers: int = 4,
+    initial_frame_count: int = 20,
+    max_mean_abs_error_center_distance_mm: float = 0.01,
+    laser_detector: Optional[Callable[[np.ndarray], bool]] = None,
+) -> Dict[str, Any]:
+    """
+    Ищет гомографию image→world (мм) для анализа видео:
+    1) Первые `initial_frame_count` кадров: среди кадров с ok-калибровкой и
+       mean_abs_error_center_distance_mm <= порога выбирается кадр с минимальной MAE.
+    2) Если таких нет и задан `laser_detector`: с начала видео ищется первый кадр,
+       где laser_detector(frame)==True; на нём одна попытка калибровки с тем же порогом.
+    В конце видео перематывается в начало (CAP_PROP_POS_FRAMES = 0).
+    """
+    base_fail: Dict[str, Any] = {
+        "ok": False,
+        "homography_image_to_world": None,
+        "homography_world_to_image": None,
+        "calibration_frame_index": None,
+        "mean_abs_error_center_distance_mm": None,
+        "method": None,
+        "failure_reason": None,
+        "initial_frame_candidates": [],
+    }
+
+    _rewind_capture(cap)
+
+    candidates: list[tuple[int, float, Dict[str, Any]]] = []
+    for i in range(int(initial_frame_count)):
+        ret, frame = cap.read()
+        if not ret or frame is None:
+            break
+        res = _calibrate_from_frame(
+            frame=frame,
+            marker_size_mm=marker_size_mm,
+            gap_mm=gap_mm,
+            aruco_dict_name=aruco_dict_name,
+            expected_markers=expected_markers,
+        )
+        mae = _mean_abs_error_center_distance_mm_from_result(res)
+        entry = {
+            "frame_index": i,
+            "calibration_ok": bool(res.get("ok")),
+            "mean_abs_error_center_distance_mm": mae,
+            "message": res.get("message"),
+        }
+        base_fail["initial_frame_candidates"].append(entry)
+        if res.get("ok") and mae is not None and mae <= float(max_mean_abs_error_center_distance_mm):
+            candidates.append((i, mae, res))
+
+    if candidates:
+        # минимальная MAE, при равенстве — меньший индекс кадра
+        best_i, best_mae, best_res = min(candidates, key=lambda t: (t[1], t[0]))
+        _rewind_capture(cap)
+        return {
+            "ok": True,
+            "homography_image_to_world": best_res.get("homography_image_to_world"),
+            "homography_world_to_image": best_res.get("homography_world_to_image"),
+            "calibration_frame_index": int(best_i),
+            "mean_abs_error_center_distance_mm": float(best_mae),
+            "method": "initial_frames_best_mae",
+            "failure_reason": None,
+            "initial_frame_candidates": base_fail["initial_frame_candidates"],
+            "calibration_result": best_res,
+        }
+
+    if laser_detector is not None:
+        _rewind_capture(cap)
+        frame_idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                _rewind_capture(cap)
+                return {
+                    **base_fail,
+                    "failure_reason": "no_laser_frame_found",
+                    "initial_frame_candidates": base_fail["initial_frame_candidates"],
+                }
+            if laser_detector(frame):
+                res = _calibrate_from_frame(
+                    frame=frame,
+                    marker_size_mm=marker_size_mm,
+                    gap_mm=gap_mm,
+                    aruco_dict_name=aruco_dict_name,
+                    expected_markers=expected_markers,
+                )
+                mae = _mean_abs_error_center_distance_mm_from_result(res)
+                if res.get("ok") and mae is not None and mae <= float(max_mean_abs_error_center_distance_mm):
+                    _rewind_capture(cap)
+                    return {
+                        "ok": True,
+                        "homography_image_to_world": res.get("homography_image_to_world"),
+                        "homography_world_to_image": res.get("homography_world_to_image"),
+                        "calibration_frame_index": int(frame_idx),
+                        "mean_abs_error_center_distance_mm": float(mae),
+                        "method": "first_laser_frame",
+                        "failure_reason": None,
+                        "initial_frame_candidates": base_fail["initial_frame_candidates"],
+                        "calibration_result": res,
+                    }
+                _rewind_capture(cap)
+                msg = res.get("message", "")
+                mae_s = f"{mae:.6f}" if mae is not None else "None"
+                thr = float(max_mean_abs_error_center_distance_mm)
+                return {
+                    **base_fail,
+                    "failure_reason": "laser_frame_calibration_failed",
+                    "failure_detail": (
+                        f"First laser frame at index {frame_idx}: {msg} "
+                        f"(mean_abs_error_center_distance_mm={mae_s}, threshold={thr})."
+                    ),
+                    "laser_calibration_frame_index": int(frame_idx),
+                    "initial_frame_candidates": base_fail["initial_frame_candidates"],
+                }
+            frame_idx += 1
+
+    _rewind_capture(cap)
+    return {
+        **base_fail,
+        "failure_reason": "no_valid_homography_in_initial_frames",
+        "failure_detail": (
+            f"No frame in first {initial_frame_count} passed ArUco + "
+            f"mean_abs_error_center_distance_mm <= {max_mean_abs_error_center_distance_mm}."
+        ),
+        "initial_frame_candidates": base_fail["initial_frame_candidates"],
+    }
 
 
 def _run_from_stdin_payload() -> bool:

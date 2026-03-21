@@ -1,0 +1,174 @@
+{
+  "markerSizeMm": 30.0,
+  "gapMm": 60.0,
+  "arucoDictName": "DICT_4X4_50",
+  "expectedMarkers": 4,
+  "initialCalibrationFrameCount": 20,
+  "maxMeanAbsErrorCenterDistanceMm": 0.01,
+  "videos": [
+    {
+      "video_file": "VID_20260320_121525.mp4",
+      "ok": true,
+      "homography_image_to_world": [
+        [
+          0.22841347778595786,
+          0.0029227572333456148,
+          -34.7868757980717
+        ],
+        [
+          -0.003705153134677532,
+          0.24098933513465084,
+          -33.30137603964949
+        ],
+        [
+          -4.434909754455064e-05,
+          9.967811559496092e-05,
+          1.0
+        ]
+      ],
+      "homography_world_to_image": [
+        [
+          4.437455859261228,
+          -0.11606805169083727,
+          150.50000000000006
+        ],
+        [
+          0.09412298770964753,
+          4.120723274420148,
+          140.50000000000006
+        ],
+        [
+          0.0001874151607029453,
+          -0.0004158934442287393,
+          1.0
+        ]
+      ],
+      "calibration_frame_index": 12,
+      "mean_abs_error_center_distance_mm": 0.001177,
+      "method": "initial_frames_best_mae",
+      "failure_reason": null,
+      "initial_frame_candidates": [
+        {
+          "frame_index": 0,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001755,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 1,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001635,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 2,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001755,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 3,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001755,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 4,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.00205,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 5,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001918,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 6,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001755,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 7,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.0017,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 8,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001842,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 9,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.00149,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 10,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.00155,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 11,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001233,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 12,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001177,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 13,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001295,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 14,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001315,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 15,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001425,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 16,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.001425,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 17,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.00149,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 18,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.00149,
+          "message": "Homography computed successfully."
+        },
+        {
+          "frame_index": 19,
+          "calibration_ok": true,
+          "mean_abs_error_center_distance_mm": 0.00149,
+          "message": "Homography computed successfully."
+        }
+      ]
+    }
+  ]
+}

@@ -21,6 +21,51 @@ function formatMetric(value, digits = 3) {
   return Number.isInteger(n) ? String(n) : n.toFixed(digits);
 }
 
+/**
+ * Сколько знаков после запятой: до первой ненулевой цифры включительно
+ * (0.001823 → 3 знака → 0.001; 0.004560 → 0.004).
+ */
+function countDecimalsToFirstSignificantDigit(abs) {
+  const x = Math.abs(abs);
+  if (x === 0 || !Number.isFinite(x)) return 0;
+  if (x >= 1) {
+    const intPart = Math.floor(x);
+    const frac = x - intPart;
+    if (frac < 1e-15) return 0;
+    let temp = frac;
+    let d = 0;
+    while (temp < 1 && d < 18) {
+      temp *= 10;
+      d++;
+      if (Math.floor(temp) >= 1) return d;
+    }
+    return d;
+  }
+  let temp = x;
+  let d = 0;
+  while (temp < 1 && d < 18) {
+    temp *= 10;
+    d++;
+    if (Math.floor(temp) >= 1) return d;
+  }
+  return d;
+}
+
+/** mean_abs_error_center_distance_mm: обрезание к нулю до позиции первой ненулевой цифры. */
+function formatMeanErrorMm(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "—";
+  if (n === 0) return "0 mm";
+  const d = countDecimalsToFirstSignificantDigit(n);
+  if (d === 0) {
+    return `${Math.trunc(n)} mm`;
+  }
+  const f = 10 ** d;
+  const truncated = Math.trunc(n * f) / f;
+  return `${truncated.toFixed(d)} mm`;
+}
+
 function pickAruco(obj, camel, snake) {
   if (!obj || typeof obj !== "object") return undefined;
   if (obj[camel] !== undefined && obj[camel] !== null) return obj[camel];
@@ -68,6 +113,98 @@ function formatMarkersAnglesDeg(markers) {
       return `id${m?.id}: ${s}°`;
     })
     .join(" | ");
+}
+
+/** OpenCV-style: (x,y) в пикселях → мировые мм по гомографии image→world (3×3). */
+function imagePointToWorldMm(x, y, H) {
+  if (H == null || !Array.isArray(H) || H.length !== 3) return null;
+  const r0 = H[0];
+  const r1 = H[1];
+  const r2 = H[2];
+  if (!Array.isArray(r0) || r0.length < 3 || !Array.isArray(r1) || r1.length < 3 || !Array.isArray(r2) || r2.length < 3) {
+    return null;
+  }
+  const xp = x * r0[0] + y * r0[1] + r0[2];
+  const yp = x * r1[0] + y * r1[1] + r1[2];
+  const wp = x * r2[0] + y * r2[1] + r2[2];
+  if (!Number.isFinite(wp) || Math.abs(wp) < 1e-12) return null;
+  return { xMm: xp / wp, yMm: yp / wp };
+}
+
+function formatMmPair(xMm, yMm, digits = 1) {
+  if (!Number.isFinite(xMm) || !Number.isFinite(yMm)) return "";
+  return `x=${formatMetric(xMm, digits)} mm, y=${formatMetric(yMm, digits)} mm`;
+}
+
+function formatYMetricWithMm(yPx, roiX0, roiX1, H, homographyOk) {
+  const px = formatMetric(yPx, 3);
+  if (!homographyOk || !H) return px;
+  const x0 = Number(roiX0);
+  const x1 = Number(roiX1);
+  if (!Number.isFinite(yPx) || !Number.isFinite(x0) || !Number.isFinite(x1)) return px;
+  const xc = 0.5 * (x0 + x1);
+  const w = imagePointToWorldMm(xc, Number(yPx), H);
+  if (!w) return px;
+  return `${px} (${formatMmPair(w.xMm, w.yMm)})`;
+}
+
+function formatBLineWithMm(b, roiX0, H, homographyOk) {
+  const px = formatMetric(b, 6);
+  if (!homographyOk || !H || !Number.isFinite(Number(b)) || !Number.isFinite(Number(roiX0))) return px;
+  const r0 = Number(roiX0);
+  const w = imagePointToWorldMm(r0, Number(b), H);
+  if (!w) return px;
+  return `${px} (${formatMmPair(w.xMm, w.yMm)})`;
+}
+
+function formatKLineWithMm(k, b, roiX0, roiX1, H, homographyOk) {
+  const px = formatMetric(k, 6);
+  if (!homographyOk || !H || !Number.isFinite(Number(k)) || !Number.isFinite(Number(b))) return px;
+  const r0 = Number(roiX0);
+  const r1 = Number(roiX1);
+  const roiW = r1 - r0;
+  if (!(roiW > 1)) return px;
+  const y0 = Number(b);
+  const y1 = Number(k) * (roiW - 1) + Number(b);
+  const p0 = imagePointToWorldMm(r0, y0, H);
+  const p1 = imagePointToWorldMm(r0 + roiW - 1, y1, H);
+  if (!p0 || !p1) return px;
+  const dx = p1.xMm - p0.xMm;
+  if (Math.abs(dx) < 1e-9) return `${px} (${formatMmPair(p0.xMm, p0.yMm)})`;
+  const slopeMm = (p1.yMm - p0.yMm) / dx;
+  return `${px} (slope ${formatMetric(slopeMm, 4)} mm/mm)`;
+}
+
+function formatManualCenterWithMm(manual, H, homographyOk) {
+  if (!manual || !Number.isFinite(Number(manual.x)) || !Number.isFinite(Number(manual.y))) return "—";
+  const base = `y=${formatMetric(manual.y, 1)} x=${formatMetric(manual.x, 1)}`;
+  if (!homographyOk || !H) return base;
+  const w = imagePointToWorldMm(Number(manual.x), Number(manual.y), H);
+  if (!w) return base;
+  return `${base} (${formatMmPair(w.xMm, w.yMm)})`;
+}
+
+function formatLineCenterWithMm(activeFrame, H, homographyOk) {
+  const lx = Number(activeFrame?.lineCenterX);
+  const ly = Number(activeFrame?.lineCenterY);
+  const xmm = activeFrame?.lineCenterXMm ?? activeFrame?.line_center_x_mm;
+  const ymm = activeFrame?.lineCenterYMm ?? activeFrame?.line_center_y_mm;
+  if (!Number.isFinite(lx) || !Number.isFinite(ly)) return "—";
+  const base = `y=${formatMetric(ly, 1)} x=${formatMetric(lx, 1)}`;
+  if (
+    homographyOk &&
+    xmm != null &&
+    ymm != null &&
+    Number.isFinite(Number(xmm)) &&
+    Number.isFinite(Number(ymm))
+  ) {
+    return `${base} (${formatMmPair(Number(xmm), Number(ymm))})`;
+  }
+  if (homographyOk && H) {
+    const w = imagePointToWorldMm(lx, ly, H);
+    if (w) return `${base} (${formatMmPair(w.xMm, w.yMm)})`;
+  }
+  return base;
 }
 
 export function CVTab() {
@@ -182,6 +319,9 @@ export function CVTab() {
   const activeFrameKey = activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
   const manualCenter = manualCenters?.[activeFrameKey] ?? null;
   const arucoResult = arucoResultByFrame?.[activeFrameKey] ?? null;
+
+  const homographyH = activeFrame?.homographyImageToWorld ?? activeFrame?.homography_image_to_world;
+  const homographyOk = activeFrame?.homographyOk === true || activeFrame?.homography_ok === true;
 
   const getImageCoordsFromPointer = useCallback(
     (e) => {
@@ -1192,45 +1332,98 @@ export function CVTab() {
                   <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX1, 0)}</span>
                 </div>
                 <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">H source</span>
+                  <span className="cvFrameMetaVal">
+                    {homographyOk ? (activeFrame?.hSource || activeFrame?.h_source || "centers") : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">mean error</span>
+                  <span className="cvFrameMetaVal">
+                    {homographyOk &&
+                    (activeFrame?.calibrationMaeMm != null || activeFrame?.calibration_mae_mm != null)
+                      ? formatMeanErrorMm(activeFrame?.calibrationMaeMm ?? activeFrame?.calibration_mae_mm)
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">y_weighted_exg</span>
-                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yWeightedExg, 3)}</span>
+                  <span className="cvFrameMetaVal">
+                    {formatYMetricWithMm(
+                      activeFrame?.yWeightedExg,
+                      activeFrame?.roiX0,
+                      activeFrame?.roiX1,
+                      homographyH,
+                      homographyOk
+                    )}
+                  </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">y_ridge_mean</span>
-                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yRidgeMean, 3)}</span>
+                  <span className="cvFrameMetaVal">
+                    {formatYMetricWithMm(
+                      activeFrame?.yRidgeMean,
+                      activeFrame?.roiX0,
+                      activeFrame?.roiX1,
+                      homographyH,
+                      homographyOk
+                    )}
+                  </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">y_mask_median</span>
-                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yMaskMedian, 3)}</span>
+                  <span className="cvFrameMetaVal">
+                    {formatYMetricWithMm(
+                      activeFrame?.yMaskMedian,
+                      activeFrame?.roiX0,
+                      activeFrame?.roiX1,
+                      homographyH,
+                      homographyOk
+                    )}
+                  </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">y_gauss_subpixel</span>
-                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.yGaussSubpixel, 3)}</span>
+                  <span className="cvFrameMetaVal">
+                    {formatYMetricWithMm(
+                      activeFrame?.yGaussSubpixel,
+                      activeFrame?.roiX0,
+                      activeFrame?.roiX1,
+                      homographyH,
+                      homographyOk
+                    )}
+                  </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">manual center</span>
                   <span className="cvFrameMetaVal">
-                    {manualCenter ? `y=${formatMetric(manualCenter.y, 1)} x=${formatMetric(manualCenter.x, 1)}` : "—"}
+                    {manualCenter
+                      ? formatManualCenterWithMm(manualCenter, homographyH, homographyOk)
+                      : "—"}
                   </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">k (line)</span>
-                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineK, 6)}</span>
+                  <span className="cvFrameMetaVal">
+                    {formatKLineWithMm(
+                      activeFrame?.lineK,
+                      activeFrame?.lineB,
+                      activeFrame?.roiX0,
+                      activeFrame?.roiX1,
+                      homographyH,
+                      homographyOk
+                    )}
+                  </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">b (line)</span>
-                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.lineB, 6)}</span>
+                  <span className="cvFrameMetaVal">
+                    {formatBLineWithMm(activeFrame?.lineB, activeFrame?.roiX0, homographyH, homographyOk)}
+                  </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">line center</span>
-                  <span className="cvFrameMetaVal">
-                    {activeFrame?.lineCenterX !== null &&
-                    activeFrame?.lineCenterX !== undefined &&
-                    activeFrame?.lineCenterY !== null &&
-                    activeFrame?.lineCenterY !== undefined
-                      ? `y=${formatMetric(activeFrame?.lineCenterY, 1)} x=${formatMetric(activeFrame?.lineCenterX, 1)}`
-                      : "—"}
-                  </span>
+                  <span className="cvFrameMetaVal">{formatLineCenterWithMm(activeFrame, homographyH, homographyOk)}</span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">bbox</span>

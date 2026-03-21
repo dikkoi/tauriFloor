@@ -405,6 +405,24 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     line_center_y: Option<f64>,
     #[serde(default)]
+    line_center_x_mm: Option<f64>,
+    #[serde(default)]
+    line_center_y_mm: Option<f64>,
+    #[serde(default)]
+    homography_ok: Option<bool>,
+    #[serde(default)]
+    calibration_frame_idx: Option<i64>,
+    #[serde(default)]
+    calibration_mae_mm: Option<f64>,
+    #[serde(default)]
+    calibration_method: Option<String>,
+    #[serde(default)]
+    calibration_failure_reason: Option<String>,
+    #[serde(default)]
+    homography_image_to_world: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    h_source: Option<String>,
+    #[serde(default)]
     bbox_x0: Option<f64>,
     #[serde(default)]
     bbox_y0: Option<f64>,
@@ -990,6 +1008,15 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             line_b: None,
             line_center_x: None,
             line_center_y: None,
+            line_center_x_mm: None,
+            line_center_y_mm: None,
+            homography_ok: None,
+            calibration_frame_idx: None,
+            calibration_mae_mm: None,
+            calibration_method: None,
+            calibration_failure_reason: None,
+            homography_image_to_world: None,
+            h_source: None,
             bbox_x0: None,
             bbox_y0: None,
             bbox_x1: None,
@@ -1048,7 +1075,13 @@ fn analyze_cv_videos(selected_paths: Vec<String>) -> Result<CvAnalyzeResult, Str
     // Payload is ignored by current script, but kept for forward compatibility.
     let payload = serde_json::to_string(&serde_json::json!({
         "inputs": inputs,
-        "outDir": out_dir.to_string_lossy().to_string()
+        "outDir": out_dir.to_string_lossy().to_string(),
+        "markerSizeMm": 30.0,
+        "gapMm": 60.0,
+        "arucoDictName": "DICT_4X4_50",
+        "expectedMarkers": 4,
+        "initialCalibrationFrameCount": 20,
+        "maxMeanAbsErrorCenterDistanceMm": 0.01
     }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
 

@@ -4,6 +4,7 @@
 import csv
 import json
 import re
+import sys
 from pathlib import Path
 
 import cv2
@@ -13,6 +14,8 @@ try:
 except Exception:
     Image = None
     ImageOps = None
+
+from aruco_calibration import find_homography_for_video_analysis
 
 # =========================
 # ВХОД / ВЫХОД
@@ -57,6 +60,42 @@ PLATEAU_MAX_COMPONENT_HEIGHT = 80
 Y_CONSENSUS_SPAN = 3.5
 GAUSS_PEAK_THRESHOLD = 20.0
 GAUSS_MIN_VALID_COLUMNS = 5
+
+# Калибровка ArUco / гомография при анализе видео
+DEFAULT_MARKER_SIZE_MM = 30.0
+DEFAULT_GAP_MM = 60.0
+DEFAULT_ARUCO_DICT_NAME = "DICT_4X4_50"
+DEFAULT_EXPECTED_MARKERS = 4
+DEFAULT_INITIAL_CALIBRATION_FRAMES = 20
+DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM = 0.01
+
+
+def read_stdin_payload():
+    """JSON из stdin (запуск из Tauri); при отсутствии — пустой dict."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return {}
+        return json.loads(raw)
+    except Exception:
+        return {}
+
+
+def image_point_xy_to_world_mm(x: float, y: float, h_i2w: np.ndarray):
+    """Пиксели (полный кадр) → мм в мировой плоскости маркеров."""
+    if h_i2w is None or not np.isfinite(x) or not np.isfinite(y):
+        return None, None
+    pts = np.array([[[float(x), float(y)]]], dtype=np.float32)
+    w = cv2.perspectiveTransform(pts, np.asarray(h_i2w, dtype=np.float64))
+    return float(w[0, 0, 0]), float(w[0, 0, 1])
+
+
+def sanitize_homography_report(cal: dict) -> dict:
+    """Убираем тяжёлый calibration_result из отчёта (при необходимости остаётся сводка)."""
+    out = {k: v for k, v in cal.items() if k != "calibration_result"}
+    return out
 
 
 def load_image_frame_with_orientation(path: Path):
@@ -776,7 +815,19 @@ def iter_video_files(video_dir: Path):
     return [p for p in sorted(video_dir.iterdir()) if p.is_file() and p.suffix.lower() in allowed_exts]
 
 
-def process_video(video_path: Path, writer, manifest_frames):
+def process_video(
+    video_path: Path,
+    writer,
+    manifest_frames,
+    calibration_reports: list,
+    *,
+    marker_size_mm: float = DEFAULT_MARKER_SIZE_MM,
+    gap_mm: float = DEFAULT_GAP_MM,
+    aruco_dict_name: str = DEFAULT_ARUCO_DICT_NAME,
+    expected_markers: int = DEFAULT_EXPECTED_MARKERS,
+    initial_calibration_frame_count: int = DEFAULT_INITIAL_CALIBRATION_FRAMES,
+    max_mean_abs_error_center_distance_mm: float = DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM,
+):
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
     tmp_video_path = None
     min_event_frames_required = 1 if is_image_input else MIN_EVENT_FRAMES
@@ -797,7 +848,35 @@ def process_video(video_path: Path, writer, manifest_frames):
 
     if not cap.isOpened():
         print(f"Не удалось открыть: {video_path.name}")
+        calibration_reports.append(
+            {
+                "video_file": video_path.name,
+                "ok": False,
+                "failure_reason": "cannot_open_video",
+            }
+        )
         return
+
+    cal_report = find_homography_for_video_analysis(
+        cap,
+        marker_size_mm=marker_size_mm,
+        gap_mm=gap_mm,
+        aruco_dict_name=aruco_dict_name,
+        expected_markers=expected_markers,
+        initial_frame_count=initial_calibration_frame_count,
+        max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
+        laser_detector=lambda f: bool(analyze_frame(f)["laser_detected"]),
+    )
+    h_i2w = None
+    if cal_report.get("ok"):
+        h_i2w = np.asarray(cal_report["homography_image_to_world"], dtype=np.float64)
+
+    calibration_reports.append(
+        {
+            "video_file": video_path.name,
+            **sanitize_homography_report(cal_report),
+        }
+    )
 
     fps = cap.get(cv2.CAP_PROP_FPS)
     if fps <= 0:
@@ -927,6 +1006,21 @@ def process_video(video_path: Path, writer, manifest_frames):
             line_center_y = finite_or_none(y_center)
         metrics["line_center_x"] = line_center_x
         metrics["line_center_y"] = line_center_y
+
+        line_center_x_mm = None
+        line_center_y_mm = None
+        if h_i2w is not None and line_center_x is not None and line_center_y is not None:
+            line_center_x_mm, line_center_y_mm = image_point_xy_to_world_mm(
+                float(line_center_x), float(line_center_y), h_i2w
+            )
+        metrics["homography_ok"] = 1 if h_i2w is not None else 0
+        metrics["calibration_frame_idx"] = cal_report.get("calibration_frame_index")
+        metrics["calibration_mae_mm"] = cal_report.get("mean_abs_error_center_distance_mm")
+        metrics["calibration_method"] = cal_report.get("method") or ""
+        metrics["calibration_failure_reason"] = cal_report.get("failure_reason") or ""
+        metrics["calibration_failure_detail"] = cal_report.get("failure_detail") or ""
+        metrics["line_center_x_mm"] = line_center_x_mm
+        metrics["line_center_y_mm"] = line_center_y_mm
         metrics["bbox_x0"] = bbox_x0
         metrics["bbox_y0"] = bbox_y0
         metrics["bbox_x1"] = bbox_x1
@@ -949,6 +1043,18 @@ def process_video(video_path: Path, writer, manifest_frames):
                 "lineB": b,
                 "lineCenterX": line_center_x,
                 "lineCenterY": line_center_y,
+                # serde rename_all camelCase: line_center_x_mm → lineCenterXMm
+                "lineCenterXMm": line_center_x_mm,
+                "lineCenterYMm": line_center_y_mm,
+                "homographyOk": bool(h_i2w is not None),
+                "calibrationFrameIdx": cal_report.get("calibration_frame_index"),
+                "calibrationMaeMm": cal_report.get("mean_abs_error_center_distance_mm"),
+                "calibrationMethod": cal_report.get("method"),
+                "calibrationFailureReason": cal_report.get("failure_reason"),
+                "homographyImageToWorld": cal_report.get("homography_image_to_world")
+                if cal_report.get("ok")
+                else None,
+                "hSource": "centers" if cal_report.get("ok") else None,
                 "bboxX0": bbox_x0,
                 "bboxY0": bbox_y0,
                 "bboxX1": bbox_x1,
@@ -1005,6 +1111,18 @@ def process_video(video_path: Path, writer, manifest_frames):
 
 
 def main():
+    payload = read_stdin_payload()
+    marker_size_mm = float(payload.get("markerSizeMm", DEFAULT_MARKER_SIZE_MM))
+    gap_mm = float(payload.get("gapMm", DEFAULT_GAP_MM))
+    aruco_dict_name = str(payload.get("arucoDictName", DEFAULT_ARUCO_DICT_NAME))
+    expected_markers = int(payload.get("expectedMarkers", DEFAULT_EXPECTED_MARKERS))
+    initial_calibration_frame_count = int(
+        payload.get("initialCalibrationFrameCount", DEFAULT_INITIAL_CALIBRATION_FRAMES)
+    )
+    max_mean_abs_error_center_distance_mm = float(
+        payload.get("maxMeanAbsErrorCenterDistanceMm", DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM)
+    )
+
     video_dir = Path(VIDEO_DIR)
     video_files = iter_video_files(video_dir)
     if not video_files:
@@ -1051,6 +1169,14 @@ def main():
         "line_k",
         "line_b",
         "line_center_x",
+        "homography_ok",
+        "calibration_frame_idx",
+        "calibration_mae_mm",
+        "calibration_method",
+        "calibration_failure_reason",
+        "calibration_failure_detail",
+        "line_center_x_mm",
+        "line_center_y_mm",
         "bbox_x0",
         "bbox_y0",
         "bbox_x1",
@@ -1058,20 +1184,49 @@ def main():
     ]
 
     manifest_frames = []
+    calibration_reports: list = []
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
 
         for video_path in video_files:
-            process_video(video_path, writer, manifest_frames)
+            process_video(
+                video_path,
+                writer,
+                manifest_frames,
+                calibration_reports,
+                marker_size_mm=marker_size_mm,
+                gap_mm=gap_mm,
+                aruco_dict_name=aruco_dict_name,
+                expected_markers=expected_markers,
+                initial_calibration_frame_count=initial_calibration_frame_count,
+                max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
+            )
             print(f"Готово: {video_path.name}")
 
     with open("analysis_manifest.json", "w", encoding="utf-8") as mf:
         json.dump({"frames": manifest_frames}, mf, ensure_ascii=False, indent=2)
 
+    with open("homography_calibration.json", "w", encoding="utf-8") as hf:
+        json.dump(
+            {
+                "markerSizeMm": marker_size_mm,
+                "gapMm": gap_mm,
+                "arucoDictName": aruco_dict_name,
+                "expectedMarkers": expected_markers,
+                "initialCalibrationFrameCount": initial_calibration_frame_count,
+                "maxMeanAbsErrorCenterDistanceMm": max_mean_abs_error_center_distance_mm,
+                "videos": calibration_reports,
+            },
+            hf,
+            ensure_ascii=False,
+            indent=2,
+        )
+
     print("\nСохранено:")
     print(f"  CSV: {OUTPUT_CSV}")
     print("  Manifest: analysis_manifest.json")
+    print("  Homography: homography_calibration.json")
     print(f"  Debug frames: {DEBUG_FRAMES_DIR}")
     print(f"  Debug masks: {DEBUG_MASKS_DIR}")
 
