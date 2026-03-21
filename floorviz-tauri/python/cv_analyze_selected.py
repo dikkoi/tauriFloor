@@ -6,7 +6,10 @@ import json
 import re
 import sys
 import time
+from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -25,6 +28,103 @@ _pipeline_log_fp = None
 _pipeline_jsonl_fp = None
 
 
+class TimingStats:
+    """Накопление wall-clock (perf_counter) по именованным блокам."""
+
+    def __init__(self) -> None:
+        self.sums: dict[str, float] = defaultdict(float)
+        self.counts: dict[str, int] = defaultdict(int)
+
+    def add(self, name: str, dt: float) -> None:
+        self.sums[name] += float(dt)
+        self.counts[name] += 1
+
+    def merge(self, other: "TimingStats") -> None:
+        for k, v in other.sums.items():
+            self.sums[k] += v
+        for k, v in other.counts.items():
+            self.counts[k] += v
+
+    def total(self) -> float:
+        return float(sum(self.sums.values()))
+
+    def as_json_dict(self) -> dict:
+        out = {}
+        for name in sorted(self.sums.keys()):
+            s = self.sums[name]
+            c = self.counts.get(name, 0)
+            out[name] = {
+                "seconds": round(s, 6),
+                "calls": int(c),
+                "avg_ms": round((s / c * 1000.0) if c else 0.0, 4),
+            }
+        out["_total_seconds"] = round(self.total(), 6)
+        return out
+
+
+@contextmanager
+def time_scope(stats: Optional[TimingStats], name: str):
+    if stats is None:
+        yield
+        return
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        stats.add(name, time.perf_counter() - t0)
+
+
+def log_timing_summary(stats: TimingStats, title: str, *, video_file: Optional[str] = None) -> None:
+    """Текст в cv_pipeline_log.txt + JSON-событие в cv_pipeline_events.jsonl."""
+    if not stats.sums:
+        pipeline_log(f"[timing] {title}: (пусто)")
+        return
+    total = stats.total()
+    lines = [f"[timing] {title} — всего {total:.3f}s"]
+    items = sorted(stats.sums.items(), key=lambda x: -x[1])
+    for name, s in items:
+        c = stats.counts.get(name, 0)
+        pct = (100.0 * s / total) if total > 0 else 0.0
+        avg_ms = (s / c * 1000.0) if c else 0.0
+        lines.append(
+            f"  {name}: {s:.3f}s  ({pct:.1f}%)  calls={c}  avg={avg_ms:.2f}ms"
+        )
+    for line in lines:
+        pipeline_log(line)
+    ev = {"stage": "timing_summary", "title": title, "seconds_total": round(total, 6), "breakdown": stats.as_json_dict()}
+    if video_file is not None:
+        ev["file"] = video_file
+    pipeline_event(ev)
+
+
+def write_timing_file(path: Path, stats: TimingStats, title: str) -> None:
+    """Текстовая таблица с заголовками и пояснением префиксов имён блоков."""
+    total = stats.total()
+    lines = [
+        "# cv_pipeline_timing.txt — разбивка времени по блокам (time.perf_counter, накоплено по вызовам)",
+        "#",
+        "# Префиксы имён блоков:",
+        "#   af.*   — внутри analyze_frame (маска, компоненты, ridge, линия)",
+        "#   pv.*   — обработка видео: открытие, гомография, чтение кадров, копии кадров, CSV",
+        "#   evt.*  — финализация события лазера (метрики, сохранение debug PNG, манифест)",
+        "#   main.* — загрузка height_model и запись JSON в конце прогона",
+        "#",
+        "# Проценты считаются от суммы секунд по всем строкам ниже (не от полного wall-clock процесса).",
+        "#",
+        f"# Заголовок прогона: {title}",
+        f"# Сумма по учтённым блокам (сек): {total:.6f}",
+        "#",
+        "block_name\tseconds\tcalls\tpercent_of_table_sum\tavg_ms_per_call",
+    ]
+    items = sorted(stats.sums.items(), key=lambda x: -x[1])
+    for name, s in items:
+        c = stats.counts.get(name, 0)
+        pct = (100.0 * s / total) if total > 0 else 0.0
+        avg_ms = (s / c * 1000.0) if c else 0.0
+        lines.append(f"{name}\t{s:.6f}\t{c}\t{pct:.2f}\t{avg_ms:.4f}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _pipeline_ts() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -39,7 +139,11 @@ def pipeline_log(msg: str) -> None:
 
 
 def pipeline_event(obj: dict) -> None:
-    """Одна строка JSON (NDJSON): cv_pipeline_events.jsonl"""
+    """
+    События в формате JSON Lines (расширение .jsonl — не опечатка):
+    каждая строка файла — один валидный JSON-объект (удобно дописывать и парсить построчно).
+    Синоним: NDJSON. Файл: cv_pipeline_events.jsonl
+    """
     global _pipeline_jsonl_fp
     if _pipeline_jsonl_fp is None:
         return
@@ -110,8 +214,6 @@ PLATEAU_MIN_INLIER_FRACTION = 0.60
 PLATEAU_MIN_X_SPAN = 90.0
 PLATEAU_MAX_COMPONENT_HEIGHT = 80
 Y_CONSENSUS_SPAN = 3.5
-GAUSS_PEAK_THRESHOLD = 20.0
-GAUSS_MIN_VALID_COLUMNS = 5
 
 # Калибровка ArUco / гомография при анализе видео
 DEFAULT_MARKER_SIZE_MM = 30.0
@@ -384,74 +486,6 @@ def extract_column_ridge(mask, signal_map):
     )
 
 
-def gauss_subpixel_center_from_columns(mask, signal_map_gauss):
-    h, w = mask.shape
-    centers = []
-    weights = []
-    margin = 5
-
-    ys, xs = np.where(mask > 0)
-    if len(xs) == 0 or len(ys) == 0:
-        return np.nan
-
-    x_min = int(np.min(xs))
-    x_max = int(np.max(xs))
-    y_min = int(np.min(ys))
-    y_max = int(np.max(ys))
-
-    y0_lim = max(0, y_min - margin)
-    y1_lim = min(h, y_max + margin + 1)
-    if y1_lim - y0_lim < 3:
-        return np.nan
-
-    for x in range(x_min, x_max + 1):
-        prof = signal_map_gauss[y0_lim:y1_lim, x].astype(np.float32).copy()
-        if prof.size < 3:
-            continue
-        baseline = np.percentile(prof, 20)
-        prof -= baseline
-        np.maximum(prof, 0.0, out=prof)
-
-        local_y0 = int(np.argmax(prof))
-        i0 = float(prof[local_y0])
-        if i0 < GAUSS_PEAK_THRESHOLD:
-            continue
-        if local_y0 <= 0 or local_y0 >= len(prof) - 1:
-            continue
-
-        i_m1 = float(prof[local_y0 - 1])
-        i_p1 = float(prof[local_y0 + 1])
-        if not (i_m1 > 1e-3 and i0 > 1e-3 and i_p1 > 1e-3):
-            continue
-
-        li_m1 = np.log(i_m1)
-        li0 = np.log(i0)
-        li_p1 = np.log(i_p1)
-        denom = li_m1 - 2.0 * li0 + li_p1
-        if abs(denom) < 1e-12:
-            continue
-
-        delta = 0.5 * (li_m1 - li_p1) / denom
-        if not np.isfinite(delta):
-            continue
-
-        global_y0 = y0_lim + local_y0
-        center_y = float(global_y0) + float(delta)
-        if not np.isfinite(center_y):
-            continue
-
-        centers.append(center_y)
-        weights.append(np.sqrt(i0))
-
-    if len(centers) < GAUSS_MIN_VALID_COLUMNS:
-        return np.nan
-
-    wsum = float(np.sum(weights))
-    if wsum <= 0:
-        return np.nan
-    return float(np.sum(np.asarray(centers) * np.asarray(weights)) / wsum)
-
-
 def fit_line_simple(xs, ys):
     if len(xs) < 2:
         return np.nan, np.nan
@@ -662,51 +696,54 @@ def select_measurement_frames(event_frames):
 # АНАЛИЗ КАДРА
 # -----------------------------------------------------------------------------
 
-def analyze_frame(frame_bgr):
+def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
     h, w = frame_bgr.shape[:2]
     roi_w = max(1, int(w * CENTER_ROI_FRAC))
     x0 = (w - roi_w) // 2
     x1 = x0 + roi_w
 
     roi = frame_bgr[:, x0:x1]
-    mask, r, g, b, exg, intensity = build_mask_and_channels(roi)
+    with time_scope(timing, "af.mask_channels"):
+        mask, r, g, b, exg, intensity = build_mask_and_channels(roi)
 
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    with time_scope(timing, "af.connected_components"):
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
-    components = []
-    for i in range(1, num_labels):
-        comp_area = int(stats[i, cv2.CC_STAT_AREA])
-        if comp_area < MIN_COMPONENT_AREA:
-            continue
+    with time_scope(timing, "af.components_pick"):
+        components = []
+        for i in range(1, num_labels):
+            comp_area = int(stats[i, cv2.CC_STAT_AREA])
+            if comp_area < MIN_COMPONENT_AREA:
+                continue
 
-        comp_x = int(stats[i, cv2.CC_STAT_LEFT])
-        comp_y = int(stats[i, cv2.CC_STAT_TOP])
-        comp_w = int(stats[i, cv2.CC_STAT_WIDTH])
-        comp_h = int(stats[i, cv2.CC_STAT_HEIGHT])
-        cx, cy = centroids[i]
+            comp_x = int(stats[i, cv2.CC_STAT_LEFT])
+            comp_y = int(stats[i, cv2.CC_STAT_TOP])
+            comp_w = int(stats[i, cv2.CC_STAT_WIDTH])
+            comp_h = int(stats[i, cv2.CC_STAT_HEIGHT])
+            cx, cy = centroids[i]
 
-        components.append({
-            "id": i,
-            "x": comp_x,
-            "y": comp_y,
-            "w": comp_w,
-            "h": comp_h,
-            "area": comp_area,
-            "cx": float(cx),
-            "cy": float(cy),
-            "score": 0.0,
-        })
+            components.append({
+                "id": i,
+                "x": comp_x,
+                "y": comp_y,
+                "w": comp_w,
+                "h": comp_h,
+                "area": comp_area,
+                "cx": float(cx),
+                "cy": float(cy),
+                "score": 0.0,
+            })
 
-    components = [c for c in components if PLATEAU_MIN_Y < c["cy"] < PLATEAU_MAX_Y]
+        components = [c for c in components if PLATEAU_MIN_Y < c["cy"] < PLATEAU_MAX_Y]
 
-    for comp in components:
-        comp["score"] = component_score(comp, roi_w)
+        for comp in components:
+            comp["score"] = component_score(comp, roi_w)
 
-    laser_component = max(components, key=lambda c: c["score"]) if components else None
+        laser_component = max(components, key=lambda c: c["score"]) if components else None
 
-    selected_mask = np.zeros_like(mask)
-    if laser_component is not None:
-        selected_mask[labels == laser_component["id"]] = 255
+        selected_mask = np.zeros_like(mask)
+        if laser_component is not None:
+            selected_mask[labels == laser_component["id"]] = 255
 
     ys, xs = np.where(selected_mask > 0)
     mask_pixels = int(len(xs))
@@ -718,19 +755,22 @@ def analyze_frame(frame_bgr):
     slope_dy_dx = np.nan
     bbox = (np.nan, np.nan, np.nan, np.nan)
 
-    if mask_pixels > 0:
-        y_weighted_exg = weighted_y_from_mask(selected_mask, exg)
-        y_mask_median = float(np.median(ys)) if len(ys) else np.nan
-        bbox = bbox_from_mask(selected_mask)
-        band_px = float(np.percentile(ys, 90) - np.percentile(ys, 10))
-        slope_dy_dx = fit_line_slope(selected_mask)
+    with time_scope(timing, "af.mask_metrics"):
+        if mask_pixels > 0:
+            y_weighted_exg = weighted_y_from_mask(selected_mask, exg)
+            y_mask_median = float(np.median(ys)) if len(ys) else np.nan
+            bbox = bbox_from_mask(selected_mask)
+            band_px = float(np.percentile(ys, 90) - np.percentile(ys, 10))
+            slope_dy_dx = fit_line_slope(selected_mask)
 
     signal_map = get_signal_map("intensity", exg, g, intensity)
-    signal_map_gauss = exg.astype(np.float32)
-    ridge_xs, ridge_ys, ridge_scores = extract_column_ridge(selected_mask, signal_map)
-    geom = robust_line_from_points(ridge_xs, ridge_ys, ridge_scores)
+    with time_scope(timing, "af.ridge_columns"):
+        ridge_xs, ridge_ys, ridge_scores = extract_column_ridge(selected_mask, signal_map)
+    with time_scope(timing, "af.robust_line"):
+        geom = robust_line_from_points(ridge_xs, ridge_ys, ridge_scores)
     y_ridge_mean = float(np.mean(ridge_ys)) if len(ridge_ys) else np.nan
-    y_gauss_subpixel = gauss_subpixel_center_from_columns(selected_mask, signal_map_gauss)
+    # Гауссовый сабпиксель отключён (был основным узким местом по времени).
+    y_gauss_subpixel = np.nan
 
     return {
         "frame_h": h,
@@ -825,12 +865,6 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         cy = int(round(y_mask_median))
         cv2.circle(roi, (cx, cy), 6, (0, 255, 255), -1)
 
-    y_gauss = analysis.get("y_gauss_subpixel", np.nan)
-    if np.isfinite(y_gauss):
-        cx = roi.shape[1] // 2
-        cy = int(round(y_gauss))
-        cv2.circle(roi, (cx, cy), 6, (255, 128, 0), -1)
-
     lines = [
         f"event={event_label}",
         f"status={status_short}",
@@ -838,7 +872,6 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         f"mask={analysis['mask_pixels']}",
         f"plateau={'yes' if analysis.get('plateau_candidate') else 'no'}",
         f"y={analysis['y_weighted_exg']:.2f}" if np.isfinite(analysis["y_weighted_exg"]) else "y=nan",
-        f"y_gauss={analysis['y_gauss_subpixel']:.2f}" if np.isfinite(analysis.get("y_gauss_subpixel", np.nan)) else "y_gauss=nan",
         f"band={analysis['band_px']:.1f}" if np.isfinite(analysis["band_px"]) else "band=nan",
         f"resid={geom['resid_std']:.2f}" if np.isfinite(geom["resid_std"]) else "resid=nan",
     ]
@@ -922,24 +955,29 @@ def process_video(
     initial_calibration_frame_count: int = DEFAULT_INITIAL_CALIBRATION_FRAMES,
     max_mean_abs_error_center_distance_mm: float = DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM,
     floor_height_coeffs=None,
+    timing_stats: Optional[TimingStats] = None,
 ):
+    timing = TimingStats()
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
     tmp_video_path = None
     min_event_frames_required = 1 if is_image_input else MIN_EVENT_FRAMES
     if is_image_input:
-        frame = load_image_frame_with_orientation(video_path)
-        if frame is not None:
-            tmp_video = video_path.with_suffix(".tmp_frame.mp4")
-            tmp_video_path = tmp_video
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            writer_tmp = cv2.VideoWriter(str(tmp_video), fourcc, 30.0, (frame.shape[1], frame.shape[0]))
-            if writer_tmp.isOpened():
-                for _ in range(3):
-                    writer_tmp.write(frame)
-                writer_tmp.release()
-        cap = cv2.VideoCapture(str(tmp_video_path)) if tmp_video_path is not None else cv2.VideoCapture()
+        with time_scope(timing, "pv.image_to_temp_video"):
+            frame = load_image_frame_with_orientation(video_path)
+            if frame is not None:
+                tmp_video = video_path.with_suffix(".tmp_frame.mp4")
+                tmp_video_path = tmp_video
+                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                writer_tmp = cv2.VideoWriter(str(tmp_video), fourcc, 30.0, (frame.shape[1], frame.shape[0]))
+                if writer_tmp.isOpened():
+                    for _ in range(3):
+                        writer_tmp.write(frame)
+                    writer_tmp.release()
+        with time_scope(timing, "pv.video_capture_open"):
+            cap = cv2.VideoCapture(str(tmp_video_path)) if tmp_video_path is not None else cv2.VideoCapture()
     else:
-        cap = cv2.VideoCapture(str(video_path))
+        with time_scope(timing, "pv.video_capture_open"):
+            cap = cv2.VideoCapture(str(video_path))
 
     if not cap.isOpened():
         print(f"Не удалось открыть: {video_path.name}")
@@ -952,6 +990,9 @@ def process_video(
                 "failure_reason": "cannot_open_video",
             }
         )
+        if timing_stats is not None:
+            timing_stats.merge(timing)
+        log_timing_summary(timing, f"видео: {video_path.name} (не открыто)", video_file=video_path.name)
         return
 
     n_frames_hint = cap.get(cv2.CAP_PROP_FRAME_COUNT)
@@ -973,17 +1014,18 @@ def process_video(
         }
     )
 
-    cal_report = find_homography_for_video_analysis(
-        cap,
-        marker_size_mm=marker_size_mm,
-        gap_mm=gap_mm,
-        aruco_dict_name=aruco_dict_name,
-        expected_markers=expected_markers,
-        initial_frame_count=initial_calibration_frame_count,
-        max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
-        laser_detector=lambda f: bool(analyze_frame(f)["laser_detected"]),
-        log_fn=pipeline_log,
-    )
+    with time_scope(timing, "pv.homography_calibration"):
+        cal_report = find_homography_for_video_analysis(
+            cap,
+            marker_size_mm=marker_size_mm,
+            gap_mm=gap_mm,
+            aruco_dict_name=aruco_dict_name,
+            expected_markers=expected_markers,
+            initial_frame_count=initial_calibration_frame_count,
+            max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
+            laser_detector=lambda f: bool(analyze_frame(f, timing=timing)["laser_detected"]),
+            log_fn=pipeline_log,
+        )
     h_i2w = None
     if cal_report.get("ok"):
         h_i2w = np.asarray(cal_report["homography_image_to_world"], dtype=np.float64)
@@ -1047,230 +1089,232 @@ def process_video(
             )
             return
 
-        event_idx += 1
-        good_frames, measure_frames, plateau_reason = select_measurement_frames(event_frames)
-        source_frames = measure_frames
-        rep = choose_representative_frame(source_frames)
-        if rep is None and good_frames:
-            rep = choose_representative_frame(good_frames)
-        if rep is None:
-            rep = choose_representative_frame(event_frames)
-        if rep is None:
-            pipeline_log(
-                f"[{video_path.name}] событие ev{event_idx}: нет репрезентативного кадра "
-                f"(plateau={plateau_reason})"
-            )
-            pipeline_event(
-                {
-                    "stage": "event_no_representative",
-                    "file": video_path.name,
-                    "event_id": event_idx,
-                    "plateau_reason": plateau_reason,
-                }
-            )
-            return
+        with time_scope(timing, "evt.pick_rep_and_metrics"):
+            event_idx += 1
+            good_frames, measure_frames, plateau_reason = select_measurement_frames(event_frames)
+            source_frames = measure_frames
+            rep = choose_representative_frame(source_frames)
+            if rep is None and good_frames:
+                rep = choose_representative_frame(good_frames)
+            if rep is None:
+                rep = choose_representative_frame(event_frames)
+            if rep is None:
+                pipeline_log(
+                    f"[{video_path.name}] событие ev{event_idx}: нет репрезентативного кадра "
+                    f"(plateau={plateau_reason})"
+                )
+                pipeline_event(
+                    {
+                        "stage": "event_no_representative",
+                        "file": video_path.name,
+                        "event_id": event_idx,
+                        "plateau_reason": plateau_reason,
+                    }
+                )
+                return
 
-        ys = [f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
-        y_masks = [f["analysis"]["y_mask_median"] for f in source_frames if np.isfinite(f["analysis"]["y_mask_median"])]
-        y_ridges = [f["analysis"]["y_ridge_mean"] for f in source_frames if np.isfinite(f["analysis"]["y_ridge_mean"])]
-        y_gauss = [f["analysis"]["y_gauss_subpixel"] for f in source_frames if np.isfinite(f["analysis"]["y_gauss_subpixel"])]
-        bands = [f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]
-        slopes = [f["analysis"]["slope_dy_dx"] for f in source_frames if np.isfinite(f["analysis"]["slope_dy_dx"])]
-        masks = [f["analysis"]["mask_pixels"] for f in source_frames]
-        resids = [f["analysis"]["geom"]["resid_std"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["resid_std"])]
-        inliers = [f["analysis"]["geom"]["inlier_fraction"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["inlier_fraction"])]
-        xspans = [f["analysis"]["geom"]["x_span_final"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["x_span_final"])]
+            ys = [f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
+            y_masks = [f["analysis"]["y_mask_median"] for f in source_frames if np.isfinite(f["analysis"]["y_mask_median"])]
+            y_ridges = [f["analysis"]["y_ridge_mean"] for f in source_frames if np.isfinite(f["analysis"]["y_ridge_mean"])]
+            bands = [f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]
+            slopes = [f["analysis"]["slope_dy_dx"] for f in source_frames if np.isfinite(f["analysis"]["slope_dy_dx"])]
+            masks = [f["analysis"]["mask_pixels"] for f in source_frames]
+            resids = [f["analysis"]["geom"]["resid_std"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["resid_std"])]
+            inliers = [f["analysis"]["geom"]["inlier_fraction"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["inlier_fraction"])]
+            xspans = [f["analysis"]["geom"]["x_span_final"] for f in source_frames if np.isfinite(f["analysis"]["geom"]["x_span_final"])]
 
-        metrics = {
-            "video_file": video_path.name,
-            "video_numeric_id": numeric_id,
-            "event_id": event_idx,
-            "start_frame": int(event_frames[0]["frame_idx"]),
-            "end_frame": int(event_frames[-1]["frame_idx"]),
-            "start_time_s": round(float(event_frames[0]["frame_idx"] / fps), 2),
-            "end_time_s": round(float(event_frames[-1]["frame_idx"] / fps), 2),
-            "frames_used": int(len(event_frames)),
-            "stable_frames": int(len(good_frames)),
-            "measure_frames": int(len(source_frames)),
-            "plateau_reason": plateau_reason,
-            "y_weighted_exg": safe_median(ys),
-            "band_px": safe_mean(bands),
-            "slope_dy_dx": safe_mean(slopes),
-            "mask_pixels": safe_mean(masks),
-            "exg_resid_std": safe_mean(resids),
-            "exg_inlier_fraction": safe_mean(inliers),
-            "exg_x_span_final": safe_mean(xspans),
-            "laser_y_median_px": safe_median(ys),
-            "laser_y_std_px": safe_std(ys),
-            "laser_band_mean_px": safe_mean(bands),
-            "mask_pixels_mean": safe_mean(masks),
-        }
+            metrics = {
+                "video_file": video_path.name,
+                "video_numeric_id": numeric_id,
+                "event_id": event_idx,
+                "start_frame": int(event_frames[0]["frame_idx"]),
+                "end_frame": int(event_frames[-1]["frame_idx"]),
+                "start_time_s": round(float(event_frames[0]["frame_idx"] / fps), 2),
+                "end_time_s": round(float(event_frames[-1]["frame_idx"] / fps), 2),
+                "frames_used": int(len(event_frames)),
+                "stable_frames": int(len(good_frames)),
+                "measure_frames": int(len(source_frames)),
+                "plateau_reason": plateau_reason,
+                "y_weighted_exg": safe_median(ys),
+                "band_px": safe_mean(bands),
+                "slope_dy_dx": safe_mean(slopes),
+                "mask_pixels": safe_mean(masks),
+                "exg_resid_std": safe_mean(resids),
+                "exg_inlier_fraction": safe_mean(inliers),
+                "exg_x_span_final": safe_mean(xspans),
+                "laser_y_median_px": safe_median(ys),
+                "laser_y_std_px": safe_std(ys),
+                "laser_band_mean_px": safe_mean(bands),
+                "mask_pixels_mean": safe_mean(masks),
+            }
 
-        status, fail_reason = finalize_status(metrics)
-        if plateau_reason != "OK":
-            fail_reason = f"{fail_reason};{plateau_reason}" if fail_reason else plateau_reason
-            if len(source_frames) < MIN_GOOD_FRAMES:
-                status = "BAD"
-        metrics["status"] = status
-        metrics["fail_reason"] = fail_reason
+            status, fail_reason = finalize_status(metrics)
+            if plateau_reason != "OK":
+                fail_reason = f"{fail_reason};{plateau_reason}" if fail_reason else plateau_reason
+                if len(source_frames) < MIN_GOOD_FRAMES:
+                    status = "BAD"
+            metrics["status"] = status
+            metrics["fail_reason"] = fail_reason
 
         debug_name_base = f"{numeric_id}_ev{event_idx:03d}_{'ok' if status == 'OK' else 'bad'}"
         raw_frame_path = DEBUG_FRAMES_DIR / f"{debug_name_base}_frame_raw.png"
         debug_frame_path = DEBUG_FRAMES_DIR / f"{debug_name_base}_frame_debug.png"
         debug_mask_path = DEBUG_MASKS_DIR / f"{debug_name_base}_frame_mask.png"
 
-        cv2.imwrite(str(raw_frame_path), rep["frame"])
+        with time_scope(timing, "evt.imwrite_raw"):
+            cv2.imwrite(str(raw_frame_path), rep["frame"])
         measure_window = None
         if source_frames:
             measure_window = f"{source_frames[0]['frame_idx']}..{source_frames[-1]['frame_idx']}"
-        overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status, measure_window=measure_window)
-        mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
-        cv2.imwrite(str(debug_frame_path), overlay)
-        cv2.imwrite(str(debug_mask_path), mask_preview)
+        with time_scope(timing, "evt.draw_debug_overlay"):
+            overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status, measure_window=measure_window)
+        with time_scope(timing, "evt.build_mask_preview"):
+            mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
+        with time_scope(timing, "evt.imwrite_debug_png"):
+            cv2.imwrite(str(debug_frame_path), overlay)
+            cv2.imwrite(str(debug_mask_path), mask_preview)
 
-        roi_x0 = int(rep["analysis"]["roi_x0"])
-        roi_x1 = int(rep["analysis"]["roi_x1"])
-        y_weighted_exg = finite_or_none(metrics["y_weighted_exg"])
-        y_ridge_mean = finite_or_none(rep["analysis"].get("y_ridge_mean"))
-        y_mask_median = finite_or_none(rep["analysis"].get("y_mask_median"))
-        k = finite_or_none(rep["analysis"]["geom"].get("k"))
-        b = finite_or_none(rep["analysis"]["geom"].get("b"))
-        bbox = rep["analysis"]["bbox"]
-        bbox_x0 = finite_or_none(bbox[0])
-        bbox_y0 = finite_or_none(bbox[1])
-        bbox_x1 = finite_or_none(bbox[2])
-        bbox_y1 = finite_or_none(bbox[3])
+        with time_scope(timing, "evt.metrics_world_manifest"):
+            roi_x0 = int(rep["analysis"]["roi_x0"])
+            roi_x1 = int(rep["analysis"]["roi_x1"])
+            y_weighted_exg = finite_or_none(metrics["y_weighted_exg"])
+            y_ridge_mean = finite_or_none(rep["analysis"].get("y_ridge_mean"))
+            y_mask_median = finite_or_none(rep["analysis"].get("y_mask_median"))
+            k = finite_or_none(rep["analysis"]["geom"].get("k"))
+            b = finite_or_none(rep["analysis"]["geom"].get("b"))
+            bbox = rep["analysis"]["bbox"]
+            bbox_x0 = finite_or_none(bbox[0])
+            bbox_y0 = finite_or_none(bbox[1])
+            bbox_x1 = finite_or_none(bbox[2])
+            bbox_y1 = finite_or_none(bbox[3])
 
-        metrics["label"] = debug_name_base
-        metrics["raw_frame_path"] = str(raw_frame_path).replace("\\", "/")
-        metrics["debug_frame_path"] = str(debug_frame_path).replace("\\", "/")
-        metrics["debug_mask_path"] = str(debug_mask_path).replace("\\", "/")
-        metrics["roi_x0"] = roi_x0
-        metrics["roi_x1"] = roi_x1
-        metrics["y_weighted_exg"] = y_weighted_exg
-        metrics["y_ridge_mean"] = y_ridge_mean
-        metrics["y_mask_median"] = y_mask_median
-        metrics["y_gauss_subpixel"] = finite_or_none(safe_median(y_gauss))
-        metrics["line_k"] = k
-        metrics["line_b"] = b
-        line_center_x = None
-        line_center_y = None
-        if k is not None and b is not None:
-            b_full = float(b) - float(k) * float(roi_x0)
-            x_center = 0.5 * (float(roi_x0) + float(roi_x1))
-            y_center = float(k) * x_center + b_full
-            line_center_x = finite_or_none(x_center)
-            line_center_y = finite_or_none(y_center)
-        metrics["line_center_x"] = line_center_x
-        metrics["line_center_y"] = line_center_y
+            metrics["label"] = debug_name_base
+            metrics["raw_frame_path"] = str(raw_frame_path).replace("\\", "/")
+            metrics["debug_frame_path"] = str(debug_frame_path).replace("\\", "/")
+            metrics["debug_mask_path"] = str(debug_mask_path).replace("\\", "/")
+            metrics["roi_x0"] = roi_x0
+            metrics["roi_x1"] = roi_x1
+            metrics["y_weighted_exg"] = y_weighted_exg
+            metrics["y_ridge_mean"] = y_ridge_mean
+            metrics["y_mask_median"] = y_mask_median
+            metrics["y_gauss_subpixel"] = None
+            metrics["line_k"] = k
+            metrics["line_b"] = b
+            line_center_x = None
+            line_center_y = None
+            if k is not None and b is not None:
+                b_full = float(b) - float(k) * float(roi_x0)
+                x_center = 0.5 * (float(roi_x0) + float(roi_x1))
+                y_center = float(k) * x_center + b_full
+                line_center_x = finite_or_none(x_center)
+                line_center_y = finite_or_none(y_center)
+            metrics["line_center_x"] = line_center_x
+            metrics["line_center_y"] = line_center_y
 
-        line_center_x_mm = None
-        line_center_y_mm = None
-        if h_i2w is not None and line_center_x is not None and line_center_y is not None:
-            line_center_x_mm, line_center_y_mm = image_point_xy_to_world_mm(
-                float(line_center_x), float(line_center_y), h_i2w
+            line_center_x_mm = None
+            line_center_y_mm = None
+            if h_i2w is not None and line_center_x is not None and line_center_y is not None:
+                line_center_x_mm, line_center_y_mm = image_point_xy_to_world_mm(
+                    float(line_center_x), float(line_center_y), h_i2w
+                )
+            metrics["homography_ok"] = 1 if h_i2w is not None else 0
+            metrics["calibration_frame_idx"] = cal_report.get("calibration_frame_index")
+            metrics["calibration_mae_mm"] = cal_report.get("mean_abs_error_center_distance_mm")
+            metrics["calibration_method"] = cal_report.get("method") or ""
+            metrics["calibration_failure_reason"] = cal_report.get("failure_reason") or ""
+            metrics["calibration_failure_detail"] = cal_report.get("failure_detail") or ""
+            metrics["line_center_x_mm"] = line_center_x_mm
+            metrics["line_center_y_mm"] = line_center_y_mm
+
+            xc_roi = 0.5 * (float(roi_x0) + float(roi_x1))
+            metrics["y_weighted_exg_floor_mm"] = finite_or_none(
+                real_floor_height_mm(floor_height_coeffs, xc_roi, y_weighted_exg, h_i2w)
             )
-        metrics["homography_ok"] = 1 if h_i2w is not None else 0
-        metrics["calibration_frame_idx"] = cal_report.get("calibration_frame_index")
-        metrics["calibration_mae_mm"] = cal_report.get("mean_abs_error_center_distance_mm")
-        metrics["calibration_method"] = cal_report.get("method") or ""
-        metrics["calibration_failure_reason"] = cal_report.get("failure_reason") or ""
-        metrics["calibration_failure_detail"] = cal_report.get("failure_detail") or ""
-        metrics["line_center_x_mm"] = line_center_x_mm
-        metrics["line_center_y_mm"] = line_center_y_mm
+            metrics["y_ridge_mean_floor_mm"] = finite_or_none(
+                real_floor_height_mm(floor_height_coeffs, xc_roi, y_ridge_mean, h_i2w)
+            )
+            metrics["y_mask_median_floor_mm"] = finite_or_none(
+                real_floor_height_mm(floor_height_coeffs, xc_roi, y_mask_median, h_i2w)
+            )
+            metrics["y_gauss_subpixel_floor_mm"] = None
+            metrics["line_center_floor_mm"] = finite_or_none(
+                real_floor_height_mm(floor_height_coeffs, line_center_x, line_center_y, h_i2w)
+            )
 
-        xc_roi = 0.5 * (float(roi_x0) + float(roi_x1))
-        y_gauss_val = metrics["y_gauss_subpixel"]
-        metrics["y_weighted_exg_floor_mm"] = finite_or_none(
-            real_floor_height_mm(floor_height_coeffs, xc_roi, y_weighted_exg, h_i2w)
-        )
-        metrics["y_ridge_mean_floor_mm"] = finite_or_none(
-            real_floor_height_mm(floor_height_coeffs, xc_roi, y_ridge_mean, h_i2w)
-        )
-        metrics["y_mask_median_floor_mm"] = finite_or_none(
-            real_floor_height_mm(floor_height_coeffs, xc_roi, y_mask_median, h_i2w)
-        )
-        metrics["y_gauss_subpixel_floor_mm"] = finite_or_none(
-            real_floor_height_mm(floor_height_coeffs, xc_roi, y_gauss_val, h_i2w)
-        )
-        metrics["line_center_floor_mm"] = finite_or_none(
-            real_floor_height_mm(floor_height_coeffs, line_center_x, line_center_y, h_i2w)
-        )
+            metrics["bbox_x0"] = bbox_x0
+            metrics["bbox_y0"] = bbox_y0
+            metrics["bbox_x1"] = bbox_x1
+            metrics["bbox_y1"] = bbox_y1
+            event_metrics_rows.append(metrics)
 
-        metrics["bbox_x0"] = bbox_x0
-        metrics["bbox_y0"] = bbox_y0
-        metrics["bbox_x1"] = bbox_x1
-        metrics["bbox_y1"] = bbox_y1
-        event_metrics_rows.append(metrics)
+            pipeline_log(
+                f"[{video_path.name}] событие ev{event_idx} ({debug_name_base}): status={status} "
+                f"frames {metrics['start_frame']}..{metrics['end_frame']}, plateau={plateau_reason}, "
+                f"measure_frames={len(source_frames)}, stable={len(good_frames)} → файлы raw/debug/mask записаны"
+            )
+            pipeline_event(
+                {
+                    "stage": "event_finalized",
+                    "file": video_path.name,
+                    "event_id": event_idx,
+                    "label": debug_name_base,
+                    "status": status,
+                    "start_frame": metrics["start_frame"],
+                    "end_frame": metrics["end_frame"],
+                    "plateau_reason": plateau_reason,
+                    "measure_frames": len(source_frames),
+                    "stable_frames": len(good_frames),
+                    "raw_frame_path": metrics["raw_frame_path"],
+                    "debug_frame_path": metrics["debug_frame_path"],
+                }
+            )
 
-        pipeline_log(
-            f"[{video_path.name}] событие ev{event_idx} ({debug_name_base}): status={status} "
-            f"frames {metrics['start_frame']}..{metrics['end_frame']}, plateau={plateau_reason}, "
-            f"measure_frames={len(source_frames)}, stable={len(good_frames)} → файлы raw/debug/mask записаны"
-        )
-        pipeline_event(
-            {
-                "stage": "event_finalized",
-                "file": video_path.name,
-                "event_id": event_idx,
-                "label": debug_name_base,
-                "status": status,
-                "start_frame": metrics["start_frame"],
-                "end_frame": metrics["end_frame"],
-                "plateau_reason": plateau_reason,
-                "measure_frames": len(source_frames),
-                "stable_frames": len(good_frames),
-                "raw_frame_path": metrics["raw_frame_path"],
-                "debug_frame_path": metrics["debug_frame_path"],
-            }
-        )
-
-        manifest_frames.append(
-            {
-                "label": debug_name_base,
-                "videoFile": video_path.name,
-                "rawFramePath": metrics["raw_frame_path"],
-                "debugFramePath": metrics["debug_frame_path"],
-                "debugMaskPath": metrics["debug_mask_path"],
-                "roiX0": roi_x0,
-                "roiX1": roi_x1,
-                "yWeightedExg": y_weighted_exg,
-                "yRidgeMean": y_ridge_mean,
-                "yMaskMedian": y_mask_median,
-                "yGaussSubpixel": metrics["y_gauss_subpixel"],
-                "yWeightedExgFloorMm": metrics["y_weighted_exg_floor_mm"],
-                "yRidgeMeanFloorMm": metrics["y_ridge_mean_floor_mm"],
-                "yMaskMedianFloorMm": metrics["y_mask_median_floor_mm"],
-                "yGaussSubpixelFloorMm": metrics["y_gauss_subpixel_floor_mm"],
-                "lineCenterFloorMm": metrics["line_center_floor_mm"],
-                "lineK": k,
-                "lineB": b,
-                "lineCenterX": line_center_x,
-                "lineCenterY": line_center_y,
-                # serde rename_all camelCase: line_center_x_mm → lineCenterXMm
-                "lineCenterXMm": line_center_x_mm,
-                "lineCenterYMm": line_center_y_mm,
-                "floorHeightA": (float(floor_height_coeffs.a) if floor_height_coeffs is not None else None),
-                "floorHeightB": (float(floor_height_coeffs.b) if floor_height_coeffs is not None else None),
-                "floorHeightC": (float(floor_height_coeffs.c) if floor_height_coeffs is not None else None),
-                "homographyOk": bool(h_i2w is not None),
-                "calibrationFrameIdx": cal_report.get("calibration_frame_index"),
-                "calibrationMaeMm": cal_report.get("mean_abs_error_center_distance_mm"),
-                "calibrationMethod": cal_report.get("method"),
-                "calibrationFailureReason": cal_report.get("failure_reason"),
-                "homographyImageToWorld": cal_report.get("homography_image_to_world")
-                if cal_report.get("ok")
-                else None,
-                "hSource": "centers" if cal_report.get("ok") else None,
-                "bboxX0": bbox_x0,
-                "bboxY0": bbox_y0,
-                "bboxX1": bbox_x1,
-                "bboxY1": bbox_y1,
-                "plateauReason": plateau_reason,
-                "measureFrames": int(len(source_frames)),
-                "stableFrames": int(len(good_frames)),
-            }
-        )
+            manifest_frames.append(
+                {
+                    "label": debug_name_base,
+                    "videoFile": video_path.name,
+                    "rawFramePath": metrics["raw_frame_path"],
+                    "debugFramePath": metrics["debug_frame_path"],
+                    "debugMaskPath": metrics["debug_mask_path"],
+                    "roiX0": roi_x0,
+                    "roiX1": roi_x1,
+                    "yWeightedExg": y_weighted_exg,
+                    "yRidgeMean": y_ridge_mean,
+                    "yMaskMedian": y_mask_median,
+                    "yGaussSubpixel": metrics["y_gauss_subpixel"],
+                    "yWeightedExgFloorMm": metrics["y_weighted_exg_floor_mm"],
+                    "yRidgeMeanFloorMm": metrics["y_ridge_mean_floor_mm"],
+                    "yMaskMedianFloorMm": metrics["y_mask_median_floor_mm"],
+                    "yGaussSubpixelFloorMm": metrics["y_gauss_subpixel_floor_mm"],
+                    "lineCenterFloorMm": metrics["line_center_floor_mm"],
+                    "lineK": k,
+                    "lineB": b,
+                    "lineCenterX": line_center_x,
+                    "lineCenterY": line_center_y,
+                    # serde rename_all camelCase: line_center_x_mm → lineCenterXMm
+                    "lineCenterXMm": line_center_x_mm,
+                    "lineCenterYMm": line_center_y_mm,
+                    "floorHeightA": (float(floor_height_coeffs.a) if floor_height_coeffs is not None else None),
+                    "floorHeightB": (float(floor_height_coeffs.b) if floor_height_coeffs is not None else None),
+                    "floorHeightC": (float(floor_height_coeffs.c) if floor_height_coeffs is not None else None),
+                    "homographyOk": bool(h_i2w is not None),
+                    "calibrationFrameIdx": cal_report.get("calibration_frame_index"),
+                    "calibrationMaeMm": cal_report.get("mean_abs_error_center_distance_mm"),
+                    "calibrationMethod": cal_report.get("method"),
+                    "calibrationFailureReason": cal_report.get("failure_reason"),
+                    "homographyImageToWorld": cal_report.get("homography_image_to_world")
+                    if cal_report.get("ok")
+                    else None,
+                    "hSource": "centers" if cal_report.get("ok") else None,
+                    "bboxX0": bbox_x0,
+                    "bboxY0": bbox_y0,
+                    "bboxX1": bbox_x1,
+                    "bboxY1": bbox_y1,
+                    "plateauReason": plateau_reason,
+                    "measureFrames": int(len(source_frames)),
+                    "stableFrames": int(len(good_frames)),
+                }
+            )
 
     pipeline_log(
         f"[{video_path.name}] основной проход: FRAME_STRIDE={FRAME_STRIDE}, "
@@ -1278,7 +1322,8 @@ def process_video(
     )
 
     while True:
-        ret, frame = cap.read()
+        with time_scope(timing, "pv.cap_read_main_loop"):
+            ret, frame = cap.read()
         if not ret:
             break
         read_frames += 1
@@ -1293,7 +1338,7 @@ def process_video(
                 f"анализируемый индекс={frame_idx}, laser_on={laser_on}"
             )
 
-        analysis = analyze_frame(frame)
+        analysis = analyze_frame(frame, timing=timing)
         laser_detected = analysis["laser_detected"]
 
         if laser_detected:
@@ -1303,10 +1348,12 @@ def process_video(
                 pipeline_log(f"[{video_path.name}] начало серии лазера: frame_idx={frame_idx} (после stride)")
 
             gap_frames = 0
+            with time_scope(timing, "pv.event_frame_copy"):
+                frame_stored = frame.copy()
             event_frames.append(
                 {
                     "frame_idx": frame_idx,
-                    "frame": frame.copy(),
+                    "frame": frame_stored,
                     "analysis": analysis,
                 }
             )
@@ -1340,9 +1387,14 @@ def process_video(
         }
     )
 
-    for row in event_metrics_rows:
-        out_row = {k: round_for_csv(row.get(k, None)) for k in writer.fieldnames}
-        writer.writerow(out_row)
+    with time_scope(timing, "pv.csv_writer_rows"):
+        for row in event_metrics_rows:
+            out_row = {k: round_for_csv(row.get(k, None)) for k in writer.fieldnames}
+            writer.writerow(out_row)
+
+    if timing_stats is not None:
+        timing_stats.merge(timing)
+    log_timing_summary(timing, f"видео: {video_path.name}", video_file=video_path.name)
 
     cap.release()
 
@@ -1387,7 +1439,9 @@ def _main_inner():
         }
     )
 
-    floor_height_coeffs = load_floor_height_coeffs(marker_size_mm, gap_mm)
+    run_timing = TimingStats()
+    with time_scope(run_timing, "main.load_floor_height"):
+        floor_height_coeffs = load_floor_height_coeffs(marker_size_mm, gap_mm)
     pipeline_log(f"height_model / плоскость пола: {'OK' if floor_height_coeffs is not None else 'нет (coeffs=None)'}")
 
     video_dir = Path(VIDEO_DIR)
@@ -1477,36 +1531,44 @@ def _main_inner():
                 initial_calibration_frame_count=initial_calibration_frame_count,
                 max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
                 floor_height_coeffs=floor_height_coeffs,
+                timing_stats=run_timing,
             )
             print(f"Готово: {video_path.name}")
 
-    with open("analysis_manifest.json", "w", encoding="utf-8") as mf:
-        json.dump({"frames": manifest_frames}, mf, ensure_ascii=False, indent=2)
+    with time_scope(run_timing, "main.write_manifest_and_homography_json"):
+        with open("analysis_manifest.json", "w", encoding="utf-8") as mf:
+            json.dump({"frames": manifest_frames}, mf, ensure_ascii=False, indent=2)
 
-    with open("homography_calibration.json", "w", encoding="utf-8") as hf:
-        json.dump(
-            {
-                "markerSizeMm": marker_size_mm,
-                "gapMm": gap_mm,
-                "arucoDictName": aruco_dict_name,
-                "expectedMarkers": expected_markers,
-                "initialCalibrationFrameCount": initial_calibration_frame_count,
-                "maxMeanAbsErrorCenterDistanceMm": max_mean_abs_error_center_distance_mm,
-                "floorHeightPlane": (
-                    {
-                        "a": floor_height_coeffs.a,
-                        "b": floor_height_coeffs.b,
-                        "c": floor_height_coeffs.c,
-                    }
-                    if floor_height_coeffs is not None
-                    else None
-                ),
-                "videos": calibration_reports,
-            },
-            hf,
-            ensure_ascii=False,
-            indent=2,
-        )
+        with open("homography_calibration.json", "w", encoding="utf-8") as hf:
+            json.dump(
+                {
+                    "markerSizeMm": marker_size_mm,
+                    "gapMm": gap_mm,
+                    "arucoDictName": aruco_dict_name,
+                    "expectedMarkers": expected_markers,
+                    "initialCalibrationFrameCount": initial_calibration_frame_count,
+                    "maxMeanAbsErrorCenterDistanceMm": max_mean_abs_error_center_distance_mm,
+                    "floorHeightPlane": (
+                        {
+                            "a": floor_height_coeffs.a,
+                            "b": floor_height_coeffs.b,
+                            "c": floor_height_coeffs.c,
+                        }
+                        if floor_height_coeffs is not None
+                        else None
+                    ),
+                    "videos": calibration_reports,
+                },
+                hf,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    timing_txt = Path.cwd() / "cv_pipeline_timing.txt"
+    log_timing_summary(run_timing, "ВСЕГО по прогону (все видео + main)")
+    write_timing_file(timing_txt, run_timing, "run_total_all_videos")
+    pipeline_log(f"сводка времени записана: {timing_txt}")
+    pipeline_event({"stage": "timing_file", "path": str(timing_txt), "breakdown": run_timing.as_json_dict()})
 
     print("\nСохранено:")
     print(f"  CSV: {OUTPUT_CSV}")
@@ -1517,6 +1579,7 @@ def _main_inner():
     cwd = Path.cwd()
     print(f"  Лог пайплайна: {cwd / 'cv_pipeline_log.txt'}")
     print(f"  События (JSONL): {cwd / 'cv_pipeline_events.jsonl'}")
+    print(f"  Разбивка времени: {cwd / 'cv_pipeline_timing.txt'}")
     pipeline_log(
         f"итого: manifest кадров={len(manifest_frames)}, отчётов гомографии={len(calibration_reports)}"
     )
