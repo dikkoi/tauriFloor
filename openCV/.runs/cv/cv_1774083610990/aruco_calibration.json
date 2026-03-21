@@ -1,0 +1,1533 @@
+{
+  "version": 1,
+  "updatedAtMs": 1774083624015,
+  "frames": {
+    "\\\\?\\D:\\Downloads\\project_laser_floor\\cursor ver\\openCV\\.runs\\cv\\cv_1774083610990\\debug_frames_fixed\\frames\\121525_ev001_ok_frame_raw.png": {
+      "label": "",
+      "rawFramePath": "D:\\Downloads\\project_laser_floor\\cursor ver\\floorviz-tauri\\src-tauri\\..\\..\\openCV\\.runs\\cv\\cv_1774083610990\\debug_frames_fixed/frames/121525_ev001_ok_frame_raw.png",
+      "savedAtMs": 1774083624015,
+      "result": {
+        "camera_calibration_used": true,
+        "detected_ids": [
+          0,
+          2,
+          1,
+          3
+        ],
+        "evaluation": {
+          "comparison": {
+            "by_metric_lower_is_better": {
+              "mean_abs_error_center_distance_mm": {
+                "from_centers": 0.00149,
+                "from_corners": 0.077935,
+                "winner": "from_centers"
+              },
+              "mean_abs_error_height_mm": {
+                "from_centers": 0.30444,
+                "from_corners": 0.27468,
+                "winner": "from_corners"
+              },
+              "mean_abs_error_width_mm": {
+                "from_centers": 0.15451,
+                "from_corners": 0.139012,
+                "winner": "from_corners"
+              },
+              "rms_error_center_distance_mm": {
+                "from_centers": 0.001597,
+                "from_corners": 0.085911,
+                "winner": "from_centers"
+              },
+              "rms_error_height_mm": {
+                "from_centers": 0.362862,
+                "from_corners": 0.31709,
+                "winner": "from_corners"
+              },
+              "rms_error_width_mm": {
+                "from_centers": 0.188242,
+                "from_corners": 0.184566,
+                "winner": "from_corners"
+              }
+            },
+            "note": "Для каждой метрики выигрывает метод с меньшей ошибкой (|error| или RMS).",
+            "overall": "from_corners_better_on_more_metrics",
+            "score_from_centers_wins": 2,
+            "score_from_corners_wins": 4
+          },
+          "from_centers": {
+            "center_distances_mm": [
+              {
+                "distance_mm": 89.99756,
+                "error_mm": -0.00244,
+                "expected_mm": 90.0,
+                "pair": "TL_to_TR_centers"
+              },
+              {
+                "distance_mm": 89.99865,
+                "error_mm": -0.00135,
+                "expected_mm": 90.0,
+                "pair": "TL_to_BL_centers"
+              },
+              {
+                "distance_mm": 89.9991,
+                "error_mm": -0.0009,
+                "expected_mm": 90.0,
+                "pair": "TR_to_BR_centers"
+              },
+              {
+                "distance_mm": 90.00127,
+                "error_mm": 0.00127,
+                "expected_mm": 90.0,
+                "pair": "BL_to_BR_centers"
+              }
+            ],
+            "per_marker": [
+              {
+                "center_world_mm": [
+                  0.04112,
+                  -0.09442
+                ],
+                "corners_world_mm": [
+                  [
+                    -14.94588,
+                    -14.85539
+                  ],
+                  [
+                    14.98831,
+                    -15.16229
+                  ],
+                  [
+                    14.95216,
+                    14.62959
+                  ],
+                  [
+                    -14.83012,
+                    15.01043
+                  ]
+                ],
+                "error_height_mm": -0.17102,
+                "error_width_mm": -0.13977,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.82898,
+                "marker_id": 1,
+                "marker_role": "TL",
+                "width_mm": 29.86023
+              },
+              {
+                "center_world_mm": [
+                  90.03868,
+                  -0.09298
+                ],
+                "corners_world_mm": [
+                  [
+                    75.13758,
+                    -15.0357
+                  ],
+                  [
+                    104.87,
+                    -15.08001
+                  ],
+                  [
+                    104.87287,
+                    14.92625
+                  ],
+                  [
+                    75.27431,
+                    14.81753
+                  ]
+                ],
+                "error_height_mm": -0.0701,
+                "error_width_mm": -0.33439,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.9299,
+                "marker_id": 3,
+                "marker_role": "TR",
+                "width_mm": 29.66561
+              },
+              {
+                "center_world_mm": [
+                  90.04214,
+                  89.90611
+                ],
+                "corners_world_mm": [
+                  [
+                    75.02773,
+                    75.33098
+                  ],
+                  [
+                    105.03284,
+                    75.058
+                  ],
+                  [
+                    104.98235,
+                    104.45359
+                  ],
+                  [
+                    75.12569,
+                    104.78189
+                  ]
+                ],
+                "error_height_mm": -0.57664,
+                "error_width_mm": -0.06759,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.42336,
+                "marker_id": 2,
+                "marker_role": "BR",
+                "width_mm": 29.93241
+              },
+              {
+                "center_world_mm": [
+                  0.04087,
+                  89.90424
+                ],
+                "corners_world_mm": [
+                  [
+                    -14.99633,
+                    75.01505
+                  ],
+                  [
+                    14.90361,
+                    75.19394
+                  ],
+                  [
+                    15.10146,
+                    104.76384
+                  ],
+                  [
+                    -14.84525,
+                    104.6441
+                  ]
+                ],
+                "error_height_mm": -0.4,
+                "error_width_mm": -0.07629,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.6,
+                "marker_id": 0,
+                "marker_role": "BL",
+                "width_mm": 29.92371
+              }
+            ],
+            "summary": {
+              "mean_abs_error_center_distance_mm": 0.00149,
+              "mean_abs_error_height_mm": 0.30444,
+              "mean_abs_error_width_mm": 0.15451,
+              "method": "from_centers",
+              "rms_error_center_distance_mm": 0.001597,
+              "rms_error_height_mm": 0.362862,
+              "rms_error_width_mm": 0.188242
+            }
+          },
+          "from_corners": {
+            "center_distances_mm": [
+              {
+                "distance_mm": 89.98,
+                "error_mm": -0.02,
+                "expected_mm": 90.0,
+                "pair": "TL_to_TR_centers"
+              },
+              {
+                "distance_mm": 90.07533,
+                "error_mm": 0.07533,
+                "expected_mm": 90.0,
+                "pair": "TL_to_BL_centers"
+              },
+              {
+                "distance_mm": 90.10422,
+                "error_mm": 0.10422,
+                "expected_mm": 90.0,
+                "pair": "TR_to_BR_centers"
+              },
+              {
+                "distance_mm": 90.11219,
+                "error_mm": 0.11219,
+                "expected_mm": 90.0,
+                "pair": "BL_to_BR_centers"
+              }
+            ],
+            "per_marker": [
+              {
+                "center_world_mm": [
+                  0.02144,
+                  -0.05515
+                ],
+                "corners_world_mm": [
+                  [
+                    -14.9398,
+                    -14.81008
+                  ],
+                  [
+                    14.97229,
+                    -15.11188
+                  ],
+                  [
+                    14.91385,
+                    14.66423
+                  ],
+                  [
+                    -14.86059,
+                    15.03715
+                  ]
+                ],
+                "error_height_mm": -0.18825,
+                "error_width_mm": -0.15481,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.81175,
+                "marker_id": 1,
+                "marker_role": "TL",
+                "width_mm": 29.84519
+              },
+              {
+                "center_world_mm": [
+                  90.00143,
+                  -0.0346
+                ],
+                "corners_world_mm": [
+                  [
+                    75.09546,
+                    -14.97583
+                  ],
+                  [
+                    104.82437,
+                    -15.01536
+                  ],
+                  [
+                    104.84755,
+                    14.98468
+                  ],
+                  [
+                    75.23833,
+                    14.86811
+                  ]
+                ],
+                "error_height_mm": -0.07783,
+                "error_width_mm": -0.33081,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.92217,
+                "marker_id": 3,
+                "marker_role": "TR",
+                "width_mm": 29.66919
+              },
+              {
+                "center_world_mm": [
+                  90.04465,
+                  90.06961
+                ],
+                "corners_world_mm": [
+                  [
+                    75.00402,
+                    75.44934
+                  ],
+                  [
+                    105.04851,
+                    75.19011
+                  ],
+                  [
+                    105.01794,
+                    104.66353
+                  ],
+                  [
+                    75.10815,
+                    104.97548
+                  ]
+                ],
+                "error_height_mm": -0.50012,
+                "error_width_mm": -0.02149,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.49988,
+                "marker_id": 2,
+                "marker_role": "BR",
+                "width_mm": 29.97851
+              },
+              {
+                "center_world_mm": [
+                  -0.06752,
+                  90.02013
+                ],
+                "corners_world_mm": [
+                  [
+                    -15.10026,
+                    75.08984
+                  ],
+                  [
+                    14.81984,
+                    75.28332
+                  ],
+                  [
+                    14.9957,
+                    104.92243
+                  ],
+                  [
+                    -14.98537,
+                    104.78495
+                  ]
+                ],
+                "error_height_mm": -0.33252,
+                "error_width_mm": -0.04894,
+                "expected_height_mm": 30.0,
+                "expected_width_mm": 30.0,
+                "height_mm": 29.66748,
+                "marker_id": 0,
+                "marker_role": "BL",
+                "width_mm": 29.95106
+              }
+            ],
+            "summary": {
+              "mean_abs_error_center_distance_mm": 0.077935,
+              "mean_abs_error_height_mm": 0.27468,
+              "mean_abs_error_width_mm": 0.139012,
+              "method": "from_corners",
+              "rms_error_center_distance_mm": 0.085911,
+              "rms_error_height_mm": 0.31709,
+              "rms_error_width_mm": 0.184566
+            }
+          }
+        },
+        "first_frame_size": [
+          720,
+          1280
+        ],
+        "gap_mm": 60.0,
+        "homography_image_to_world": [
+          [
+            0.22882149601340424,
+            0.0030763453369279715,
+            -34.92783613019327
+          ],
+          [
+            -0.003559333412876398,
+            0.24141565756901073,
+            -33.442684290847126
+          ],
+          [
+            -0.00004273252365503599,
+            0.0001014605632079274,
+            1.0
+          ]
+        ],
+        "homography_image_to_world_from_centers": [
+          [
+            0.22882149601340424,
+            0.0030763453369279715,
+            -34.92783613019327
+          ],
+          [
+            -0.003559333412876398,
+            0.24141565756901073,
+            -33.442684290847126
+          ],
+          [
+            -0.00004273252365503599,
+            0.0001014605632079274,
+            1.0
+          ]
+        ],
+        "homography_image_to_world_from_corners": [
+          [
+            0.22855974380827343,
+            0.0028329213453438485,
+            -34.87475879284893
+          ],
+          [
+            -0.003507990143408034,
+            0.24112389783448657,
+            -33.37341463741424
+          ],
+          [
+            -0.00004345206132746622,
+            0.00009755862358915728,
+            1.0
+          ]
+        ],
+        "homography_world_to_image": [
+          [
+            4.4307642537042735,
+            -0.11981716987944996,
+            150.7500000000001
+          ],
+          [
+            0.09028487563755803,
+            4.114398935863978,
+            140.75
+          ],
+          [
+            0.00018017738394996268,
+            -0.0004225693233410094,
+            1.0
+          ]
+        ],
+        "homography_world_to_image_from_centers": [
+          [
+            4.4307642537042735,
+            -0.11981716987944996,
+            150.7500000000001
+          ],
+          [
+            0.09028487563755803,
+            4.114398935863978,
+            140.75
+          ],
+          [
+            0.00018017738394996268,
+            -0.0004225693233410094,
+            1.0
+          ]
+        ],
+        "homography_world_to_image_from_corners": [
+          [
+            4.433812726000657,
+            -0.1125903512537884,
+            150.82252453113543
+          ],
+          [
+            0.08987668029911268,
+            4.119510945282537,
+            140.61986387405406
+          ],
+          [
+            0.0001835400832186229,
+            -0.00040506881820154744,
+            1.0
+          ]
+        ],
+        "image_points_corners_px": [
+          [
+            86.0,
+            78.0
+          ],
+          [
+            217.0,
+            79.0
+          ],
+          [
+            216.0,
+            203.0
+          ],
+          [
+            84.0,
+            203.0
+          ],
+          [
+            476.0,
+            84.0
+          ],
+          [
+            602.0,
+            86.0
+          ],
+          [
+            606.0,
+            209.0
+          ],
+          [
+            479.0,
+            207.0
+          ],
+          [
+            483.0,
+            466.0
+          ],
+          [
+            615.0,
+            465.0
+          ],
+          [
+            619.0,
+            595.0
+          ],
+          [
+            486.0,
+            597.0
+          ],
+          [
+            78.0,
+            464.0
+          ],
+          [
+            214.0,
+            465.0
+          ],
+          [
+            214.0,
+            598.0
+          ],
+          [
+            76.0,
+            598.0
+          ]
+        ],
+        "image_points_px_tl_tr_br_bl": [
+          [
+            150.75,
+            140.75
+          ],
+          [
+            540.75,
+            146.5
+          ],
+          [
+            550.75,
+            530.75
+          ],
+          [
+            145.5,
+            531.25
+          ]
+        ],
+        "marker_size_mm": 30.0,
+        "markers": [
+          {
+            "angles_deg": [
+              89.14,
+              90.43,
+              90.42,
+              90.0
+            ],
+            "bbox_height_px": 134.0,
+            "bbox_width_px": 138.0,
+            "center_px": [
+              145.5,
+              531.25
+            ],
+            "corners": [
+              [
+                76.0,
+                598.0
+              ],
+              [
+                78.0,
+                464.0
+              ],
+              [
+                214.0,
+                465.0
+              ],
+              [
+                214.0,
+                598.0
+              ]
+            ],
+            "corners_named": {
+              "bl": [
+                214.0,
+                598.0
+              ],
+              "br": [
+                214.0,
+                465.0
+              ],
+              "tl": [
+                76.0,
+                598.0
+              ],
+              "tr": [
+                78.0,
+                464.0
+              ]
+            },
+            "corners_order": [
+              "tl",
+              "tr",
+              "br",
+              "bl"
+            ],
+            "edges_px": [
+              134.015,
+              136.004,
+              133.0,
+              138.0
+            ],
+            "id": 0,
+            "mean_edge_px": 135.255
+          },
+          {
+            "angles_deg": [
+              90.45,
+              89.12,
+              91.33,
+              89.1
+            ],
+            "bbox_height_px": 132.0,
+            "bbox_width_px": 136.0,
+            "center_px": [
+              550.75,
+              530.75
+            ],
+            "corners": [
+              [
+                486.0,
+                597.0
+              ],
+              [
+                483.0,
+                466.0
+              ],
+              [
+                615.0,
+                465.0
+              ],
+              [
+                619.0,
+                595.0
+              ]
+            ],
+            "corners_named": {
+              "bl": [
+                619.0,
+                595.0
+              ],
+              "br": [
+                615.0,
+                465.0
+              ],
+              "tl": [
+                486.0,
+                597.0
+              ],
+              "tr": [
+                483.0,
+                466.0
+              ]
+            },
+            "corners_order": [
+              "tl",
+              "tr",
+              "br",
+              "bl"
+            ],
+            "edges_px": [
+              131.034,
+              132.004,
+              130.062,
+              133.015
+            ],
+            "id": 2,
+            "mean_edge_px": 131.529
+          },
+          {
+            "angles_deg": [
+              89.08,
+              90.48,
+              89.98,
+              90.46
+            ],
+            "bbox_height_px": 125.0,
+            "bbox_width_px": 133.0,
+            "center_px": [
+              150.75,
+              140.75
+            ],
+            "corners": [
+              [
+                84.0,
+                203.0
+              ],
+              [
+                86.0,
+                78.0
+              ],
+              [
+                217.0,
+                79.0
+              ],
+              [
+                216.0,
+                203.0
+              ]
+            ],
+            "corners_named": {
+              "bl": [
+                216.0,
+                203.0
+              ],
+              "br": [
+                217.0,
+                79.0
+              ],
+              "tl": [
+                84.0,
+                203.0
+              ],
+              "tr": [
+                86.0,
+                78.0
+              ]
+            },
+            "corners_order": [
+              "tl",
+              "tr",
+              "br",
+              "bl"
+            ],
+            "edges_px": [
+              125.016,
+              131.004,
+              124.004,
+              132.0
+            ],
+            "id": 1,
+            "mean_edge_px": 128.006
+          },
+          {
+            "angles_deg": [
+              92.3,
+              87.69,
+              92.77,
+              87.24
+            ],
+            "bbox_height_px": 125.0,
+            "bbox_width_px": 130.0,
+            "center_px": [
+              540.75,
+              146.5
+            ],
+            "corners": [
+              [
+                479.0,
+                207.0
+              ],
+              [
+                476.0,
+                84.0
+              ],
+              [
+                602.0,
+                86.0
+              ],
+              [
+                606.0,
+                209.0
+              ]
+            ],
+            "corners_named": {
+              "bl": [
+                606.0,
+                209.0
+              ],
+              "br": [
+                602.0,
+                86.0
+              ],
+              "tl": [
+                479.0,
+                207.0
+              ],
+              "tr": [
+                476.0,
+                84.0
+              ]
+            },
+            "corners_order": [
+              "tl",
+              "tr",
+              "br",
+              "bl"
+            ],
+            "edges_px": [
+              123.037,
+              126.016,
+              123.065,
+              127.016
+            ],
+            "id": 3,
+            "mean_edge_px": 124.783
+          }
+        ],
+        "message": "Homography computed successfully.",
+        "ok": true,
+        "ordered_ids_tl_tr_br_bl": [
+          1,
+          3,
+          2,
+          0
+        ],
+        "pixel_data": {
+          "expected_geometry_mm": {
+            "center_spacing_mm": 90.0,
+            "gap_mm": 60.0,
+            "marker_size_mm": 30.0
+          },
+          "markers_ordered": [
+            {
+              "marker_id": 1,
+              "marker_role": "TL",
+              "size_in_image_px": {
+                "bbox_height_px": 125.0,
+                "bbox_width_px": 133.0,
+                "edges_px": [
+                  125.016,
+                  131.004,
+                  124.004,
+                  132.0
+                ],
+                "mean_edge_px": 128.006
+              }
+            },
+            {
+              "marker_id": 3,
+              "marker_role": "TR",
+              "size_in_image_px": {
+                "bbox_height_px": 125.0,
+                "bbox_width_px": 130.0,
+                "edges_px": [
+                  123.037,
+                  126.016,
+                  123.065,
+                  127.016
+                ],
+                "mean_edge_px": 124.783
+              }
+            },
+            {
+              "marker_id": 2,
+              "marker_role": "BR",
+              "size_in_image_px": {
+                "bbox_height_px": 132.0,
+                "bbox_width_px": 136.0,
+                "edges_px": [
+                  131.034,
+                  132.004,
+                  130.062,
+                  133.015
+                ],
+                "mean_edge_px": 131.529
+              }
+            },
+            {
+              "marker_id": 0,
+              "marker_role": "BL",
+              "size_in_image_px": {
+                "bbox_height_px": 134.0,
+                "bbox_width_px": 138.0,
+                "edges_px": [
+                  134.015,
+                  136.004,
+                  133.0,
+                  138.0
+                ],
+                "mean_edge_px": 135.255
+              }
+            }
+          ]
+        },
+        "undistorted": {
+          "evaluation": {
+            "comparison": {
+              "by_metric_lower_is_better": {
+                "mean_abs_error_center_distance_mm": {
+                  "from_centers": 0.00161,
+                  "from_corners": 0.082457,
+                  "winner": "from_centers"
+                },
+                "mean_abs_error_height_mm": {
+                  "from_centers": 0.338195,
+                  "from_corners": 0.304975,
+                  "winner": "from_corners"
+                },
+                "mean_abs_error_width_mm": {
+                  "from_centers": 0.218577,
+                  "from_corners": 0.19667,
+                  "winner": "from_corners"
+                },
+                "rms_error_center_distance_mm": {
+                  "from_centers": 0.001796,
+                  "from_corners": 0.095615,
+                  "winner": "from_centers"
+                },
+                "rms_error_height_mm": {
+                  "from_centers": 0.381259,
+                  "from_corners": 0.335614,
+                  "winner": "from_corners"
+                },
+                "rms_error_width_mm": {
+                  "from_centers": 0.22899,
+                  "from_corners": 0.210293,
+                  "winner": "from_corners"
+                }
+              },
+              "note": "Для каждой метрики выигрывает метод с меньшей ошибкой (|error| или RMS).",
+              "overall": "from_corners_better_on_more_metrics",
+              "score_from_centers_wins": 2,
+              "score_from_corners_wins": 4
+            },
+            "from_centers": {
+              "center_distances_mm": [
+                {
+                  "distance_mm": 89.99726,
+                  "error_mm": -0.00274,
+                  "expected_mm": 90.0,
+                  "pair": "TL_to_TR_centers"
+                },
+                {
+                  "distance_mm": 89.99809,
+                  "error_mm": -0.00191,
+                  "expected_mm": 90.0,
+                  "pair": "TL_to_BL_centers"
+                },
+                {
+                  "distance_mm": 89.99883,
+                  "error_mm": -0.00117,
+                  "expected_mm": 90.0,
+                  "pair": "TR_to_BR_centers"
+                },
+                {
+                  "distance_mm": 90.00062,
+                  "error_mm": 0.00062,
+                  "expected_mm": 90.0,
+                  "pair": "BL_to_BR_centers"
+                }
+              ],
+              "per_marker": [
+                {
+                  "center_world_mm": [
+                    0.04055,
+                    -0.09716
+                  ],
+                  "corners_world_mm": [
+                    [
+                      -14.91981,
+                      -14.80295
+                    ],
+                    [
+                      14.98923,
+                      -15.15773
+                    ],
+                    [
+                      14.93427,
+                      14.58184
+                    ],
+                    [
+                      -14.8415,
+                      14.99019
+                    ]
+                  ],
+                  "error_height_mm": -0.23357,
+                  "error_width_mm": -0.15514,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.76643,
+                  "marker_id": 1,
+                  "marker_role": "TL",
+                  "width_mm": 29.84486
+                },
+                {
+                  "center_world_mm": [
+                    90.03781,
+                    -0.09566
+                  ],
+                  "corners_world_mm": [
+                    [
+                      75.1358,
+                      -15.03489
+                    ],
+                    [
+                      104.85996,
+                      -15.03395
+                    ],
+                    [
+                      104.88172,
+                      14.90876
+                    ],
+                    [
+                      75.27376,
+                      14.77743
+                    ]
+                  ],
+                  "error_height_mm": -0.12232,
+                  "error_width_mm": -0.33379,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.87768,
+                  "marker_id": 3,
+                  "marker_role": "TR",
+                  "width_mm": 29.66621
+                },
+                {
+                  "center_world_mm": [
+                    90.04065,
+                    89.90316
+                  ],
+                  "corners_world_mm": [
+                    [
+                      75.03757,
+                      75.28519
+                    ],
+                    [
+                      104.96088,
+                      75.10658
+                    ],
+                    [
+                      104.92816,
+                      104.47943
+                    ],
+                    [
+                      75.23598,
+                      104.74144
+                    ]
+                  ],
+                  "error_height_mm": -0.58511,
+                  "error_width_mm": -0.19141,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.41489,
+                  "marker_id": 2,
+                  "marker_role": "BR",
+                  "width_mm": 29.80859
+                },
+                {
+                  "center_world_mm": [
+                    0.04003,
+                    89.90092
+                  ],
+                  "corners_world_mm": [
+                    [
+                      -14.95251,
+                      75.03724
+                    ],
+                    [
+                      14.89349,
+                      75.17676
+                    ],
+                    [
+                      14.99238,
+                      104.73087
+                    ],
+                    [
+                      -14.77326,
+                      104.65885
+                    ]
+                  ],
+                  "error_height_mm": -0.41178,
+                  "error_width_mm": -0.19397,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.58822,
+                  "marker_id": 0,
+                  "marker_role": "BL",
+                  "width_mm": 29.80603
+                }
+              ],
+              "summary": {
+                "mean_abs_error_center_distance_mm": 0.00161,
+                "mean_abs_error_height_mm": 0.338195,
+                "mean_abs_error_width_mm": 0.218577,
+                "method": "from_centers",
+                "rms_error_center_distance_mm": 0.001796,
+                "rms_error_height_mm": 0.381259,
+                "rms_error_width_mm": 0.22899
+              }
+            },
+            "from_corners": {
+              "center_distances_mm": [
+                {
+                  "distance_mm": 90.00219,
+                  "error_mm": 0.00219,
+                  "expected_mm": 90.0,
+                  "pair": "TL_to_TR_centers"
+                },
+                {
+                  "distance_mm": 90.08864,
+                  "error_mm": 0.08864,
+                  "expected_mm": 90.0,
+                  "pair": "TL_to_BL_centers"
+                },
+                {
+                  "distance_mm": 90.11093,
+                  "error_mm": 0.11093,
+                  "expected_mm": 90.0,
+                  "pair": "TR_to_BR_centers"
+                },
+                {
+                  "distance_mm": 90.12807,
+                  "error_mm": 0.12807,
+                  "expected_mm": 90.0,
+                  "pair": "BL_to_BR_centers"
+                }
+              ],
+              "per_marker": [
+                {
+                  "center_world_mm": [
+                    0.01057,
+                    -0.06059
+                  ],
+                  "corners_world_mm": [
+                    [
+                      -14.92964,
+                      -14.76394
+                    ],
+                    [
+                      14.96746,
+                      -15.11301
+                    ],
+                    [
+                      14.8909,
+                      14.61698
+                    ],
+                    [
+                      -14.88643,
+                      15.01762
+                    ]
+                  ],
+                  "error_height_mm": -0.24416,
+                  "error_width_mm": -0.16042,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.75584,
+                  "marker_id": 1,
+                  "marker_role": "TL",
+                  "width_mm": 29.83958
+                },
+                {
+                  "center_world_mm": [
+                    90.01276,
+                    -0.03918
+                  ],
+                  "corners_world_mm": [
+                    [
+                      75.10364,
+                      -14.97938
+                    ],
+                    [
+                      104.82981,
+                      -14.97305
+                    ],
+                    [
+                      104.87051,
+                      14.96741
+                    ],
+                    [
+                      75.24709,
+                      14.82832
+                    ]
+                  ],
+                  "error_height_mm": -0.12573,
+                  "error_width_mm": -0.32504,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.87427,
+                  "marker_id": 3,
+                  "marker_role": "TR",
+                  "width_mm": 29.67496
+                },
+                {
+                  "center_world_mm": [
+                    90.05236,
+                    90.07175
+                  ],
+                  "corners_world_mm": [
+                    [
+                      75.02179,
+                      75.40924
+                    ],
+                    [
+                      104.98792,
+                      75.24287
+                    ],
+                    [
+                      104.97381,
+                      104.69347
+                    ],
+                    [
+                      75.22591,
+                      104.9414
+                    ]
+                  ],
+                  "error_height_mm": -0.50827,
+                  "error_width_mm": -0.14224,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.49173,
+                  "marker_id": 2,
+                  "marker_role": "BR",
+                  "width_mm": 29.85776
+                },
+                {
+                  "center_world_mm": [
+                    -0.0757,
+                    90.02802
+                  ],
+                  "corners_world_mm": [
+                    [
+                      -15.06831,
+                      75.12281
+                    ],
+                    [
+                      14.80595,
+                      75.27518
+                    ],
+                    [
+                      14.88342,
+                      104.9006
+                    ],
+                    [
+                      -14.92384,
+                      104.81346
+                    ]
+                  ],
+                  "error_height_mm": -0.34174,
+                  "error_width_mm": -0.15898,
+                  "expected_height_mm": 30.0,
+                  "expected_width_mm": 30.0,
+                  "height_mm": 29.65826,
+                  "marker_id": 0,
+                  "marker_role": "BL",
+                  "width_mm": 29.84102
+                }
+              ],
+              "summary": {
+                "mean_abs_error_center_distance_mm": 0.082457,
+                "mean_abs_error_height_mm": 0.304975,
+                "mean_abs_error_width_mm": 0.19667,
+                "method": "from_corners",
+                "rms_error_center_distance_mm": 0.095615,
+                "rms_error_height_mm": 0.335614,
+                "rms_error_width_mm": 0.210293
+              }
+            }
+          },
+          "homography_image_to_world_from_centers": [
+            [
+              0.23136094193055284,
+              0.0033169682960311796,
+              -35.87502287173202
+            ],
+            [
+              -0.0034672532652242015,
+              0.244617536491702,
+              -35.16596722409927
+            ],
+            [
+              -0.00004239425631431299,
+              0.00010615926581926995,
+              1.0
+            ]
+          ],
+          "homography_image_to_world_from_corners": [
+            [
+              0.23117792824823233,
+              0.0030782077283017786,
+              -35.843048948202664
+            ],
+            [
+              -0.0034141643961201683,
+              0.2443821135919356,
+              -35.10626539540885
+            ],
+            [
+              -0.00004293131165224549,
+              0.00010238916397479195,
+              1.0
+            ]
+          ],
+          "homography_world_to_image_from_centers": [
+            [
+              4.387322543898897,
+              -0.12587673466815477,
+              152.96871948242173
+            ],
+            [
+              0.08758876031980647,
+              4.060315911941218,
+              145.9271850585938
+            ],
+            [
+              0.00017669891797003967,
+              -0.00043637660675951393,
+              1.0
+            ]
+          ],
+          "homography_world_to_image_from_corners": [
+            [
+              4.388774577569242,
+              -0.11878919037767176,
+              153.08103317792904
+            ],
+            [
+              0.086964797577304,
+              4.064584427787006,
+              145.810496875961
+            ],
+            [
+              0.00017904795568724394,
+              -0.0004193262147585446,
+              1.0
+            ]
+          ],
+          "image_points_corners_px": [
+            [
+              89.03362274169922,
+              84.19380187988281
+            ],
+            [
+              218.6142578125,
+              84.90840911865234
+            ],
+            [
+              217.4645843505859,
+              207.2138671875
+            ],
+            [
+              86.76243591308594,
+              207.3926696777344
+            ],
+            [
+              475.0819396972656,
+              89.68275451660156
+            ],
+            [
+              599.8655395507812,
+              91.76680755615234
+            ],
+            [
+              603.9781494140625,
+              213.085205078125
+            ],
+            [
+              478.0828857421875,
+              211.0749969482422
+            ],
+            [
+              482.1532287597656,
+              467.3381652832031
+            ],
+            [
+              612.7298583984375,
+              466.7175903320313
+            ],
+            [
+              616.85791015625,
+              595.4450073242188
+            ],
+            [
+              485.6085510253906,
+              597.1557006835938
+            ],
+            [
+              80.78034973144531,
+              465.7745666503906
+            ],
+            [
+              215.34603881835935,
+              466.5506286621094
+            ],
+            [
+              214.8101806640625,
+              598.2366333007812
+            ],
+            [
+              78.78327178955078,
+              598.476318359375
+            ]
+          ],
+          "image_points_px_tl_tr_br_bl": [
+            [
+              152.96871948242188,
+              145.92718505859375
+            ],
+            [
+              539.2520751953125,
+              151.40243530273438
+            ],
+            [
+              549.33740234375,
+              531.6641235351562
+            ],
+            [
+              147.42996215820312,
+              532.259521484375
+            ]
+          ]
+        },
+        "world_points_corners_mm": [
+          [
+            -15.0,
+            -15.0
+          ],
+          [
+            15.0,
+            -15.0
+          ],
+          [
+            15.0,
+            15.0
+          ],
+          [
+            -15.0,
+            15.0
+          ],
+          [
+            75.0,
+            -15.0
+          ],
+          [
+            105.0,
+            -15.0
+          ],
+          [
+            105.0,
+            15.0
+          ],
+          [
+            75.0,
+            15.0
+          ],
+          [
+            75.0,
+            75.0
+          ],
+          [
+            105.0,
+            75.0
+          ],
+          [
+            105.0,
+            105.0
+          ],
+          [
+            75.0,
+            105.0
+          ],
+          [
+            -15.0,
+            75.0
+          ],
+          [
+            15.0,
+            75.0
+          ],
+          [
+            15.0,
+            105.0
+          ],
+          [
+            -15.0,
+            105.0
+          ]
+        ],
+        "world_points_mm_tl_tr_br_bl": [
+          [
+            0.0,
+            0.0
+          ],
+          [
+            90.0,
+            0.0
+          ],
+          [
+            90.0,
+            90.0
+          ],
+          [
+            0.0,
+            90.0
+          ]
+        ]
+      }
+    }
+  }
+}
