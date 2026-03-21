@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose, Engine as _};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -430,6 +431,313 @@ fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
     candidate.starts_with(dir)
 }
 
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Папка прогона CV: родитель с `analysis_manifest.json` (например `openCV/.runs/cv/cv_*/`).
+fn find_cv_run_dir_with_manifest(frame_path: &Path) -> Option<PathBuf> {
+    let mut dir = frame_path.parent()?.to_path_buf();
+    loop {
+        if dir.join("analysis_manifest.json").is_file() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn lookup_frame_label_from_manifest(run_dir: &Path, raw_path: &Path) -> String {
+    let manifest_path = run_dir.join("analysis_manifest.json");
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return String::new();
+    };
+    let Ok(manifest): Result<CvAnalyzeManifest, _> = serde_json::from_str(&text) else {
+        return String::new();
+    };
+    let raw_str = raw_path.to_string_lossy().to_string();
+    let raw_canon = raw_path.canonicalize().ok();
+    for frame in &manifest.frames {
+        if frame.raw_frame_path == raw_str {
+            return frame.label.clone();
+        }
+        if let (Some(ref a), Ok(b)) = (&raw_canon, PathBuf::from(&frame.raw_frame_path).canonicalize()) {
+            if a == &b {
+                return frame.label.clone();
+            }
+        }
+    }
+    String::new()
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ArucoCalibrationStore {
+    #[serde(default = "aruco_store_version_default")]
+    version: u32,
+    updated_at_ms: u64,
+    #[serde(default)]
+    frames: BTreeMap<String, ArucoCalibrationFrameRecord>,
+}
+
+fn aruco_store_version_default() -> u32 {
+    1
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArucoCalibrationFrameRecord {
+    label: String,
+    raw_frame_path: String,
+    saved_at_ms: u64,
+    result: serde_json::Value,
+}
+
+fn csv_escape_cell(s: &str) -> String {
+    let needs = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
+    if needs {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn json_array_to_csv_string(arr: Option<&serde_json::Value>) -> String {
+    let Some(a) = arr.and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    a.iter()
+        .filter_map(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_f64().map(|n| n.to_string())))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn json_array_f64_csv(arr: Option<&serde_json::Value>) -> String {
+    let Some(a) = arr.and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    a.iter()
+        .map(|v| {
+            if v.is_null() {
+                return String::new();
+            }
+            v.as_f64()
+                .map(|x| format!("{:.3}", x))
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn write_aruco_calibration_csv(path: &Path, store: &ArucoCalibrationStore) -> Result<(), String> {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(
+        "saved_at_ms,frame_label,raw_frame_path,ok,message,detected_ids,ordered_ids,marker_size_mm,gap_mm,frame_w,frame_h,marker_id,bbox_width_px,bbox_height_px,mean_edge_px,edges_px,angles_deg,center_x,center_y".to_string(),
+    );
+
+    for rec in store.frames.values() {
+        let result = &rec.result;
+        let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let message = result
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let detected = json_array_to_csv_string(result.get("detected_ids"));
+        let ordered = json_array_to_csv_string(result.get("ordered_ids_tl_tr_br_bl"));
+        let ms = result
+            .get("marker_size_mm")
+            .and_then(|v| v.as_f64())
+            .map(|x| format!("{:.3}", x))
+            .unwrap_or_default();
+        let gap = result
+            .get("gap_mm")
+            .and_then(|v| v.as_f64())
+            .map(|x| format!("{:.3}", x))
+            .unwrap_or_default();
+        let (fw, fh) = match result.get("first_frame_size").and_then(|v| v.as_array()) {
+            Some(a) if a.len() >= 2 => (
+                a[0].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+                a[1].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+            ),
+            _ => (String::new(), String::new()),
+        };
+
+        let markers = result.get("markers").and_then(|v| v.as_array());
+        let Some(markers) = markers else {
+            let row = format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                rec.saved_at_ms,
+                csv_escape_cell(&rec.label),
+                csv_escape_cell(&rec.raw_frame_path),
+                ok,
+                csv_escape_cell(message),
+                csv_escape_cell(&detected),
+                csv_escape_cell(&ordered),
+                ms,
+                gap,
+                fw,
+                fh,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                ""
+            );
+            lines.push(row);
+            continue;
+        };
+
+        if markers.is_empty() {
+            let row = format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                rec.saved_at_ms,
+                csv_escape_cell(&rec.label),
+                csv_escape_cell(&rec.raw_frame_path),
+                ok,
+                csv_escape_cell(message),
+                csv_escape_cell(&detected),
+                csv_escape_cell(&ordered),
+                ms,
+                gap,
+                fw,
+                fh,
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                ""
+            );
+            lines.push(row);
+            continue;
+        }
+
+        for m in markers {
+            let mid = m
+                .get("id")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            let bw = m
+                .get("bbox_width_px")
+                .and_then(|v| v.as_f64())
+                .map(|x| format!("{:.3}", x))
+                .unwrap_or_default();
+            let bh = m
+                .get("bbox_height_px")
+                .and_then(|v| v.as_f64())
+                .map(|x| format!("{:.3}", x))
+                .unwrap_or_default();
+            let me = m
+                .get("mean_edge_px")
+                .and_then(|v| v.as_f64())
+                .map(|x| format!("{:.3}", x))
+                .unwrap_or_default();
+            let edges = json_array_f64_csv(m.get("edges_px"));
+            let angles = json_array_f64_csv(m.get("angles_deg"));
+            let (cx, cy) = match m.get("center_px").and_then(|v| v.as_array()) {
+                Some(a) if a.len() >= 2 => (
+                    a[0].as_f64().map(|x| format!("{:.3}", x)).unwrap_or_default(),
+                    a[1].as_f64().map(|x| format!("{:.3}", x)).unwrap_or_default(),
+                ),
+                _ => (String::new(), String::new()),
+            };
+
+            let row = format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                rec.saved_at_ms,
+                csv_escape_cell(&rec.label),
+                csv_escape_cell(&rec.raw_frame_path),
+                ok,
+                csv_escape_cell(message),
+                csv_escape_cell(&detected),
+                csv_escape_cell(&ordered),
+                ms,
+                gap,
+                fw,
+                fh,
+                csv_escape_cell(&mid),
+                csv_escape_cell(&bw),
+                csv_escape_cell(&bh),
+                csv_escape_cell(&me),
+                csv_escape_cell(&edges),
+                csv_escape_cell(&angles),
+                csv_escape_cell(&cx),
+                csv_escape_cell(&cy)
+            );
+            lines.push(row);
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]); // UTF-8 BOM for Excel
+    out.extend_from_slice(lines.join("\n").as_bytes());
+    out.push(b'\n');
+    fs::write(path, out).map_err(|e| format!("Не удалось записать CSV: {}", e))?;
+    Ok(())
+}
+
+fn save_aruco_calibration_to_run_dir(
+    run_dir: &Path,
+    raw_path: &Path,
+    label: &str,
+    result: serde_json::Value,
+) -> Result<(), String> {
+    let json_path = run_dir.join("aruco_calibration.json");
+    let csv_path = run_dir.join("aruco_calibration.csv");
+
+    let key = raw_path
+        .canonicalize()
+        .unwrap_or_else(|_| raw_path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+
+    let mut store: ArucoCalibrationStore = if json_path.is_file() {
+        let text = fs::read_to_string(&json_path).map_err(|e| format!("Не удалось прочитать aruco_calibration.json: {}", e))?;
+        serde_json::from_str(&text).unwrap_or_else(|_| ArucoCalibrationStore {
+            version: 1,
+            updated_at_ms: 0,
+            frames: BTreeMap::new(),
+        })
+    } else {
+        ArucoCalibrationStore {
+            version: 1,
+            updated_at_ms: 0,
+            frames: BTreeMap::new(),
+        }
+    };
+
+    let ts = now_ms_u64();
+    store.updated_at_ms = ts;
+    store.frames.insert(
+        key,
+        ArucoCalibrationFrameRecord {
+            label: label.to_string(),
+            raw_frame_path: raw_path.to_string_lossy().to_string(),
+            saved_at_ms: ts,
+            result,
+        },
+    );
+
+    let json_text = serde_json::to_string_pretty(&store)
+        .map_err(|e| format!("Не удалось сериализовать aruco_calibration.json: {}", e))?;
+    fs::write(&json_path, json_text).map_err(|e| format!("Не удалось записать aruco_calibration.json: {}", e))?;
+
+    write_aruco_calibration_csv(&csv_path, &store)?;
+    Ok(())
+}
+
 fn run_python_script_in_dir(script_path: &Path, payload: &str, work_dir: &Path) -> Result<String, String> {
     let candidates: Vec<(&str, Vec<&str>)> = vec![("python", vec![]), ("python3", vec![]), ("py", vec!["-3"])];
     let mut errors = Vec::new();
@@ -719,6 +1027,14 @@ fn detect_aruco_on_frame(request: ArucoDetectRequest) -> Result<serde_json::Valu
     let raw = run_python_script(&script_path, &payload)?;
     let parsed: serde_json::Value = serde_json::from_str(raw.trim())
         .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+
+    if let Some(run_dir) = find_cv_run_dir_with_manifest(&image_path) {
+        let label = lookup_frame_label_from_manifest(&run_dir, &image_path);
+        if let Err(e) = save_aruco_calibration_to_run_dir(&run_dir, &image_path, &label, parsed.clone()) {
+            eprintln!("[floorviz] aruco_calibration save: {}", e);
+        }
+    }
+
     Ok(parsed)
 }
 

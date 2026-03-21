@@ -57,12 +57,78 @@ def _detect_markers(
     return corners, ids, rejected
 
 
+def _interior_angles_deg_at_corners(pts: np.ndarray) -> list[float]:
+    """
+    Interior angles at each vertex (degrees), image space.
+    pts: (4,2), same order as OpenCV (tl, tr, br, bl).
+    """
+    angles: list[float] = []
+    for i in range(4):
+        p = pts[i]
+        p_prev = pts[(i - 1) % 4]
+        p_next = pts[(i + 1) % 4]
+        v1 = p_prev - p
+        v2 = p_next - p
+        n1 = float(np.linalg.norm(v1))
+        n2 = float(np.linalg.norm(v2))
+        if n1 < 1e-9 or n2 < 1e-9:
+            angles.append(float("nan"))
+            continue
+        cos_a = float(np.dot(v1, v2) / (n1 * n2))
+        cos_a = max(-1.0, min(1.0, cos_a))
+        angles.append(float(np.degrees(np.arccos(cos_a))))
+    return angles
+
+
+def _marker_geometry_image_px(pts: np.ndarray) -> dict[str, Any]:
+    """
+    Sizes in pixels before homography: axis-aligned bbox, edge lengths, mean edge.
+    pts: (4,2) float32/float64.
+    """
+    pts = np.asarray(pts, dtype=np.float64).reshape(4, 2)
+    xs = pts[:, 0]
+    ys = pts[:, 1]
+    bbox_w = float(np.max(xs) - np.min(xs))
+    bbox_h = float(np.max(ys) - np.min(ys))
+    edges: list[float] = []
+    for i in range(4):
+        p0 = pts[i]
+        p1 = pts[(i + 1) % 4]
+        edges.append(float(np.linalg.norm(p1 - p0)))
+    mean_edge = float(np.mean(edges)) if edges else 0.0
+    angles_deg = _interior_angles_deg_at_corners(pts)
+    center = pts.mean(axis=0)
+    return {
+        "bbox_width_px": round(bbox_w, 3),
+        "bbox_height_px": round(bbox_h, 3),
+        "edges_px": [round(e, 3) for e in edges],
+        "mean_edge_px": round(mean_edge, 3),
+        "angles_deg": [round(a, 2) if np.isfinite(a) else None for a in angles_deg],
+        "center_px": [round(float(center[0]), 3), round(float(center[1]), 3)],
+    }
+
+
 def _markers_json_from_detection(corners: list[np.ndarray], ids: np.ndarray) -> list[dict[str, Any]]:
-    """Serialize detected markers with 4 corners each (for UI / SVG)."""
+    """Serialize detected markers: corners, angles, sizes in px (before homography)."""
+    # Порядок углов как в OpenCV: tl, tr, br, bl
+    corners_order = ["tl", "tr", "br", "bl"]
     out: list[dict[str, Any]] = []
     for i in range(len(ids)):
         pts = np.asarray(corners[i], dtype=np.float32).reshape(4, 2)
-        out.append({"id": int(ids.flatten()[i]), "corners": pts.tolist()})
+        geom = _marker_geometry_image_px(pts)
+        corners_list = pts.tolist()
+        item: dict[str, Any] = {
+            "id": int(ids.flatten()[i]),
+            "corners": corners_list,
+            "corners_order": corners_order,
+            **geom,
+        }
+        # Явные координаты углов по именам (удобно для UI)
+        item["corners_named"] = {
+            corners_order[j]: [round(float(corners_list[j][0]), 3), round(float(corners_list[j][1]), 3)]
+            for j in range(4)
+        }
+        out.append(item)
     return out
 
 

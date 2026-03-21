@@ -42,6 +42,34 @@ function formatPointsPxShort(pts) {
     .join(" | ");
 }
 
+function formatMarkersPxBeforeH(markers) {
+  if (!Array.isArray(markers) || !markers.length) return "—";
+  return markers
+    .map((m) => {
+      const id = m?.id;
+      const w = m?.bbox_width_px ?? m?.bboxWidthPx;
+      const h = m?.bbox_height_px ?? m?.bboxHeightPx;
+      const me = m?.mean_edge_px ?? m?.meanEdgePx;
+      if (w == null && h == null && me == null) return `id${id}`;
+      const wh = w != null && h != null ? `${w}×${h}` : "—";
+      const edge = me != null ? ` edge≈${me}` : "";
+      return `id${id}: ${wh}${edge}`;
+    })
+    .join(" | ");
+}
+
+function formatMarkersAnglesDeg(markers) {
+  if (!Array.isArray(markers) || !markers.length) return "—";
+  return markers
+    .map((m) => {
+      const ang = m?.angles_deg ?? m?.anglesDeg;
+      if (!Array.isArray(ang)) return `id${m?.id}`;
+      const s = ang.map((a) => (a == null || !Number.isFinite(Number(a)) ? "—" : formatMetric(Number(a), 1))).join("/");
+      return `id${m?.id}: ${s}°`;
+    })
+    .join(" | ");
+}
+
 export function CVTab() {
   const [items, setItems] = useState([]);
   const [busy, setBusy] = useState(false);
@@ -129,6 +157,8 @@ export function CVTab() {
     markerIds: true,
     orderedCenters: true,
     orderedQuad: true,
+    cornerVerts: true,
+    cornerAngles: true,
   }));
   const [manualCenters, setManualCenters] = useState(() => ({})); // key -> {x,y}
   const [ctrlHover, setCtrlHover] = useState(null); // {cx,cy,x,y}
@@ -294,7 +324,7 @@ export function CVTab() {
     const fill = "rgba(34, 197, 94, 0.12)";
 
     const markerNodes = [];
-    if (Array.isArray(markers) && (arucoSvgLayers.markerFrames || arucoSvgLayers.markerIds)) {
+    if (Array.isArray(markers)) {
       markers.forEach((m, idx) => {
         const corners = m?.corners;
         if (!Array.isArray(corners) || corners.length < 4) return;
@@ -307,6 +337,63 @@ export function CVTab() {
         });
         cx /= corners.length;
         cy /= corners.length;
+
+        const anglesDeg = m?.angles_deg ?? m?.anglesDeg;
+        const cornerChildren = [];
+        if (arucoSvgLayers.cornerVerts) {
+          corners.forEach((c, ci) => {
+            const x = Number(c[0]);
+            const y = Number(c[1]);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+            cornerChildren.push(
+              <circle
+                key={`cv-${ci}`}
+                cx={x}
+                cy={y}
+                r="5"
+                fill="rgba(168, 85, 247, 0.95)"
+                stroke="rgba(255,255,255,0.9)"
+                strokeWidth="1.5"
+              />
+            );
+          });
+        }
+        if (arucoSvgLayers.cornerAngles && Array.isArray(anglesDeg)) {
+          corners.forEach((c, ci) => {
+            const deg = anglesDeg[ci];
+            if (deg == null || !Number.isFinite(Number(deg))) return;
+            const x = Number(c[0]);
+            const y = Number(c[1]);
+            if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+            const dx = x - cx;
+            const dy = y - cy;
+            const len = Math.hypot(dx, dy) || 1;
+            const ox = x + (dx / len) * 22;
+            const oy = y + (dy / len) * 22;
+            cornerChildren.push(
+              <text
+                key={`ca-${ci}`}
+                x={ox}
+                y={oy}
+                fill="rgba(147, 51, 234, 0.98)"
+                fontSize="11"
+                fontWeight="700"
+                textAnchor="middle"
+                dominantBaseline="middle"
+                stroke="rgba(255,255,255,0.9)"
+                strokeWidth="2.5"
+                paintOrder="stroke"
+              >
+                {`${formatMetric(Number(deg), 0)}°`}
+              </text>
+            );
+          });
+        }
+
+        const showFrameOrId = arucoSvgLayers.markerFrames || arucoSvgLayers.markerIds;
+        const showCornersOnly = arucoSvgLayers.cornerVerts || arucoSvgLayers.cornerAngles;
+        if (!showFrameOrId && !showCornersOnly) return;
+
         markerNodes.push(
           <g key={`mk-${m?.id ?? idx}`}>
             {arucoSvgLayers.markerFrames && (
@@ -328,6 +415,7 @@ export function CVTab() {
                 {String(m?.id ?? "")}
               </text>
             )}
+            {cornerChildren}
           </g>
         );
       });
@@ -378,6 +466,8 @@ export function CVTab() {
     arucoSvgLayers.markerIds,
     arucoSvgLayers.orderedCenters,
     arucoSvgLayers.orderedQuad,
+    arucoSvgLayers.cornerVerts,
+    arucoSvgLayers.cornerAngles,
     previewFit.naturalH,
     previewFit.naturalW,
     previewMode,
@@ -1142,6 +1232,24 @@ export function CVTab() {
                     />
                     <span>TL→BL</span>
                   </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!arucoSvgLayers.cornerVerts}
+                      onChange={(e) => setArucoSvgLayers((p) => ({ ...p, cornerVerts: e.target.checked }))}
+                      disabled={!svgArucoOverlayOn}
+                    />
+                    <span className="cvLegendDot cvLegendDot--arucoCorner" /> <span>углы</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={!!arucoSvgLayers.cornerAngles}
+                      onChange={(e) => setArucoSvgLayers((p) => ({ ...p, cornerAngles: e.target.checked }))}
+                      disabled={!svgArucoOverlayOn}
+                    />
+                    <span>∠°</span>
+                  </label>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">ok</span>
@@ -1202,6 +1310,45 @@ export function CVTab() {
                   <span className="cvFrameMetaVal">
                     {Array.isArray(pickAruco(arucoResult, "markers", "markers"))
                       ? `${pickAruco(arucoResult, "markers", "markers").length} шт.`
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">size_px (до H)</span>
+                  <span
+                    className="cvFrameMetaVal cvFrameMetaVal--clip"
+                    title={formatMarkersPxBeforeH(pickAruco(arucoResult, "markers", "markers"))}
+                  >
+                    {formatMarkersPxBeforeH(pickAruco(arucoResult, "markers", "markers"))}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">angles_deg</span>
+                  <span
+                    className="cvFrameMetaVal cvFrameMetaVal--clip"
+                    title={formatMarkersAnglesDeg(pickAruco(arucoResult, "markers", "markers"))}
+                  >
+                    {formatMarkersAnglesDeg(pickAruco(arucoResult, "markers", "markers"))}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">corners</span>
+                  <span
+                    className="cvFrameMetaVal cvFrameMetaVal--clip"
+                    title={
+                      Array.isArray(pickAruco(arucoResult, "markers", "markers"))
+                        ? JSON.stringify(pickAruco(arucoResult, "markers", "markers"))
+                        : ""
+                    }
+                  >
+                    {Array.isArray(pickAruco(arucoResult, "markers", "markers"))
+                      ? pickAruco(arucoResult, "markers", "markers")
+                          .map((m) => {
+                            const named = m?.corners_named ?? m?.cornersNamed;
+                            if (named && typeof named === "object") return `id${m.id}: ${JSON.stringify(named)}`;
+                            return `id${m.id}: ${JSON.stringify(m?.corners)}`;
+                          })
+                          .join(" | ")
                       : "—"}
                   </span>
                 </div>

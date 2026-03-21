@@ -171,8 +171,8 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 
 .cvPreviewRow {
   display: grid;
-  /* Превью заметно шире блока метрик (справа два столбца данных) */
-  grid-template-columns: minmax(0, 1.85fr) minmax(340px, 1fr);
+  /* Метрики (лазер + ArUco) шире за счёт вьювера; внутри метрик колонки равные — см. .cvFrameMetaColumns */
+  grid-template-columns: minmax(0, 0.9fr) minmax(400px, 1fr);
   gap: 10px;
   align-items: stretch;
 }
@@ -188,7 +188,7 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 
 .cvFrameMetaColumns {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
   min-width: 0;
   align-items: start;
@@ -300,6 +300,10 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 
 .cvLegendDot--arucoCenter {
   background: rgba(250, 204, 21, 0.95);
+}
+
+.cvLegendDot--arucoCorner {
+  background: rgba(168, 85, 247, 0.95);
 }
 
 .cvFrameToggles {
