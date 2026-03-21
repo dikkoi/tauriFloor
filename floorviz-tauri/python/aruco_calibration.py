@@ -972,6 +972,7 @@ def find_homography_for_video_analysis(
     initial_frame_count: int = 20,
     max_mean_abs_error_center_distance_mm: float = 0.01,
     laser_detector: Optional[Callable[[np.ndarray], bool]] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """
     Ищет гомографию image→world (мм) для анализа видео:
@@ -980,7 +981,13 @@ def find_homography_for_video_analysis(
     2) Если таких нет и задан `laser_detector`: с начала видео ищется первый кадр,
        где laser_detector(frame)==True; на нём одна попытка калибровки с тем же порогом.
     В конце видео перематывается в начало (CAP_PROP_POS_FRAMES = 0).
+
+    log_fn — опционально: строковые сообщения для cv_pipeline_log.txt (из cv_analyze_selected).
     """
+    def _log(msg: str) -> None:
+        if log_fn:
+            log_fn(msg)
+
     base_fail: Dict[str, Any] = {
         "ok": False,
         "homography_image_to_world": None,
@@ -992,12 +999,19 @@ def find_homography_for_video_analysis(
         "initial_frame_candidates": [],
     }
 
+    _log(
+        f"[homography] старт: initial_frame_count={initial_frame_count}, "
+        f"max_mae_mm={max_mean_abs_error_center_distance_mm}, dict={aruco_dict_name}, "
+        f"expected_markers={expected_markers}, laser_fallback={'да' if laser_detector else 'нет'}"
+    )
     _rewind_capture(cap)
+    _log("[homography] rewind → кадр 0, фаза 1: первые N кадров для ArUco+MAE")
 
     candidates: list[tuple[int, float, Dict[str, Any]]] = []
     for i in range(int(initial_frame_count)):
         ret, frame = cap.read()
         if not ret or frame is None:
+            _log(f"[homography] фаза 1: кадр i={i} — read() не удался, конец потока")
             break
         res = _calibrate_from_frame(
             frame=frame,
@@ -1014,13 +1028,23 @@ def find_homography_for_video_analysis(
             "message": res.get("message"),
         }
         base_fail["initial_frame_candidates"].append(entry)
+        ok_mae = res.get("ok") and mae is not None and mae <= float(max_mean_abs_error_center_distance_mm)
+        _log(
+            f"[homography] фаза 1: i={i} cal_ok={bool(res.get('ok'))} mae_mm={mae} "
+            f"passes_threshold={ok_mae}"
+        )
         if res.get("ok") and mae is not None and mae <= float(max_mean_abs_error_center_distance_mm):
             candidates.append((i, mae, res))
 
     if candidates:
         # минимальная MAE, при равенстве — меньший индекс кадра
         best_i, best_mae, best_res = min(candidates, key=lambda t: (t[1], t[0]))
+        _log(
+            f"[homography] решение: метод=initial_frames_best_mae, выбран кадр i={best_i}, "
+            f"MAE={best_mae:.6f} мм (кандидатов прошло порог: {len(candidates)})"
+        )
         _rewind_capture(cap)
+        _log("[homography] rewind перед возвратом (успех фазы 1)")
         return {
             "ok": True,
             "homography_image_to_world": best_res.get("homography_image_to_world"),
@@ -1034,18 +1058,25 @@ def find_homography_for_video_analysis(
         }
 
     if laser_detector is not None:
+        _log("[homography] фаза 1 не дала кандидатов по порогу MAE → фаза 2: поиск первого кадра с лазером")
         _rewind_capture(cap)
         frame_idx = 0
         while True:
             ret, frame = cap.read()
             if not ret or frame is None:
+                _log("[homography] фаза 2: EOF до нахождения кадра с лазером → failure no_laser_frame_found")
                 _rewind_capture(cap)
                 return {
                     **base_fail,
                     "failure_reason": "no_laser_frame_found",
                     "initial_frame_candidates": base_fail["initial_frame_candidates"],
                 }
+            if frame_idx > 0 and frame_idx % 400 == 0:
+                _log(f"[homography] фаза 2: проверено кадров={frame_idx}, лазер ещё не найден")
             if laser_detector(frame):
+                _log(
+                    f"[homography] фаза 2: первый кадр с лазером frame_idx={frame_idx} → калибровка ArUco"
+                )
                 res = _calibrate_from_frame(
                     frame=frame,
                     marker_size_mm=marker_size_mm,
@@ -1055,7 +1086,11 @@ def find_homography_for_video_analysis(
                 )
                 mae = _mean_abs_error_center_distance_mm_from_result(res)
                 if res.get("ok") and mae is not None and mae <= float(max_mean_abs_error_center_distance_mm):
+                    _log(
+                        f"[homography] решение: метод=first_laser_frame, frame_idx={frame_idx}, MAE={mae:.6f} мм"
+                    )
                     _rewind_capture(cap)
+                    _log("[homography] rewind перед возвратом (успех фазы 2)")
                     return {
                         "ok": True,
                         "homography_image_to_world": res.get("homography_image_to_world"),
@@ -1071,6 +1106,10 @@ def find_homography_for_video_analysis(
                 msg = res.get("message", "")
                 mae_s = f"{mae:.6f}" if mae is not None else "None"
                 thr = float(max_mean_abs_error_center_distance_mm)
+                _log(
+                    f"[homography] фаза 2: калибровка на кадре с лазером не прошла порог: "
+                    f"frame_idx={frame_idx} mae={mae_s} thr={thr} msg={msg!r}"
+                )
                 return {
                     **base_fail,
                     "failure_reason": "laser_frame_calibration_failed",
@@ -1083,7 +1122,12 @@ def find_homography_for_video_analysis(
                 }
             frame_idx += 1
 
+    _log(
+        "[homography] laser_detector не задан — только фаза 1; "
+        "нет кадров с MAE≤порог → no_valid_homography_in_initial_frames"
+    )
     _rewind_capture(cap)
+    _log("[homography] rewind перед возвратом (нет валидной гомографии)")
     return {
         **base_fail,
         "failure_reason": "no_valid_homography_in_initial_frames",

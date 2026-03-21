@@ -5,6 +5,7 @@ import csv
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -16,6 +17,57 @@ except Exception:
     ImageOps = None
 
 from aruco_calibration import find_homography_for_video_analysis
+
+# =========================
+# ЛОГ ПРОГОНА (cwd = папка openCV/.runs/cv/cv_<id>/)
+# =========================
+_pipeline_log_fp = None
+_pipeline_jsonl_fp = None
+
+
+def _pipeline_ts() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def pipeline_log(msg: str) -> None:
+    """Текстовый лог: cv_pipeline_log.txt в каталоге текущего прогона."""
+    global _pipeline_log_fp
+    if _pipeline_log_fp is None:
+        return
+    _pipeline_log_fp.write(f"{_pipeline_ts()} | {msg}\n")
+    _pipeline_log_fp.flush()
+
+
+def pipeline_event(obj: dict) -> None:
+    """Одна строка JSON (NDJSON): cv_pipeline_events.jsonl"""
+    global _pipeline_jsonl_fp
+    if _pipeline_jsonl_fp is None:
+        return
+    row = {"ts": _pipeline_ts(), **obj}
+    _pipeline_jsonl_fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+    _pipeline_jsonl_fp.flush()
+
+
+def open_pipeline_logging() -> None:
+    global _pipeline_log_fp, _pipeline_jsonl_fp
+    cwd = Path.cwd()
+    _pipeline_log_fp = open(cwd / "cv_pipeline_log.txt", "w", encoding="utf-8")
+    _pipeline_jsonl_fp = open(cwd / "cv_pipeline_events.jsonl", "w", encoding="utf-8")
+    pipeline_log(f"=== старт cv_analyze_selected, cwd={cwd} ===")
+
+
+def close_pipeline_logging() -> None:
+    global _pipeline_log_fp, _pipeline_jsonl_fp
+    if _pipeline_log_fp is not None:
+        try:
+            pipeline_log("=== конец cv_analyze_selected ===")
+        finally:
+            _pipeline_log_fp.close()
+            _pipeline_log_fp = None
+    if _pipeline_jsonl_fp is not None:
+        _pipeline_jsonl_fp.close()
+        _pipeline_jsonl_fp = None
+
 
 # =========================
 # ВХОД / ВЫХОД
@@ -891,6 +943,8 @@ def process_video(
 
     if not cap.isOpened():
         print(f"Не удалось открыть: {video_path.name}")
+        pipeline_log(f"[{video_path.name}] не удалось открыть VideoCapture")
+        pipeline_event({"stage": "open_video", "file": video_path.name, "ok": False})
         calibration_reports.append(
             {
                 "video_file": video_path.name,
@@ -899,6 +953,25 @@ def process_video(
             }
         )
         return
+
+    n_frames_hint = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    w_hint = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+    h_hint = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    pipeline_log(
+        f"[{video_path.name}] открыто видео: image_input={is_image_input}, "
+        f"CAP_PROP_FRAME_COUNT≈{n_frames_hint}, size≈{int(w_hint)}x{int(h_hint)}"
+    )
+    pipeline_event(
+        {
+            "stage": "open_video",
+            "file": video_path.name,
+            "ok": True,
+            "is_image_input": is_image_input,
+            "frame_count_hint": float(n_frames_hint) if n_frames_hint else None,
+            "width": float(w_hint) if w_hint else None,
+            "height": float(h_hint) if h_hint else None,
+        }
+    )
 
     cal_report = find_homography_for_video_analysis(
         cap,
@@ -909,10 +982,27 @@ def process_video(
         initial_frame_count=initial_calibration_frame_count,
         max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
         laser_detector=lambda f: bool(analyze_frame(f)["laser_detected"]),
+        log_fn=pipeline_log,
     )
     h_i2w = None
     if cal_report.get("ok"):
         h_i2w = np.asarray(cal_report["homography_image_to_world"], dtype=np.float64)
+
+    pipeline_log(
+        f"[{video_path.name}] гомография: ok={bool(cal_report.get('ok'))} "
+        f"method={cal_report.get('method')} failure={cal_report.get('failure_reason')}"
+    )
+    pipeline_event(
+        {
+            "stage": "homography_done",
+            "file": video_path.name,
+            "ok": bool(cal_report.get("ok")),
+            "method": cal_report.get("method"),
+            "failure_reason": cal_report.get("failure_reason"),
+            "calibration_frame_index": cal_report.get("calibration_frame_index"),
+            "mae_mm": cal_report.get("mean_abs_error_center_distance_mm"),
+        }
+    )
 
     calibration_reports.append(
         {
@@ -943,6 +1033,18 @@ def process_video(
     def finalize_event():
         nonlocal event_idx, event_frames
         if len(event_frames) < min_event_frames_required:
+            pipeline_log(
+                f"[{video_path.name}] отброшен всплеск лазера: кадров в серии={len(event_frames)} "
+                f"< min_event_frames={min_event_frames_required}"
+            )
+            pipeline_event(
+                {
+                    "stage": "event_discarded_short_burst",
+                    "file": video_path.name,
+                    "frames_in_burst": len(event_frames),
+                    "min_required": min_event_frames_required,
+                }
+            )
             return
 
         event_idx += 1
@@ -954,6 +1056,18 @@ def process_video(
         if rep is None:
             rep = choose_representative_frame(event_frames)
         if rep is None:
+            pipeline_log(
+                f"[{video_path.name}] событие ev{event_idx}: нет репрезентативного кадра "
+                f"(plateau={plateau_reason})"
+            )
+            pipeline_event(
+                {
+                    "stage": "event_no_representative",
+                    "file": video_path.name,
+                    "event_id": event_idx,
+                    "plateau_reason": plateau_reason,
+                }
+            )
             return
 
         ys = [f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
@@ -1089,6 +1203,28 @@ def process_video(
         metrics["bbox_y1"] = bbox_y1
         event_metrics_rows.append(metrics)
 
+        pipeline_log(
+            f"[{video_path.name}] событие ev{event_idx} ({debug_name_base}): status={status} "
+            f"frames {metrics['start_frame']}..{metrics['end_frame']}, plateau={plateau_reason}, "
+            f"measure_frames={len(source_frames)}, stable={len(good_frames)} → файлы raw/debug/mask записаны"
+        )
+        pipeline_event(
+            {
+                "stage": "event_finalized",
+                "file": video_path.name,
+                "event_id": event_idx,
+                "label": debug_name_base,
+                "status": status,
+                "start_frame": metrics["start_frame"],
+                "end_frame": metrics["end_frame"],
+                "plateau_reason": plateau_reason,
+                "measure_frames": len(source_frames),
+                "stable_frames": len(good_frames),
+                "raw_frame_path": metrics["raw_frame_path"],
+                "debug_frame_path": metrics["debug_frame_path"],
+            }
+        )
+
         manifest_frames.append(
             {
                 "label": debug_name_base,
@@ -1135,6 +1271,11 @@ def process_video(
             }
         )
 
+    pipeline_log(
+        f"[{video_path.name}] основной проход: FRAME_STRIDE={FRAME_STRIDE}, "
+        f"MAX_GAP_FRAMES={MAX_GAP_FRAMES}, fps={fps}"
+    )
+
     while True:
         ret, frame = cap.read()
         if not ret:
@@ -1145,6 +1286,12 @@ def process_video(
         if frame_idx % FRAME_STRIDE != 0:
             continue
 
+        if read_frames % 600 == 0:
+            pipeline_log(
+                f"[{video_path.name}] прогресс: прочитано кадров с диска={read_frames}, "
+                f"анализируемый индекс={frame_idx}, laser_on={laser_on}"
+            )
+
         analysis = analyze_frame(frame)
         laser_detected = analysis["laser_detected"]
 
@@ -1152,6 +1299,7 @@ def process_video(
             if not laser_on:
                 laser_on = True
                 reset_event()
+                pipeline_log(f"[{video_path.name}] начало серии лазера: frame_idx={frame_idx} (после stride)")
 
             gap_frames = 0
             event_frames.append(
@@ -1167,11 +1315,29 @@ def process_video(
                 if gap_frames <= MAX_GAP_FRAMES:
                     continue
                 laser_on = False
+                pipeline_log(
+                    f"[{video_path.name}] конец серии лазера (gap): последний frame_idx в серии ≈ "
+                    f"{event_frames[-1]['frame_idx'] if event_frames else '?'}"
+                )
                 finalize_event()
 
     if laser_on:
         laser_on = False
+        pipeline_log(f"[{video_path.name}] финализация последней серии лазера по EOF")
         finalize_event()
+
+    pipeline_log(
+        f"[{video_path.name}] конец основного прохода: прочитано кадров={read_frames}, "
+        f"событий в CSV={len(event_metrics_rows)}"
+    )
+    pipeline_event(
+        {
+            "stage": "video_pass_done",
+            "file": video_path.name,
+            "read_frames_total": read_frames,
+            "events_written": len(event_metrics_rows),
+        }
+    )
 
     for row in event_metrics_rows:
         out_row = {k: round_for_csv(row.get(k, None)) for k in writer.fieldnames}
@@ -1181,6 +1347,14 @@ def process_video(
 
 
 def main():
+    open_pipeline_logging()
+    try:
+        _main_inner()
+    finally:
+        close_pipeline_logging()
+
+
+def _main_inner():
     payload = read_stdin_payload()
     marker_size_mm = float(payload.get("markerSizeMm", DEFAULT_MARKER_SIZE_MM))
     gap_mm = float(payload.get("gapMm", DEFAULT_GAP_MM))
@@ -1193,12 +1367,35 @@ def main():
         payload.get("maxMeanAbsErrorCenterDistanceMm", DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM)
     )
 
+    pipeline_log(
+        f"параметры: marker_mm={marker_size_mm} gap_mm={gap_mm} dict={aruco_dict_name} "
+        f"expected_markers={expected_markers} initial_cal_frames={initial_calibration_frame_count} "
+        f"max_mae_mm={max_mean_abs_error_center_distance_mm}"
+    )
+    pipeline_event(
+        {
+            "stage": "config",
+            "markerSizeMm": marker_size_mm,
+            "gapMm": gap_mm,
+            "arucoDictName": aruco_dict_name,
+            "expectedMarkers": expected_markers,
+            "initialCalibrationFrameCount": initial_calibration_frame_count,
+            "maxMeanAbsErrorCenterDistanceMm": max_mean_abs_error_center_distance_mm,
+            "payload_inputs": payload.get("inputs"),
+            "outDir": payload.get("outDir"),
+        }
+    )
+
     floor_height_coeffs = load_floor_height_coeffs(marker_size_mm, gap_mm)
+    pipeline_log(f"height_model / плоскость пола: {'OK' if floor_height_coeffs is not None else 'нет (coeffs=None)'}")
 
     video_dir = Path(VIDEO_DIR)
     video_files = iter_video_files(video_dir)
     if not video_files:
         raise FileNotFoundError(f"В папке '{VIDEO_DIR}' не найдено видео/изображений")
+
+    pipeline_log(f"файлов к обработке: {len(video_files)} → {[p.name for p in video_files]}")
+    pipeline_event({"stage": "video_list", "count": len(video_files), "files": [p.name for p in video_files]})
 
     DEBUG_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
     DEBUG_MASKS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1316,6 +1513,19 @@ def main():
     print("  Homography: homography_calibration.json")
     print(f"  Debug frames: {DEBUG_FRAMES_DIR}")
     print(f"  Debug masks: {DEBUG_MASKS_DIR}")
+    cwd = Path.cwd()
+    print(f"  Лог пайплайна: {cwd / 'cv_pipeline_log.txt'}")
+    print(f"  События (JSONL): {cwd / 'cv_pipeline_events.jsonl'}")
+    pipeline_log(
+        f"итого: manifest кадров={len(manifest_frames)}, отчётов гомографии={len(calibration_reports)}"
+    )
+    pipeline_event(
+        {
+            "stage": "run_complete",
+            "manifest_frames": len(manifest_frames),
+            "calibration_reports": len(calibration_reports),
+        }
+    )
 
 
 if __name__ == "__main__":
