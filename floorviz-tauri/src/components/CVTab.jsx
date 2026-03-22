@@ -379,7 +379,8 @@ export function CVTab() {
 
   const selectedCount = selected.size;
   const activeFrame = frames?.[activeFrameIdx] ?? null;
-  const activeFrameKey = activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
+  const activeFrameKey =
+    activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
   const manualCenter = manualCenters?.[activeFrameKey] ?? null;
   const arucoResult = arucoResultByFrame?.[activeFrameKey] ?? null;
 
@@ -839,20 +840,6 @@ export function CVTab() {
         selectedPaths,
         ...analyzeSettings,
       };
-      // #region agent log
-      fetch("http://127.0.0.1:7346/ingest/926a1857-e5cf-4343-9110-b01eb0de4a36", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "8b3eec" },
-        body: JSON.stringify({
-          sessionId: "8b3eec",
-          hypothesisId: "H1",
-          location: "CVTab.jsx:handleAnalyze",
-          message: "invoke analyze_cv_videos payload shape",
-          data: { hasRequestWrapper: true, keys: Object.keys(request) },
-          timestamp: Date.now(),
-        }),
-      }).catch(() => {});
-      // #endregion
       const result = await invoke("analyze_cv_videos", { request });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
       setFrames(normalized);
@@ -964,11 +951,18 @@ export function CVTab() {
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
+    if (!active) {
+      setPreviewSrc("");
+      return;
+    }
     let path = "";
     if (previewMode === "raw") path = active?.rawFramePath || active?.debugFramePath;
     else if (previewMode === "mask") path = active?.debugMaskPath || active?.debugFramePath;
     else path = active?.debugFramePath || active?.rawFramePath;
-    if (!path) return;
+    if (!path) {
+      setPreviewSrc("");
+      return;
+    }
     let cancelled = false;
     resolveImage(path)
       .then((src) => {
@@ -981,7 +975,6 @@ export function CVTab() {
   }, [activeFrameIdx, frames, previewMode, resolveImage]);
 
   useEffect(() => {
-    // Reset zoom when changing the actual image
     dispatchPreviewTransform({ type: "reset" });
   }, [previewSrc]);
 
@@ -1596,7 +1589,7 @@ export function CVTab() {
                       }
                     }}
                   />
-                  {(overlaySvg || arucoOverlaySvg) && (
+                  {previewSrc && (overlaySvg || arucoOverlaySvg) && (
                     <div
                       className="cvPreviewSvgWrap"
                       style={{
@@ -2115,9 +2108,10 @@ export function CVTab() {
                       const framePath = frame?.rawFramePath || frame?.debugFramePath;
                       const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
                       const cached = framePath ? imageCacheRef.current.get(framePath) : "";
+                      const thumbKey = framePath || `idx-${idx}`;
                       return (
                         <button
-                          key={framePath || `${idx}`}
+                          key={thumbKey}
                           type="button"
                           className={active ? "cvThumb cvThumb--active" : "cvThumb"}
                           onClick={() => setActiveFrameIdx(idx)}

@@ -10,7 +10,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -172,6 +172,32 @@ def close_pipeline_logging() -> None:
     if _pipeline_jsonl_fp is not None:
         _pipeline_jsonl_fp.close()
         _pipeline_jsonl_fp = None
+
+
+def open_cv_video_writer_mp4_for_webview(
+    out_path: Path, fps: float, frame_size: Tuple[int, int]
+) -> Optional[cv2.VideoWriter]:
+    """
+    MP4 для просмотра в Chromium/WebView: контейнер .mp4 с fourcc mp4v (MPEG-4 Part 2)
+    часто даёт «no supported streams» в FFmpegDemuxer. Нужен H.264 (avc1 и аналоги).
+    Пробуем кодеки по очереди; последний — mp4v только как запасной вариант.
+    """
+    w, h = int(frame_size[0]), int(frame_size[1])
+    candidates = [
+        ("avc1", "H.264 avc1"),
+        ("H264", "H.264"),
+        ("X264", "x264"),
+        ("mp4v", "MPEG-4 Part 2 (fallback, в WebView может не декодироваться)"),
+    ]
+    for fourcc_str, label in candidates:
+        fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+        vw = cv2.VideoWriter(str(out_path), fourcc, float(fps), (w, h))
+        if vw.isOpened():
+            pipeline_log(f"VideoWriter {out_path.name}: {fourcc_str} ({label})")
+            return vw
+        vw.release()
+    pipeline_log(f"VideoWriter: не удалось открыть запись для {out_path.name} (ни один fourcc)")
+    return None
 
 
 # =========================
@@ -1388,6 +1414,26 @@ def iter_video_files(video_dir: Path):
     return [p for p in sorted(video_dir.iterdir()) if p.is_file() and p.suffix.lower() in allowed_exts]
 
 
+def video_files_from_payload(payload: dict) -> List[Path]:
+    """
+    Список файлов для анализа: из payload['inputs'] (абсолютные пути из Tauri),
+    иначе — все подходящие файлы в ./videos (запуск вручную).
+    """
+    raw = payload.get("inputs")
+    if isinstance(raw, list) and raw:
+        out: List[Path] = []
+        allowed_exts = VIDEO_EXTS | IMAGE_EXTS
+        for p in raw:
+            if not isinstance(p, str) or not p.strip():
+                continue
+            path = Path(p)
+            if path.is_file() and path.suffix.lower() in allowed_exts:
+                out.append(path)
+        if out:
+            return out
+    return iter_video_files(Path(VIDEO_DIR))
+
+
 def process_video(
     video_path: Path,
     writer,
@@ -1402,6 +1448,7 @@ def process_video(
     max_mean_abs_error_center_distance_mm: float = DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM,
     floor_height_coeffs=None,
     timing_stats: Optional[TimingStats] = None,
+    debug_scan_manifest_rows: Optional[list] = None,
 ):
     timing = TimingStats()
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
@@ -1413,9 +1460,10 @@ def process_video(
             if frame is not None:
                 tmp_video = video_path.with_suffix(".tmp_frame.mp4")
                 tmp_video_path = tmp_video
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                writer_tmp = cv2.VideoWriter(str(tmp_video), fourcc, 30.0, (frame.shape[1], frame.shape[0]))
-                if writer_tmp.isOpened():
+                writer_tmp = open_cv_video_writer_mp4_for_webview(
+                    tmp_video, 30.0, (frame.shape[1], frame.shape[0])
+                )
+                if writer_tmp is not None and writer_tmp.isOpened():
                     for _ in range(3):
                         writer_tmp.write(frame)
                     writer_tmp.release()
@@ -1801,11 +1849,9 @@ def process_video(
     debug_vw = None
     if _cfg.save_debug_video:
         debug_mp4 = DEBUG_DIR / f"{video_path.stem}_debug_scan.mp4"
-        fourcc_v = cv2.VideoWriter_fourcc(*"mp4v")
-        debug_vw = cv2.VideoWriter(str(debug_mp4), fourcc_v, fps, (fw, fh))
-        if not debug_vw.isOpened():
+        debug_vw = open_cv_video_writer_mp4_for_webview(debug_mp4, fps, (fw, fh))
+        if debug_vw is None:
             pipeline_log(f"[{video_path.name}] не удалось открыть VideoWriter для отладочного видео")
-            debug_vw = None
         else:
             pipeline_log(f"[{video_path.name}] отладочное видео: {debug_mp4.name}")
 
@@ -1893,6 +1939,17 @@ def process_video(
     if debug_vw is not None:
         debug_vw.release()
 
+    if debug_scan_manifest_rows is not None and _cfg.save_debug_video:
+        dbg_mp4 = DEBUG_DIR / f"{video_path.stem}_debug_scan.mp4"
+        if dbg_mp4.is_file():
+            try:
+                rel = dbg_mp4.relative_to(Path.cwd())
+            except ValueError:
+                rel = dbg_mp4
+            debug_scan_manifest_rows.append(
+                {"videoFile": video_path.name, "path": str(rel).replace("\\", "/")}
+            )
+
     cap.release()
 
 
@@ -1968,10 +2025,11 @@ def _main_inner():
         floor_height_coeffs = load_floor_height_coeffs(marker_size_mm, gap_mm)
     pipeline_log(f"height_model / плоскость пола: {'OK' if floor_height_coeffs is not None else 'нет (coeffs=None)'}")
 
-    video_dir = Path(VIDEO_DIR)
-    video_files = iter_video_files(video_dir)
+    video_files = video_files_from_payload(payload)
     if not video_files:
-        raise FileNotFoundError(f"В папке '{VIDEO_DIR}' не найдено видео/изображений")
+        raise FileNotFoundError(
+            f"Нет файлов для анализа: проверьте payload['inputs'] или папку '{VIDEO_DIR}'"
+        )
 
     pipeline_log(f"файлов к обработке: {len(video_files)} → {[p.name for p in video_files]}")
     pipeline_event({"stage": "video_list", "count": len(video_files), "files": [p.name for p in video_files]})
@@ -2040,6 +2098,7 @@ def _main_inner():
 
     manifest_frames = []
     calibration_reports: list = []
+    debug_scan_videos: list = []
     with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -2058,12 +2117,18 @@ def _main_inner():
                 max_mean_abs_error_center_distance_mm=max_mean_abs_error_center_distance_mm,
                 floor_height_coeffs=floor_height_coeffs,
                 timing_stats=run_timing,
+                debug_scan_manifest_rows=debug_scan_videos,
             )
             print(f"Готово: {video_path.name}")
 
     with time_scope(run_timing, "main.write_manifest_and_homography_json"):
         with open("analysis_manifest.json", "w", encoding="utf-8") as mf:
-            json.dump({"frames": manifest_frames}, mf, ensure_ascii=False, indent=2)
+            json.dump(
+                {"frames": manifest_frames, "debugScanVideos": debug_scan_videos},
+                mf,
+                ensure_ascii=False,
+                indent=2,
+            )
 
         with open("homography_calibration.json", "w", encoding="utf-8") as hf:
             json.dump(

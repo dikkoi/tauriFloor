@@ -467,7 +467,7 @@ fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String
     Err(format!("Не удалось запустить Python solver. {}", errors.join(" | ")))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CvAnalyzeFrame {
     #[serde(default)]
@@ -1028,18 +1028,6 @@ fn run_python_script_in_dir(script_path: &Path, payload: &str, work_dir: &Path) 
     Err(format!("Не удалось запустить Python solver. {}", errors.join(" | ")))
 }
 
-fn try_link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {}", e))?;
-    }
-    match fs::hard_link(src, dst) {
-        Ok(_) => Ok(()),
-        Err(_) => fs::copy(src, dst)
-            .map(|_| ())
-            .map_err(|e| format!("Не удалось скопировать файл: {}", e)),
-    }
-}
-
 fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
     let manifest_path = out_dir.join("analysis_manifest.json");
     if manifest_path.is_file() {
@@ -1047,28 +1035,26 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             fs::read_to_string(&manifest_path).map_err(|e| format!("Не удалось прочитать manifest: {}", e))?;
         let parsed: CvAnalyzeManifest =
             serde_json::from_str(&raw).map_err(|e| format!("Не удалось разобрать manifest: {}", e))?;
-        if !parsed.frames.is_empty() {
-            let absolutize = |p: &str| -> String {
-                if p.is_empty() {
-                    return String::new();
-                }
-                let pb = PathBuf::from(p);
-                if pb.is_absolute() {
-                    return p.to_string();
-                }
-                out_dir.join(pb).to_string_lossy().to_string()
-            };
-
-            let mut frames = parsed.frames;
-            for f in &mut frames {
-                f.raw_frame_path = absolutize(&f.raw_frame_path);
-                f.debug_frame_path = absolutize(&f.debug_frame_path);
-                f.debug_mask_path = absolutize(&f.debug_mask_path);
+        let absolutize = |p: &str| -> String {
+            if p.is_empty() {
+                return String::new();
             }
-            let frames = frames
-                .into_iter()
-                .filter(|f| !f.label.is_empty())
-                .collect::<Vec<_>>();
+            let pb = PathBuf::from(p);
+            if pb.is_absolute() {
+                return p.to_string();
+            }
+            out_dir.join(pb).to_string_lossy().to_string()
+        };
+
+        let mut frames = parsed.frames;
+        for f in &mut frames {
+            f.raw_frame_path = absolutize(&f.raw_frame_path);
+            f.debug_frame_path = absolutize(&f.debug_frame_path);
+            f.debug_mask_path = absolutize(&f.debug_mask_path);
+        }
+        let frames: Vec<_> = frames.into_iter().filter(|f| !f.label.is_empty()).collect();
+
+        if !frames.is_empty() {
             return Ok(frames);
         }
     }
@@ -1185,19 +1171,8 @@ fn analyze_cv_videos(request: CvAnalyzeVideosRequest) -> Result<CvAnalyzeResult,
     fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку результата: {}", e))?;
 
     let script_path = resolve_python_script("cv_analyze_selected.py")?;
-    // Create isolated videos/ folder containing ONLY selected inputs.
-    let isolated_videos_dir = out_dir.join("videos");
-    fs::create_dir_all(&isolated_videos_dir)
-        .map_err(|e| format!("Не удалось создать папку videos для запуска: {}", e))?;
-    for input in &inputs {
-        let src = PathBuf::from(input);
-        let name = src
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or_else(|| "Не удалось прочитать имя файла.".to_string())?;
-        let dst = isolated_videos_dir.join(name);
-        try_link_or_copy(&src, &dst)?;
-    }
+    // Видео не копируем в папку прогона: в payload передаются абсолютные пути (inputs),
+    // Python читает файлы напрямую из openCV/videos.
 
     let payload = serde_json::to_string(&serde_json::json!({
         "inputs": inputs,
