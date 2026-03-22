@@ -23,7 +23,7 @@ except Exception:
 from aruco_calibration import find_homography_for_video_analysis
 
 # =========================
-# ЛОГ ПРОГОНА (cwd = папка openCV/.runs/cv/cv_<id>/)
+# ЛОГ ПРОГОНА (cwd = папка openCV/.runs/cv/<stem>__HHMMSS/ или bulk_HHMMSS/)
 # =========================
 _pipeline_log_fp = None
 _pipeline_jsonl_fp = None
@@ -1248,9 +1248,6 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
                 np.array([], dtype=np.float32),
                 None,
             )
-    # Поколоночный ridge (ExG/intensity) отключён; y_ridge_mean не считается.
-    y_ridge_mean = np.nan
-    y_gauss_subpixel = np.nan
 
     analysis = {
         "frame_h": h,
@@ -1269,8 +1266,6 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
         "mask_pixels": mask_pixels,
         "y_weighted_exg": y_weighted_exg,
         "y_mask_median": y_mask_median,
-        "y_ridge_mean": y_ridge_mean,
-        "y_gauss_subpixel": y_gauss_subpixel,
         "band_px": band_px,
         "slope_dy_dx": slope_dy_dx,
         "bbox": bbox,
@@ -1380,11 +1375,11 @@ def build_mask_preview(frame_bgr, analysis):
 def finalize_status(metrics):
     reasons = []
 
-    if not np.isfinite(metrics["laser_y_median_px"]):
+    if not np.isfinite(metrics["y_weighted_exg"]):
         reasons.append("NO_Y")
-    if not np.isfinite(metrics["mask_pixels_mean"]) or metrics["mask_pixels_mean"] < float(_cfg.min_mask_pixels):
+    if not np.isfinite(metrics["mask_pixels"]) or metrics["mask_pixels"] < float(_cfg.min_mask_pixels):
         reasons.append("LOW_MASK")
-    if np.isfinite(metrics["laser_band_mean_px"]) and metrics["laser_band_mean_px"] > STATUS_MAX_BAND_MEAN:
+    if np.isfinite(metrics["band_px"]) and metrics["band_px"] > STATUS_MAX_BAND_MEAN:
         reasons.append("WIDE_BAND")
     if np.isfinite(metrics["laser_y_std_px"]) and metrics["laser_y_std_px"] > STATUS_MAX_Y_STD:
         reasons.append("UNSTABLE_Y")
@@ -1638,16 +1633,14 @@ def process_video(
                 "measure_frames": int(len(source_frames)),
                 "plateau_reason": plateau_reason,
                 "y_weighted_exg": safe_median(ys),
+                "y_mask_median": safe_median(y_masks),
                 "band_px": safe_mean(bands),
                 "slope_dy_dx": safe_mean(slopes),
                 "mask_pixels": safe_mean(masks),
                 "exg_resid_std": safe_mean(resids),
                 "exg_inlier_fraction": safe_mean(inliers),
                 "exg_x_span_final": safe_mean(xspans),
-                "laser_y_median_px": safe_median(ys),
                 "laser_y_std_px": safe_std(ys),
-                "laser_band_mean_px": safe_mean(bands),
-                "mask_pixels_mean": safe_mean(masks),
             }
 
             status, fail_reason = finalize_status(metrics)
@@ -1698,8 +1691,7 @@ def process_video(
             y_weighted_exg = (
                 finite_or_none(float(roi_y0) + float(y_wr_roi)) if np.isfinite(y_wr_roi) else None
             )
-            ym = rep["analysis"].get("y_mask_median")
-            y_mask_median = finite_or_none(float(roi_y0) + float(ym)) if np.isfinite(ym) else None
+            
             k = finite_or_none(rep["analysis"]["geom"].get("k"))
             b = finite_or_none(rep["analysis"]["geom"].get("b"))
             bbox = rep["analysis"]["bbox"]
@@ -1717,9 +1709,9 @@ def process_video(
             metrics["roi_y0"] = roi_y0
             metrics["roi_y1"] = roi_y1
             metrics["y_weighted_exg"] = y_weighted_exg
-            metrics["y_ridge_mean"] = None
+            ym = metrics["y_mask_median"]
+            y_mask_median = finite_or_none(float(roi_y0) + float(ym)) if np.isfinite(ym) else None
             metrics["y_mask_median"] = y_mask_median
-            metrics["y_gauss_subpixel"] = None
             metrics["line_k"] = k
             metrics["line_b"] = b
             line_center_x = None
@@ -1752,11 +1744,9 @@ def process_video(
             metrics["y_weighted_exg_floor_mm"] = finite_or_none(
                 real_floor_height_mm(floor_height_coeffs, xc_roi, y_weighted_exg, h_i2w)
             )
-            metrics["y_ridge_mean_floor_mm"] = None
             metrics["y_mask_median_floor_mm"] = finite_or_none(
                 real_floor_height_mm(floor_height_coeffs, xc_roi, y_mask_median, h_i2w)
             )
-            metrics["y_gauss_subpixel_floor_mm"] = None
             metrics["line_center_floor_mm"] = finite_or_none(
                 real_floor_height_mm(floor_height_coeffs, line_center_x, line_center_y, h_i2w)
             )
@@ -1802,13 +1792,9 @@ def process_video(
                     "roiY0": roi_y0,
                     "roiY1": roi_y1,
                     "yWeightedExg": y_weighted_exg,
-                    "yRidgeMean": metrics["y_ridge_mean"],
                     "yMaskMedian": y_mask_median,
-                    "yGaussSubpixel": metrics["y_gauss_subpixel"],
                     "yWeightedExgFloorMm": metrics["y_weighted_exg_floor_mm"],
-                    "yRidgeMeanFloorMm": metrics["y_ridge_mean_floor_mm"],
                     "yMaskMedianFloorMm": metrics["y_mask_median_floor_mm"],
-                    "yGaussSubpixelFloorMm": metrics["y_gauss_subpixel_floor_mm"],
                     "lineCenterFloorMm": metrics["line_center_floor_mm"],
                     "lineK": k,
                     "lineB": b,
@@ -2052,9 +2038,6 @@ def _main_inner():
         "status",
         "fail_reason",
         "y_weighted_exg",
-        "laser_y_median_px",
-        "y_ridge_mean",
-        "y_gauss_subpixel",
         "line_center_y",
         "band_px",
         "slope_dy_dx",
@@ -2062,9 +2045,6 @@ def _main_inner():
         "exg_resid_std",
         "exg_inlier_fraction",
         "exg_x_span_final",
-        "laser_y_std_px",
-        "laser_band_mean_px",
-        "mask_pixels_mean",
         "label",
         "raw_frame_path",
         "debug_frame_path",
@@ -2086,9 +2066,7 @@ def _main_inner():
         "line_center_x_mm",
         "line_center_y_mm",
         "y_weighted_exg_floor_mm",
-        "y_ridge_mean_floor_mm",
         "y_mask_median_floor_mm",
-        "y_gauss_subpixel_floor_mm",
         "line_center_floor_mm",
         "bbox_x0",
         "bbox_y0",

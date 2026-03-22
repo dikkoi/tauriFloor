@@ -1,3 +1,4 @@
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose, Engine as _};
 use std::collections::BTreeMap;
@@ -491,11 +492,7 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     y_weighted_exg: Option<f64>,
     #[serde(default)]
-    y_ridge_mean: Option<f64>,
-    #[serde(default)]
     y_mask_median: Option<f64>,
-    #[serde(default)]
-    y_gauss_subpixel: Option<f64>,
     #[serde(default)]
     line_k: Option<f64>,
     #[serde(default)]
@@ -517,11 +514,7 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     y_weighted_exg_floor_mm: Option<f64>,
     #[serde(default)]
-    y_ridge_mean_floor_mm: Option<f64>,
-    #[serde(default)]
     y_mask_median_floor_mm: Option<f64>,
-    #[serde(default)]
-    y_gauss_subpixel_floor_mm: Option<f64>,
     #[serde(default)]
     line_center_floor_mm: Option<f64>,
     #[serde(default)]
@@ -598,6 +591,69 @@ fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
     candidate.starts_with(dir)
 }
 
+/// Имя папки прогона: для одного файла `<stem>__HHMMSS`, для нескольких — `bulk_HHMMSS` (локальное время).
+fn cv_local_hhmmss() -> String {
+    Local::now().format("%H%M%S").to_string()
+}
+
+fn sanitize_cv_run_file_stem(stem: &str) -> String {
+    const INVALID: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+    let s: String = stem
+        .chars()
+        .map(|c| if INVALID.contains(&c) { '_' } else { c })
+        .filter(|c| !c.is_control())
+        .collect();
+    let s = s.trim().trim_end_matches('.');
+    if s.is_empty() {
+        "video".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn make_cv_run_id(inputs: &[String]) -> String {
+    let hhmmss = cv_local_hhmmss();
+    if inputs.len() == 1 {
+        let path = Path::new(&inputs[0]);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        let base = sanitize_cv_run_file_stem(stem);
+        format!("{}__{}", base, hhmmss)
+    } else {
+        format!("bulk_{}", hhmmss)
+    }
+}
+
+/// Создаёт уникальную папку `openCV/.runs/cv/<run_id>/`. При коллизии добавляет суффикс `_1`, `_2`, …
+fn create_unique_cv_run_dir(cv_root: &Path, inputs: &[String]) -> Result<(String, PathBuf), String> {
+    let base_id = make_cv_run_id(inputs);
+    let runs_cv = cv_root.join(".runs").join("cv");
+    fs::create_dir_all(&runs_cv)
+        .map_err(|e| format!("Не удалось создать каталог .runs/cv: {}", e))?;
+
+    let mut run_id = base_id.clone();
+    for n in 0u32..100_000 {
+        if n > 0 {
+            run_id = format!("{}_{}", base_id, n);
+        }
+        let out_dir = runs_cv.join(&run_id);
+        if out_dir.exists() {
+            continue;
+        }
+        fs::create_dir(&out_dir).map_err(|e| {
+            format!(
+                "Не удалось создать папку результата {}: {}",
+                out_dir.display(),
+                e
+            )
+        })?;
+        return Ok((run_id, out_dir));
+    }
+    Err("Не удалось выделить уникальное имя папки прогона.".to_string())
+}
+
 fn now_ms_u64() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -605,7 +661,7 @@ fn now_ms_u64() -> u64 {
         .as_millis() as u64
 }
 
-/// Папка прогона CV: родитель с `analysis_manifest.json` (например `openCV/.runs/cv/cv_*/`).
+/// Папка прогона CV: родитель с `analysis_manifest.json` (например `openCV/.runs/cv/<stem>__HHMMSS/` или `bulk_HHMMSS/`).
 fn find_cv_run_dir_with_manifest(frame_path: &Path) -> Option<PathBuf> {
     let mut dir = frame_path.parent()?.to_path_buf();
     loop {
@@ -1106,9 +1162,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             roi_y0: None,
             roi_y1: None,
             y_weighted_exg: None,
-            y_ridge_mean: None,
             y_mask_median: None,
-            y_gauss_subpixel: None,
             line_k: None,
             line_b: None,
             line_center_x: None,
@@ -1119,9 +1173,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             floor_height_b: None,
             floor_height_c: None,
             y_weighted_exg_floor_mm: None,
-            y_ridge_mean_floor_mm: None,
             y_mask_median_floor_mm: None,
-            y_gauss_subpixel_floor_mm: None,
             line_center_floor_mm: None,
             homography_ok: None,
             calibration_frame_idx: None,
@@ -1161,14 +1213,8 @@ fn analyze_cv_videos(request: CvAnalyzeVideosRequest) -> Result<CvAnalyzeResult,
         inputs.push(path.to_string_lossy().to_string());
     }
 
-    // Create run folder: openCV/.runs/cv/<run_id>/
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let run_id = format!("cv_{}", now_ms);
-    let out_dir = cv_root.join(".runs").join("cv").join(&run_id);
-    fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку результата: {}", e))?;
+    // Create run folder: openCV/.runs/cv/<basename>__HHMMSS/ или bulk_HHMMSS/
+    let (run_id, out_dir) = create_unique_cv_run_dir(&cv_root, &inputs)?;
 
     let script_path = resolve_python_script("cv_analyze_selected.py")?;
     // Видео не копируем в папку прогона: в payload передаются абсолютные пути (inputs),
