@@ -102,6 +102,46 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   line-height: 1.35;
 }
 
+.cvAnalyzeSettings {
+  margin-top: 8px;
+  border: 1px solid #d8e0eb;
+  border-radius: 12px;
+  padding: 8px 10px;
+  background: #f8fbff;
+}
+
+.cvAnalyzeSettingsSummary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+  user-select: none;
+}
+
+.cvAnalyzeSettingsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.cvField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: #475569;
+}
+
+.cvField input {
+  padding: 6px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  font-size: 13px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 .cvMono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   font-size: 12px;

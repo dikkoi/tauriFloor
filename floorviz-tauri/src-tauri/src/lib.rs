@@ -89,6 +89,97 @@ struct PythonErrorPayload {
     error: String,
 }
 
+/// Параметры анализа видео из UI → JSON stdin для `cv_analyze_selected.py`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvAnalyzeVideosRequest {
+    selected_paths: Vec<String>,
+    #[serde(default = "default_roi_center_width_pct")]
+    roi_center_width_percent: f64,
+    #[serde(default)]
+    roi_y_start_percent: f64,
+    #[serde(default = "default_roi_y_end_pct")]
+    roi_y_end_percent: f64,
+    #[serde(default = "default_min_g")]
+    min_g: i32,
+    #[serde(default = "default_exg_threshold")]
+    exg_threshold: i32,
+    #[serde(default = "default_min_mask_pixels")]
+    min_mask_pixels: i32,
+    #[serde(default = "default_max_gap_frames")]
+    max_gap_frames: i32,
+    #[serde(default = "default_min_event_frames")]
+    min_event_frames: i32,
+    #[serde(default = "default_min_good_frames")]
+    min_good_frames: i32,
+    #[serde(default = "default_true")]
+    save_debug_png_ok: bool,
+    #[serde(default = "default_true")]
+    save_debug_png_bad: bool,
+    #[serde(default = "default_true")]
+    save_debug_mask: bool,
+    #[serde(default)]
+    save_debug_video: bool,
+    #[serde(default = "default_marker_mm")]
+    marker_size_mm: f64,
+    #[serde(default = "default_gap_mm")]
+    gap_mm: f64,
+    #[serde(default = "default_aruco_dict")]
+    aruco_dict_name: String,
+    #[serde(default = "default_expected_markers")]
+    expected_markers: i32,
+    #[serde(default = "default_initial_cal_frames")]
+    initial_calibration_frame_count: i32,
+    #[serde(default = "default_max_mae_mm")]
+    max_mean_abs_error_center_distance_mm: f64,
+}
+
+fn default_roi_center_width_pct() -> f64 {
+    40.0
+}
+fn default_roi_y_end_pct() -> f64 {
+    100.0
+}
+fn default_min_g() -> i32 {
+    60
+}
+fn default_exg_threshold() -> i32 {
+    60
+}
+fn default_min_mask_pixels() -> i32 {
+    120
+}
+fn default_max_gap_frames() -> i32 {
+    1
+}
+fn default_min_event_frames() -> i32 {
+    2
+}
+fn default_min_good_frames() -> i32 {
+    3
+}
+fn default_true() -> bool {
+    true
+}
+fn default_marker_mm() -> f64 {
+    30.0
+}
+fn default_gap_mm() -> f64 {
+    60.0
+}
+fn default_aruco_dict() -> String {
+    "DICT_4X4_50".to_string()
+}
+fn default_expected_markers() -> i32 {
+    4
+}
+fn default_initial_cal_frames() -> i32 {
+    20
+}
+fn default_max_mae_mm() -> f64 {
+    0.01
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ArucoDetectRequest {
@@ -381,7 +472,9 @@ fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String
 struct CvAnalyzeFrame {
     #[serde(default)]
     raw_frame_path: String,
+    #[serde(default)]
     debug_frame_path: String,
+    #[serde(default)]
     debug_mask_path: String,
     label: String,
     /// Имя исходного видеофайла (для группировки кадров при bulk-анализе).
@@ -391,6 +484,10 @@ struct CvAnalyzeFrame {
     roi_x0: Option<i64>,
     #[serde(default)]
     roi_x1: Option<i64>,
+    #[serde(default)]
+    roi_y0: Option<i64>,
+    #[serde(default)]
+    roi_y1: Option<i64>,
     #[serde(default)]
     y_weighted_exg: Option<f64>,
     #[serde(default)]
@@ -970,7 +1067,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             }
             let frames = frames
                 .into_iter()
-                .filter(|f| !f.debug_frame_path.is_empty())
+                .filter(|f| !f.label.is_empty())
                 .collect::<Vec<_>>();
             return Ok(frames);
         }
@@ -1020,6 +1117,8 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             video_file: None,
             roi_x0: None,
             roi_x1: None,
+            roi_y0: None,
+            roi_y1: None,
             y_weighted_exg: None,
             y_ridge_mean: None,
             y_mask_median: None,
@@ -1055,8 +1154,8 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
 }
 
 #[tauri::command]
-fn analyze_cv_videos(selected_paths: Vec<String>) -> Result<CvAnalyzeResult, String> {
-    if selected_paths.is_empty() {
+fn analyze_cv_videos(request: CvAnalyzeVideosRequest) -> Result<CvAnalyzeResult, String> {
+    if request.selected_paths.is_empty() {
         return Err("Нужно выбрать хотя бы один файл.".to_string());
     }
 
@@ -1065,8 +1164,8 @@ fn analyze_cv_videos(selected_paths: Vec<String>) -> Result<CvAnalyzeResult, Str
 
     // Validate inputs: must be files inside openCV/videos
     let mut inputs = Vec::<String>::new();
-    for path_str in selected_paths {
-        let path = PathBuf::from(&path_str);
+    for path_str in &request.selected_paths {
+        let path = PathBuf::from(path_str);
         if !path.is_file() {
             return Err(format!("Файл не найден: {}", path_str));
         }
@@ -1100,16 +1199,28 @@ fn analyze_cv_videos(selected_paths: Vec<String>) -> Result<CvAnalyzeResult, Str
         try_link_or_copy(&src, &dst)?;
     }
 
-    // Payload is ignored by current script, but kept for forward compatibility.
     let payload = serde_json::to_string(&serde_json::json!({
         "inputs": inputs,
         "outDir": out_dir.to_string_lossy().to_string(),
-        "markerSizeMm": 30.0,
-        "gapMm": 60.0,
-        "arucoDictName": "DICT_4X4_50",
-        "expectedMarkers": 4,
-        "initialCalibrationFrameCount": 20,
-        "maxMeanAbsErrorCenterDistanceMm": 0.01
+        "markerSizeMm": request.marker_size_mm,
+        "gapMm": request.gap_mm,
+        "arucoDictName": request.aruco_dict_name,
+        "expectedMarkers": request.expected_markers,
+        "initialCalibrationFrameCount": request.initial_calibration_frame_count,
+        "maxMeanAbsErrorCenterDistanceMm": request.max_mean_abs_error_center_distance_mm,
+        "roiCenterWidthPercent": request.roi_center_width_percent,
+        "roiYStartPercent": request.roi_y_start_percent,
+        "roiYEndPercent": request.roi_y_end_percent,
+        "minG": request.min_g,
+        "exgThreshold": request.exg_threshold,
+        "minMaskPixels": request.min_mask_pixels,
+        "maxGapFrames": request.max_gap_frames,
+        "minEventFrames": request.min_event_frames,
+        "minGoodFrames": request.min_good_frames,
+        "saveDebugPngOk": request.save_debug_png_ok,
+        "saveDebugPngBad": request.save_debug_png_bad,
+        "saveDebugMask": request.save_debug_mask,
+        "saveDebugVideo": request.save_debug_video,
     }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
 

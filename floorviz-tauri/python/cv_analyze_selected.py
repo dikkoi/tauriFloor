@@ -8,8 +8,9 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -104,7 +105,7 @@ def write_timing_file(path: Path, stats: TimingStats, title: str) -> None:
         "# cv_pipeline_timing.txt — разбивка времени по блокам (time.perf_counter, накоплено по вызовам)",
         "#",
         "# Префиксы имён блоков:",
-        "#   af.*   — внутри analyze_frame (маска, компоненты, ridge, линия)",
+        "#   af.*   — внутри analyze_frame (маска, компоненты, линия по точкам маски)",
         "#   pv.*   — обработка видео: открытие, гомография, чтение кадров, копии кадров, CSV",
         "#   evt.*  — финализация события лазера (метрики, сохранение debug PNG, манифест)",
         "#   main.* — загрузка height_model и запись JSON в конце прогона",
@@ -186,33 +187,104 @@ VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".m4v"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 # =========================
-# ПАРАМЕТРЫ ДЕТЕКТА
+# ПАРАМЕТРЫ ДЕТЕКТА (значения по умолчанию; переопределяются из JSON stdin)
 # =========================
 FRAME_STRIDE = 1
-CENTER_ROI_FRAC = 0.40
-IGNORE_TOP_PX = 150
-
-MIN_G = 60
-EXG_THRESHOLD = 60
-MIN_MASK_PIXELS = 120
 MIN_POINTS_FOR_FIT = 12
 MIN_COMPONENT_AREA = 20
+
+
+@dataclass
+class AnalyzeConfig:
+    """Параметры прогона: задаются из UI через stdin JSON."""
+
+    center_roi_frac: float = 0.40
+    roi_y_start_frac: float = 0.0
+    roi_y_end_frac: float = 1.0
+    min_g: int = 60
+    exg_threshold: int = 60
+    min_mask_pixels: int = 120
+    max_gap_frames: int = 1
+    min_event_frames: int = 2
+    min_good_frames: int = 3
+    save_debug_png_ok: bool = True
+    save_debug_png_bad: bool = True
+    save_debug_mask: bool = True
+    save_debug_video: bool = False
+    # resid_std в cv_pipeline_log: compact = одна строка/кадр; verbose = много строк (отладка).
+    log_resid_std_per_frame: bool = True
+    log_resid_std_verbose: bool = False
+    # Округление float в текстовом логе и в JSON resid_trace (2–8).
+    log_pipeline_float_decimals: int = 4
+
+
+_cfg = AnalyzeConfig()
+
+
+def apply_config_from_payload(payload: dict) -> None:
+    """Читает camelCase из Tauri и обновляет глобальный _cfg."""
+    global _cfg
+    w_pct = float(payload.get("roiCenterWidthPercent", 40.0))
+    y0_pct = float(payload.get("roiYStartPercent", 0.0))
+    y1_pct = float(payload.get("roiYEndPercent", 100.0))
+    y0f = max(0.0, min(100.0, y0_pct)) / 100.0
+    y1f = max(0.0, min(100.0, y1_pct)) / 100.0
+    if y1f <= y0f:
+        y1f = min(1.0, y0f + 1e-6)
+
+    def _b(key: str, default: bool) -> bool:
+        v = payload.get(key)
+        if v is None:
+            return default
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return bool(v)
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return default
+
+    def _i(key: str, default: int) -> int:
+        v = payload.get(key)
+        if v is None:
+            return default
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return default
+
+    _cfg = AnalyzeConfig(
+        center_roi_frac=max(0.02, min(1.0, w_pct / 100.0)),
+        roi_y_start_frac=y0f,
+        roi_y_end_frac=y1f,
+        min_g=int(payload.get("minG", 60)),
+        exg_threshold=int(payload.get("exgThreshold", 60)),
+        min_mask_pixels=int(payload.get("minMaskPixels", 120)),
+        max_gap_frames=max(0, int(payload.get("maxGapFrames", 1))),
+        min_event_frames=max(1, int(payload.get("minEventFrames", 2))),
+        min_good_frames=max(1, int(payload.get("minGoodFrames", 3))),
+        save_debug_png_ok=_b("saveDebugPngOk", True),
+        save_debug_png_bad=_b("saveDebugPngBad", True),
+        save_debug_mask=_b("saveDebugMask", True),
+        save_debug_video=_b("saveDebugVideo", False),
+        log_resid_std_per_frame=_b("logResidStdPerFrame", True),
+        log_resid_std_verbose=_b("logResidStdVerbose", False),
+        log_pipeline_float_decimals=max(2, min(8, _i("logPipelineFloatDecimals", 4))),
+    )
+
 
 # =========================
 # ЛОГИКА СОБЫТИЯ / ПЛАТО
 # =========================
-MAX_GAP_FRAMES = 1
-MIN_EVENT_FRAMES = 2
-MIN_GOOD_FRAMES = 3
+# Вертикальная область поиска задаётся только ROI (roi_y_start/end_frac, center_roi_frac).
+# Дополнительных порогов по Y в координатах ROI нет — иначе конфликт со смещением ROI.
 
-PLATEAU_MIN_Y = 200.0
-PLATEAU_MAX_Y = 470.0
-PLATEAU_MIN_MASK_PIXELS = 150
 PLATEAU_MAX_BAND_PX = 35.0
 PLATEAU_MAX_RESID_STD = 3.5
 PLATEAU_MIN_INLIER_FRACTION = 0.60
-PLATEAU_MIN_X_SPAN = 90.0
 PLATEAU_MAX_COMPONENT_HEIGHT = 80
+# Единый минимальный размах линии по X (пиксели ROI) — кадр plateau и итоговый статус.
+LINE_QUALITY_MIN_X_SPAN_PX = 90.0
 Y_CONSENSUS_SPAN = 3.5
 
 # Калибровка ArUco / гомография при анализе видео
@@ -310,12 +382,11 @@ def load_image_frame_with_orientation(path: Path):
 # =========================
 # ПРАВИЛА СТАТУСА
 # =========================
-STATUS_MIN_MASK_MEAN = 150
+# Порог по маске — тот же, что _cfg.min_mask_pixels (см. finalize_status).
 STATUS_MAX_BAND_MEAN = 40
 STATUS_MAX_Y_STD = 1.25
 STATUS_MAX_RESID_STD = 3.5
 STATUS_MIN_INLIER_FRACTION = 0.60
-STATUS_MIN_X_SPAN = 50
 
 
 # -----------------------------------------------------------------------------
@@ -377,15 +448,13 @@ def build_mask_and_channels(roi_bgr):
     exg = 2 * g - r - b
     intensity = r + g + b
 
-    cond_exg = (g >= MIN_G) & (exg >= EXG_THRESHOLD)
+    mg = _cfg.min_g
+    et = _cfg.exg_threshold
+    cond_exg = (g >= mg) & (exg >= et)
     cond_core = (intensity >= 600) & (g >= 230) & (g >= r) & (g >= b)
 
     mask = (cond_exg | cond_core).astype(np.uint8) * 255
     mask = cv2.medianBlur(mask, 5)
-
-    if IGNORE_TOP_PX > 0:
-        cut = min(IGNORE_TOP_PX, mask.shape[0])
-        mask[:cut, :] = 0
 
     return mask, r, g, b, exg, intensity
 
@@ -432,60 +501,6 @@ def fit_line_slope(mask):
 # ГЕОМЕТРИЯ ЛИНИИ
 # -----------------------------------------------------------------------------
 
-def get_signal_map(mode, exg, g, intensity):
-    if mode == "exg":
-        return exg
-    if mode == "g":
-        return g
-    if mode == "intensity":
-        return intensity
-    raise ValueError(f"Unknown mode: {mode}")
-
-
-def extract_column_ridge(mask, signal_map):
-    h, w = mask.shape
-    xs_out = []
-    ys_out = []
-    scores_out = []
-
-    for x in range(w):
-        col_idx = np.where(mask[:, x] > 0)[0]
-        if len(col_idx) == 0:
-            continue
-
-        vals = signal_map[col_idx, x]
-        j = int(np.argmax(vals))
-
-        y = int(col_idx[j])
-        peak = float(vals[j])
-
-        if 1 <= y < h - 1:
-            v1 = float(signal_map[y - 1, x])
-            v2 = float(signal_map[y, x])
-            v3 = float(signal_map[y + 1, x])
-            denom = (v1 - 2 * v2 + v3)
-            if abs(denom) > 1e-6:
-                dy = 0.5 * (v1 - v3) / denom
-                y = y + dy
-
-        xs_out.append(float(x))
-        ys_out.append(float(y))
-        scores_out.append(peak)
-
-    if not xs_out:
-        return (
-            np.array([], dtype=np.float32),
-            np.array([], dtype=np.float32),
-            np.array([], dtype=np.float32),
-        )
-
-    return (
-        np.asarray(xs_out, dtype=np.float32),
-        np.asarray(ys_out, dtype=np.float32),
-        np.asarray(scores_out, dtype=np.float32),
-    )
-
-
 def fit_line_simple(xs, ys):
     if len(xs) < 2:
         return np.nan, np.nan
@@ -493,63 +508,287 @@ def fit_line_simple(xs, ys):
     return float(k), float(b)
 
 
-def robust_line_from_points(xs, ys, scores=None):
-    empty = {
-        "status": "NO_POINTS",
-        "n_raw": len(xs),
-        "n_stage1": 0,
-        "n_final": 0,
-        "k": np.nan,
-        "b": np.nan,
-        "resid_std": np.nan,
-        "inlier_fraction": np.nan,
-        "x_span_final": np.nan,
-    }
+def collapse_laser_mask_to_column_centers(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    exg_roi: np.ndarray,
+    *,
+    exg_weighted: bool = True,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Сжимает все пиксели маски до одной точки на столбец ROI.
+
+    Иначе robust_line_from_points получает тысячи точек по толщине полосы, и
+    resid_std отражает толщину (~разброс по y в столбце), а не отклонение
+    центра линии от прямой. Медиана y по столбцу или взвешенное по ExG среднее
+    даёт один «центр линии» на x — тогда resid_std измеряет прямолинейность/шум.
+    """
     if len(xs) == 0:
-        return empty
+        return np.array([], dtype=np.float32), np.array([], dtype=np.float32)
+    xs_i = xs.astype(np.int64, copy=False)
+    ys_i = ys.astype(np.int64, copy=False)
+    ux = np.unique(xs_i)
+    col_xs = np.empty(len(ux), dtype=np.float32)
+    col_ys = np.empty(len(ux), dtype=np.float32)
+    for i, cx in enumerate(ux):
+        m = xs_i == cx
+        ycol = ys_i[m]
+        if exg_weighted:
+            w = exg_roi[ycol, cx].astype(np.float64)
+            np.maximum(w, 0.0, out=w)
+            sw = float(w.sum())
+            if sw > 1e-12:
+                col_ys[i] = float((ycol.astype(np.float64) * w).sum() / sw)
+            else:
+                col_ys[i] = float(np.median(ycol))
+        else:
+            col_ys[i] = float(np.median(ycol))
+        col_xs[i] = float(cx)
+    return col_xs, col_ys
 
-    med_y = np.median(ys)
-    mad_y = np.median(np.abs(ys - med_y))
-    thr_y = max(8.0, 3.0 * float(mad_y))
 
-    keep1 = np.abs(ys - med_y) <= thr_y
-    xs1 = xs[keep1]
-    ys1 = ys[keep1]
-    empty["n_stage1"] = int(len(xs1))
+def robust_line_from_points(xs, ys, scores=None):
+    """
+    Двухступенчатая робастная линия: Y-фильтр → OLS → отсечение выбросов по |resid| → OLS.
+    Точки (x,y) — в координатах ROI; в analyze_frame подаётся по одной точке на столбец
+    (collapse_laser_mask_to_column_centers), чтобы resid_std отражал прямолинейность центра,
+    а не толщину полосы маски.
+    resid_std = population std (ddof=0) остатков финальной подгонки.
+    В geom всегда кладётся resid_trace — подробности для cv_pipeline_log.txt.
+    """
+    n_raw = int(len(xs))
+    trace: dict = {"n_raw": n_raw, "min_points_for_fit": MIN_POINTS_FOR_FIT}
 
-    if len(xs1) < MIN_POINTS_FOR_FIT:
-        empty["status"] = "TOO_FEW_STAGE1"
-        return empty
+    def _fail(status: str, **geom_extra):
+        g = {
+            "status": status,
+            "n_raw": n_raw,
+            "n_stage1": int(geom_extra.get("n_stage1", 0)),
+            "n_final": int(geom_extra.get("n_final", 0)),
+            "k": np.nan,
+            "b": np.nan,
+            "resid_std": np.nan,
+            "inlier_fraction": geom_extra.get("inlier_fraction", np.nan),
+            "x_span_final": np.nan,
+            "resid_trace": trace,
+        }
+        g.update({k: v for k, v in geom_extra.items() if k not in ("n_stage1", "n_final", "inlier_fraction")})
+        if "n_stage1" in geom_extra:
+            g["n_stage1"] = int(geom_extra["n_stage1"])
+        if "n_final" in geom_extra:
+            g["n_final"] = int(geom_extra["n_final"])
+        if "inlier_fraction" in geom_extra:
+            g["inlier_fraction"] = geom_extra["inlier_fraction"]
+        return g
+
+    if n_raw == 0:
+        trace["exit"] = "NO_POINTS"
+        return _fail("NO_POINTS")
+
+    xs_a = np.asarray(xs, dtype=np.float64)
+    ys_a = np.asarray(ys, dtype=np.float64)
+
+    med_y = float(np.median(ys_a))
+    mad_y = float(np.median(np.abs(ys_a - med_y)))
+    thr_y = max(8.0, 3.0 * mad_y)
+    trace["stage1_median_y"] = med_y
+    trace["stage1_mad_y"] = mad_y
+    trace["stage1_thr_y"] = float(thr_y)
+
+    keep1 = np.abs(ys_a - med_y) <= thr_y
+    xs1 = xs_a[keep1]
+    ys1 = ys_a[keep1]
+    n1 = int(len(xs1))
+    trace["n_stage1"] = n1
+    trace["n_dropped_y_filter"] = n_raw - n1
+
+    if n1 < MIN_POINTS_FOR_FIT:
+        trace["exit"] = "TOO_FEW_STAGE1"
+        return _fail("TOO_FEW_STAGE1", n_stage1=n1)
 
     k_pre, b_pre = fit_line_simple(xs1, ys1)
     resid = ys1 - (k_pre * xs1 + b_pre)
-    mad_r = np.median(np.abs(resid - np.median(resid)))
-    thr_r = max(4.0, 3.0 * float(mad_r))
+    med_res = float(np.median(resid))
+    mad_r = float(np.median(np.abs(resid - med_res)))
+    thr_r = max(4.0, 3.0 * mad_r)
+    trace["stage1a_k_pre"] = float(k_pre)
+    trace["stage1a_b_pre"] = float(b_pre)
+    trace["stage1a_resid_median"] = med_res
+    trace["stage1a_resid_mad"] = mad_r
+    trace["stage1a_thr_r"] = float(thr_r)
+    trace["stage1a_resid_min"] = float(np.min(resid))
+    trace["stage1a_resid_max"] = float(np.max(resid))
+    trace["stage1a_resid_std_pop_ddof0"] = float(np.std(resid, ddof=0))
 
     keep2 = np.abs(resid) <= thr_r
     xs2 = xs1[keep2]
     ys2 = ys1[keep2]
-    empty["n_final"] = int(len(xs2))
-    empty["inlier_fraction"] = float(len(xs2) / max(1, len(xs)))
+    n2 = int(len(xs2))
+    trace["n_after_robust_mask"] = n2
+    trace["n_dropped_resid_mask"] = n1 - n2
+    inlier_frac = float(n2 / max(1, n_raw))
+    trace["inlier_frac_vs_n_raw"] = inlier_frac
 
-    if len(xs2) < MIN_POINTS_FOR_FIT:
-        empty["status"] = "TOO_FEW_FINAL"
-        return empty
+    if n2 < MIN_POINTS_FOR_FIT:
+        trace["exit"] = "TOO_FEW_FINAL"
+        return _fail("TOO_FEW_FINAL", n_stage1=n1, n_final=n2, inlier_fraction=inlier_frac)
 
     k, b = fit_line_simple(xs2, ys2)
     resid2 = ys2 - (k * xs2 + b)
+    resid_std_val = safe_std(resid2.tolist())
+    x_span = float(xs2.max() - xs2.min()) if n2 else np.nan
+    rs_float = float(resid_std_val) if np.isfinite(resid_std_val) else np.nan
+    trace["xs_final_min"] = float(xs2.min())
+    trace["xs_final_max"] = float(xs2.max())
+
+    trace["final_k"] = float(k)
+    trace["final_b"] = float(b)
+    trace["n_final"] = n2
+    trace["resid2_n"] = n2
+    trace["resid2_min"] = float(np.min(resid2))
+    trace["resid2_max"] = float(np.max(resid2))
+    trace["resid2_mean"] = float(np.mean(resid2))
+    trace["resid2_std_pop_ddof0"] = float(np.std(resid2, ddof=0))
+    trace["resid_std_reported"] = rs_float
+    trace["resid_std_formula"] = "safe_std(resid2.tolist()) == np.std(resid2, ddof=0)"
+    r2s = trace["resid2_std_pop_ddof0"]
+    trace["resid_std_safe_std_matches_np"] = bool(
+        np.isfinite(resid_std_val) and np.isfinite(r2s) and abs(float(resid_std_val) - r2s) < 1e-12
+    )
+    med2 = float(np.median(resid2))
+    trace["resid2_median"] = med2
+    trace["resid2_median_abs_dev"] = float(np.median(np.abs(resid2 - med2)))
+    trace["x_span_final"] = x_span
+    trace["exit"] = "OK"
+    trace["plateau_gate_resid_std_max"] = PLATEAU_MAX_RESID_STD
+    trace["plateau_resid_pass"] = bool(np.isfinite(rs_float) and rs_float <= PLATEAU_MAX_RESID_STD)
 
     return {
         "status": "OK",
-        "n_raw": len(xs),
-        "n_stage1": int(len(xs1)),
-        "n_final": int(len(xs2)),
+        "n_raw": n_raw,
+        "n_stage1": n1,
+        "n_final": n2,
         "k": float(k),
         "b": float(b),
-        "resid_std": safe_std(resid2.tolist()),
-        "inlier_fraction": float(len(xs2) / max(1, len(xs))),
-        "x_span_final": float(xs2.max() - xs2.min()) if len(xs2) else np.nan,
+        "resid_std": resid_std_val,
+        "inlier_fraction": inlier_frac,
+        "x_span_final": x_span,
+        "resid_trace": trace,
     }
+
+
+def _round_floats_for_log(obj, ndigits: int):
+    """Рекурсивно округляет float для компактного текстового лога (без изменения исходного trace)."""
+    if obj is None:
+        return None
+    if isinstance(obj, (bool, str)):
+        return obj
+    if isinstance(obj, (int, np.integer)) and not isinstance(obj, bool):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        x = float(obj)
+        if not np.isfinite(x):
+            return x
+        return round(x, ndigits)
+    if isinstance(obj, dict):
+        return {k: _round_floats_for_log(v, ndigits) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        t = [_round_floats_for_log(v, ndigits) for v in obj]
+        return t if isinstance(obj, list) else tuple(t)
+    return obj
+
+
+def _log_frame_resid_std(video_name: str, frame_idx: int, analysis: dict) -> None:
+    """resid_std → cv_pipeline_log: по умолчанию одна строка (compact); verbose — построчно."""
+    geom = analysis.get("geom") or {}
+    rt = geom.get("resid_trace")
+    nd = _cfg.log_pipeline_float_decimals
+    pfx = f"[{video_name}] frame_idx={frame_idx} resid_std_diag"
+    rs = geom.get("resid_std")
+    if rs is not None and np.isfinite(rs):
+        rs_show = f"{float(rs):.{nd}f}"
+    else:
+        rs_show = str(rs)
+
+    if not rt:
+        pipeline_log(
+            f"{pfx}: laser_detected={analysis.get('laser_detected')} mask_pixels={analysis.get('mask_pixels')} "
+            f"geom_status={geom.get('status')!r} resid_std={rs_show} resid_trace=missing"
+        )
+        return
+
+    rt_rounded = _round_floats_for_log(rt, nd)
+    js = json.dumps(rt_rounded, ensure_ascii=False, default=str)
+
+    if not _cfg.log_resid_std_verbose:
+        pipeline_log(
+            f"{pfx} compact: laser_detected={analysis.get('laser_detected')} mask_pixels={analysis.get('mask_pixels')} "
+            f"geom_status={geom.get('status')!r} resid_std={rs_show} resid_trace_json={js}"
+        )
+        return
+
+    pipeline_log(
+        f"{pfx}: laser_detected={analysis.get('laser_detected')} mask_pixels={analysis.get('mask_pixels')} "
+        f"geom_status={geom.get('status')!r} resid_std={rs_show}"
+    )
+
+    def _line(key: str, val) -> None:
+        pipeline_log(f"{pfx}: {key}={val}")
+
+    ex = rt_rounded.get("exit")
+    _line("trace_exit", ex)
+    _line("n_raw", rt_rounded.get("n_raw"))
+    _line("min_points_for_fit", rt_rounded.get("min_points_for_fit"))
+    if ex == "NO_POINTS":
+        return
+    if ex == "TOO_FEW_STAGE1":
+        _line("stage1_median_y", rt_rounded.get("stage1_median_y"))
+        _line("stage1_mad_y", rt_rounded.get("stage1_mad_y"))
+        _line("stage1_thr_y", rt_rounded.get("stage1_thr_y"))
+        _line("n_stage1", rt_rounded.get("n_stage1"))
+        _line("n_dropped_y_filter", rt_rounded.get("n_dropped_y_filter"))
+        return
+
+    _line("stage1_median_y", rt_rounded.get("stage1_median_y"))
+    _line("stage1_mad_y", rt_rounded.get("stage1_mad_y"))
+    _line("stage1_thr_y", rt_rounded.get("stage1_thr_y"))
+    _line("n_stage1", rt_rounded.get("n_stage1"))
+    _line("n_dropped_y_filter", rt_rounded.get("n_dropped_y_filter"))
+    _line("stage1a_k_pre", rt_rounded.get("stage1a_k_pre"))
+    _line("stage1a_b_pre", rt_rounded.get("stage1a_b_pre"))
+    _line("stage1a_resid_median", rt_rounded.get("stage1a_resid_median"))
+    _line("stage1a_resid_mad", rt_rounded.get("stage1a_resid_mad"))
+    _line("stage1a_thr_r", rt_rounded.get("stage1a_thr_r"))
+    _line(
+        "stage1a_resid_min_max",
+        f"{rt_rounded.get('stage1a_resid_min')}..{rt_rounded.get('stage1a_resid_max')}",
+    )
+    _line("stage1a_resid_std_pop_ddof0", rt_rounded.get("stage1a_resid_std_pop_ddof0"))
+    _line("n_after_robust_mask", rt_rounded.get("n_after_robust_mask"))
+    _line("n_dropped_resid_mask", rt_rounded.get("n_dropped_resid_mask"))
+    _line("inlier_frac_vs_n_raw", rt_rounded.get("inlier_frac_vs_n_raw"))
+
+    if ex == "TOO_FEW_FINAL":
+        return
+
+    _line("final_k", rt_rounded.get("final_k"))
+    _line("final_b", rt_rounded.get("final_b"))
+    _line("n_final", rt_rounded.get("n_final"))
+    _line("resid2_n", rt_rounded.get("resid2_n"))
+    _line(
+        "resid2_min_max_mean",
+        f"{rt_rounded.get('resid2_min')}/{rt_rounded.get('resid2_max')}/{rt_rounded.get('resid2_mean')}",
+    )
+    _line("resid2_median", rt_rounded.get("resid2_median"))
+    _line("resid2_std_pop_ddof0", rt_rounded.get("resid2_std_pop_ddof0"))
+    _line("resid_std_reported", rt_rounded.get("resid_std_reported"))
+    _line("resid_std_formula", rt.get("resid_std_formula"))
+    _line("resid_std_safe_std_matches_np", rt_rounded.get("resid_std_safe_std_matches_np"))
+    _line("resid2_median_abs_dev", rt_rounded.get("resid2_median_abs_dev"))
+    _line("xs_final_min_max", f"{rt_rounded.get('xs_final_min')}..{rt_rounded.get('xs_final_max')}")
+    _line("x_span_final", rt_rounded.get("x_span_final"))
+    _line("plateau_gate_resid_std_max", rt_rounded.get("plateau_gate_resid_std_max"))
+    _line("plateau_resid_pass", rt_rounded.get("plateau_resid_pass"))
 
 
 # -----------------------------------------------------------------------------
@@ -563,44 +802,217 @@ def component_score(comp, roi_w):
     area_score = np.sqrt(max(1.0, comp["area"]))
     aspect = comp["w"] / max(1.0, comp["h"])
     height_penalty = max(0.0, comp["h"] - PLATEAU_MAX_COMPONENT_HEIGHT)
-    expected_y = 0.5 * (PLATEAU_MIN_Y + PLATEAU_MAX_Y)
-    y_penalty = abs(float(comp["cy"]) - expected_y)
     return float(
         2.0 * width_score
         + 5.0 * area_score
         + 25.0 * min(aspect, 20.0)
         - 40.0 * dist_to_center
         - 2.0 * height_penalty
-        - 5.0 * y_penalty
     )
 
 
-def frame_is_plateau_candidate(analysis):
-    y = analysis["y_weighted_exg"]
-    geom = analysis["geom"]
-    comp = analysis.get("laser_component")
+def plateau_candidate_breakdown(analysis: dict) -> dict:
+    """
+    Пошаговая оценка кадра для plateau: значения метрик, пороги, pass/fail.
+    Используется в логах и в frame_is_plateau_candidate.
+    """
+    checks = []
+    first_fail = None
 
-    if not analysis["laser_detected"]:
-        return False
-    if not np.isfinite(y):
-        return False
-    if not (PLATEAU_MIN_Y < y < PLATEAU_MAX_Y):
-        return False
-    if analysis["mask_pixels"] < PLATEAU_MIN_MASK_PIXELS:
-        return False
-    if np.isfinite(analysis["band_px"]) and analysis["band_px"] > PLATEAU_MAX_BAND_PX:
-        return False
-    if comp is not None and comp["h"] > PLATEAU_MAX_COMPONENT_HEIGHT:
-        return False
-    if geom["status"] != "OK":
-        return False
-    if np.isfinite(geom["resid_std"]) and geom["resid_std"] > PLATEAU_MAX_RESID_STD:
-        return False
-    if np.isfinite(geom["inlier_fraction"]) and geom["inlier_fraction"] < PLATEAU_MIN_INLIER_FRACTION:
-        return False
-    if np.isfinite(geom["x_span_final"]) and geom["x_span_final"] < PLATEAU_MIN_X_SPAN:
-        return False
-    return True
+    def chk(name: str, passed: bool, value, limit, note: str = "") -> bool:
+        checks.append(
+            {
+                "name": name,
+                "pass": passed,
+                "value": value,
+                "limit": limit,
+                "note": note,
+            }
+        )
+        nonlocal first_fail
+        if not passed and first_fail is None:
+            first_fail = name
+        return passed
+
+    if not analysis.get("laser_detected"):
+        chk("laser_detected", False, False, True, "нужен детект лазера (mask >= min_mask_pixels)")
+        return {"ok": False, "checks": checks, "first_fail": first_fail or "laser_detected"}
+
+    y = analysis.get("y_weighted_exg")
+    y_fin = np.isfinite(y)
+    chk("y_weighted_exg_finite", y_fin, float(y) if y_fin else None, None, "конечное y по ExG в ROI")
+    if not y_fin:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    mp = int(analysis.get("mask_pixels", 0))
+    chk("mask_pixels", mp >= _cfg.min_mask_pixels, mp, _cfg.min_mask_pixels, f">= min_mask_pixels ({_cfg.min_mask_pixels})")
+    if mp < _cfg.min_mask_pixels:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    bp = analysis.get("band_px")
+    bp_fin = np.isfinite(bp)
+    band_ok = (not bp_fin) or (float(bp) <= PLATEAU_MAX_BAND_PX)
+    chk(
+        "band_px",
+        band_ok,
+        float(bp) if bp_fin else None,
+        PLATEAU_MAX_BAND_PX,
+        f"<= PLATEAU_MAX_BAND_PX ({PLATEAU_MAX_BAND_PX})",
+    )
+    if not band_ok:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    comp = analysis.get("laser_component")
+    ch = float(comp["h"]) if comp is not None else None
+    h_ok = comp is None or ch <= PLATEAU_MAX_COMPONENT_HEIGHT
+    chk(
+        "component_h",
+        h_ok,
+        ch,
+        PLATEAU_MAX_COMPONENT_HEIGHT,
+        f"<= PLATEAU_MAX_COMPONENT_HEIGHT ({PLATEAU_MAX_COMPONENT_HEIGHT})",
+    )
+    if not h_ok:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    geom = analysis.get("geom") or {}
+    g_st = geom.get("status")
+    g_ok = g_st == "OK"
+    chk("geom_status", g_ok, g_st, "OK", "robust_line_from_points")
+    if not g_ok:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    rs = geom.get("resid_std")
+    rs_fin = np.isfinite(rs)
+    rs_ok = (not rs_fin) or (float(rs) <= PLATEAU_MAX_RESID_STD)
+    chk(
+        "resid_std",
+        rs_ok,
+        float(rs) if rs_fin else None,
+        PLATEAU_MAX_RESID_STD,
+        f"<= PLATEAU_MAX_RESID_STD ({PLATEAU_MAX_RESID_STD})",
+    )
+    if not rs_ok:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    inf = geom.get("inlier_fraction")
+    inf_fin = np.isfinite(inf)
+    inf_ok = (not inf_fin) or (float(inf) >= PLATEAU_MIN_INLIER_FRACTION)
+    chk(
+        "inlier_fraction",
+        inf_ok,
+        float(inf) if inf_fin else None,
+        PLATEAU_MIN_INLIER_FRACTION,
+        f">= PLATEAU_MIN_INLIER_FRACTION ({PLATEAU_MIN_INLIER_FRACTION})",
+    )
+    if not inf_ok:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    xsp = geom.get("x_span_final")
+    xsp_fin = np.isfinite(xsp)
+    xsp_ok = (not xsp_fin) or (float(xsp) >= LINE_QUALITY_MIN_X_SPAN_PX)
+    chk(
+        "x_span_final",
+        xsp_ok,
+        float(xsp) if xsp_fin else None,
+        LINE_QUALITY_MIN_X_SPAN_PX,
+        f">= LINE_QUALITY_MIN_X_SPAN_PX ({LINE_QUALITY_MIN_X_SPAN_PX})",
+    )
+    if not xsp_ok:
+        return {"ok": False, "checks": checks, "first_fail": first_fail}
+
+    return {"ok": True, "checks": checks, "first_fail": None}
+
+
+def frame_is_plateau_candidate(analysis):
+    return bool(plateau_candidate_breakdown(analysis)["ok"])
+
+
+def _plateau_failure_histogram(event_frames):
+    """Сколько кадров серии прошли plateau и по какому первому отказу отсеклись остальные."""
+    from collections import Counter
+
+    c = Counter()
+    for f in event_frames:
+        bd = plateau_candidate_breakdown(f["analysis"])
+        if bd["ok"]:
+            c["plateau_ok"] += 1
+        else:
+            c[bd.get("first_fail") or "unknown"] += 1
+    return dict(c)
+
+
+def _log_event_plateau_diagnostics(
+    video_name: str,
+    event_id: int,
+    event_frames,
+    good_frames,
+    plateau_reason: str,
+    plateau_meta: dict,
+    rep,
+):
+    """Дополняет cv_pipeline_log.txt: гистограмма отказов, разбор реп.-кадра, консенсус."""
+    if not event_frames:
+        return
+    hist = _plateau_failure_histogram(event_frames)
+    hist_s = ", ".join(f"{k}={v}" for k, v in sorted(hist.items(), key=lambda x: (-x[1], x[0])))
+    pipeline_log(
+        f"[{video_name}] ev{event_id} сводка plateau по кадрам серии "
+        f"(всего {len(event_frames)}, good {len(good_frames)}): распределение первого отказа: {hist_s}"
+    )
+    rep_bd_ok = None
+    if rep is not None:
+        bd = plateau_candidate_breakdown(rep["analysis"])
+        rep_bd_ok = bool(bd["ok"])
+        fi = int(rep.get("frame_idx", -1))
+        lines = [
+            f"[{video_name}] ev{event_id} репрезентативный кадр frame_idx={fi}, "
+            f"plateau={'да' if bd['ok'] else 'нет'}, first_fail={bd.get('first_fail')!r}:"
+        ]
+        for c in bd["checks"]:
+            sym = "OK" if c["pass"] else "FAIL"
+            lim = c["limit"]
+            note = c.get("note") or ""
+            if lim is None:
+                lines.append(f"    {c['name']}: {sym} value={c['value']} {note}".rstrip())
+            else:
+                lines.append(
+                    f"    {c['name']}: {sym} value={c['value']} порог={lim} {note}".rstrip()
+                )
+        for line in lines:
+            pipeline_log(line)
+
+    cm = plateau_meta.get("consensus") if plateau_meta else None
+    if plateau_reason == "TOO_FEW_GOOD_FRAMES":
+        pipeline_log(
+            f"[{video_name}] ev{event_id} консенсус: не считался — "
+            f"good-кадров {len(good_frames)} < min_good_frames {_cfg.min_good_frames}"
+        )
+    elif cm is not None:
+        pipeline_log(
+            f"[{video_name}] ev{event_id} консенсус: outcome={cm.get('outcome')}, "
+            f"n_good_input={cm.get('n_good_input')}, "
+            f"best_window_size={cm.get('best_window_size')}, "
+            f"best_y_span={cm.get('best_y_span')}, "
+            f"y_min={cm.get('y_at_min')}, y_max={cm.get('y_at_max')}, "
+            f"лимит разброса Y≤{cm.get('y_consensus_span_max')} px, "
+            f"нужно кадров≥{cm.get('min_good_frames')}, "
+            f"reject={cm.get('reject_reason')!r}"
+        )
+    pipeline_event(
+        {
+            "stage": "event_plateau_diagnostics",
+            "file": video_name,
+            "event_id": event_id,
+            "n_event_frames": len(event_frames),
+            "n_good_frames": len(good_frames),
+            "plateau_reason": plateau_reason,
+            "first_fail_histogram": hist,
+            "consensus_meta": cm,
+            "rep_frame_idx": int(rep["frame_idx"]) if rep is not None else None,
+            "rep_plateau_ok": rep_bd_ok,
+        }
+    )
 
 
 def choose_representative_frame(frames):
@@ -637,8 +1049,22 @@ def frame_quality_score(item):
 
 
 def find_consensus_group(good_frames):
-    if len(good_frames) < MIN_GOOD_FRAMES:
-        return []
+    """Возвращает (список кадров консенсуса, метаданные для лога)."""
+    meta = {
+        "n_good_input": len(good_frames),
+        "min_good_frames": _cfg.min_good_frames,
+        "y_consensus_span_max": Y_CONSENSUS_SPAN,
+        "outcome": "empty",
+        "best_window_size": 0,
+        "best_y_span": None,
+        "y_at_min": None,
+        "y_at_max": None,
+        "reject_reason": None,
+    }
+    if len(good_frames) < _cfg.min_good_frames:
+        meta["outcome"] = "too_few_good_for_consensus"
+        meta["reject_reason"] = f"good кадров {len(good_frames)} < min_good_frames {_cfg.min_good_frames}"
+        return [], meta
 
     ordered = sorted(
         [(i, f["analysis"]["y_weighted_exg"]) for i, f in enumerate(good_frames)],
@@ -664,32 +1090,55 @@ def find_consensus_group(good_frames):
             best_score_sum = score_sum
 
     if best_r < best_l:
-        return []
+        meta["outcome"] = "no_window"
+        meta["reject_reason"] = "best_r < best_l"
+        return [], meta
 
     span = ys[best_r] - ys[best_l]
     size = best_r - best_l + 1
-    if size < MIN_GOOD_FRAMES or span > Y_CONSENSUS_SPAN:
-        return []
+    meta["best_window_size"] = int(size)
+    meta["best_y_span"] = float(span)
+    meta["y_at_min"] = float(ys[best_l])
+    meta["y_at_max"] = float(ys[best_r])
+
+    if size < _cfg.min_good_frames or span > Y_CONSENSUS_SPAN:
+        meta["outcome"] = "best_window_fails_thresholds"
+        if size < _cfg.min_good_frames:
+            meta["reject_reason"] = (
+                f"размер окна {size} < min_good_frames {_cfg.min_good_frames}"
+            )
+        else:
+            meta["reject_reason"] = (
+                f"разброс Y по окну {span:.3f} > Y_CONSENSUS_SPAN {Y_CONSENSUS_SPAN}"
+            )
+        return [], meta
 
     idx_set = {ordered[k][0] for k in range(best_l, best_r + 1)}
-    return [good_frames[i] for i in range(len(good_frames)) if i in idx_set]
+    consensus = [good_frames[i] for i in range(len(good_frames)) if i in idx_set]
+    meta["outcome"] = "ok"
+    meta["consensus_n"] = len(consensus)
+    meta["reject_reason"] = None
+    return consensus, meta
 
 
 def select_measurement_frames(event_frames):
     if not event_frames:
-        return [], [], "NO_EVENT"
+        return [], [], "NO_EVENT", {"n_event_frames": 0}
 
     good_frames = [f for f in event_frames if frame_is_plateau_candidate(f["analysis"])]
-    if len(good_frames) < MIN_GOOD_FRAMES:
-        return good_frames, [], "TOO_FEW_GOOD_FRAMES"
+    base = {"n_event_frames": len(event_frames), "n_good": len(good_frames)}
 
-    consensus_group = find_consensus_group(good_frames)
-    if len(consensus_group) < MIN_GOOD_FRAMES:
-        if len(good_frames) >= MIN_GOOD_FRAMES:
-            return good_frames, good_frames, "FALLBACK_GOOD_FRAMES"
-        return good_frames, [], "NO_CONSENSUS_GROUP"
+    if len(good_frames) < _cfg.min_good_frames:
+        return good_frames, [], "TOO_FEW_GOOD_FRAMES", base
 
-    return good_frames, consensus_group, "OK"
+    consensus_group, cons_meta = find_consensus_group(good_frames)
+    base["consensus"] = cons_meta
+    if len(consensus_group) < _cfg.min_good_frames:
+        if len(good_frames) >= _cfg.min_good_frames:
+            return good_frames, good_frames, "FALLBACK_GOOD_FRAMES", base
+        return good_frames, [], "NO_CONSENSUS_GROUP", base
+
+    return good_frames, consensus_group, "OK", base
 
 
 # -----------------------------------------------------------------------------
@@ -698,11 +1147,13 @@ def select_measurement_frames(event_frames):
 
 def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
     h, w = frame_bgr.shape[:2]
-    roi_w = max(1, int(w * CENTER_ROI_FRAC))
+    roi_w = max(1, int(w * _cfg.center_roi_frac))
     x0 = (w - roi_w) // 2
     x1 = x0 + roi_w
+    roi_y0 = int(np.clip(round(h * _cfg.roi_y_start_frac), 0, h - 1))
+    roi_y1 = int(np.clip(round(h * _cfg.roi_y_end_frac), roi_y0 + 1, h))
 
-    roi = frame_bgr[:, x0:x1]
+    roi = frame_bgr[roi_y0:roi_y1, x0:x1]
     with time_scope(timing, "af.mask_channels"):
         mask, r, g, b, exg, intensity = build_mask_and_channels(roi)
 
@@ -734,8 +1185,6 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
                 "score": 0.0,
             })
 
-        components = [c for c in components if PLATEAU_MIN_Y < c["cy"] < PLATEAU_MAX_Y]
-
         for comp in components:
             comp["score"] = component_score(comp, roi_w)
 
@@ -747,7 +1196,7 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
 
     ys, xs = np.where(selected_mask > 0)
     mask_pixels = int(len(xs))
-    laser_detected = mask_pixels >= MIN_MASK_PIXELS
+    laser_detected = mask_pixels >= _cfg.min_mask_pixels
 
     y_weighted_exg = np.nan
     y_mask_median = np.nan
@@ -763,20 +1212,27 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
             band_px = float(np.percentile(ys, 90) - np.percentile(ys, 10))
             slope_dy_dx = fit_line_slope(selected_mask)
 
-    signal_map = get_signal_map("intensity", exg, g, intensity)
-    with time_scope(timing, "af.ridge_columns"):
-        ridge_xs, ridge_ys, ridge_scores = extract_column_ridge(selected_mask, signal_map)
     with time_scope(timing, "af.robust_line"):
-        geom = robust_line_from_points(ridge_xs, ridge_ys, ridge_scores)
-    y_ridge_mean = float(np.mean(ridge_ys)) if len(ridge_ys) else np.nan
-    # Гауссовый сабпиксель отключён (был основным узким местом по времени).
+        if mask_pixels > 0:
+            lx, ly = collapse_laser_mask_to_column_centers(xs, ys, exg, exg_weighted=True)
+            geom = robust_line_from_points(lx, ly, None)
+        else:
+            geom = robust_line_from_points(
+                np.array([], dtype=np.float32),
+                np.array([], dtype=np.float32),
+                None,
+            )
+    # Поколоночный ridge (ExG/intensity) отключён; y_ridge_mean не считается.
+    y_ridge_mean = np.nan
     y_gauss_subpixel = np.nan
 
-    return {
+    analysis = {
         "frame_h": h,
         "frame_w": w,
         "roi_x0": x0,
         "roi_x1": x1,
+        "roi_y0": roi_y0,
+        "roi_y1": roi_y1,
         "roi_w": roi_w,
         "roi": roi,
         "mask": selected_mask,
@@ -792,31 +1248,25 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
         "band_px": band_px,
         "slope_dy_dx": slope_dy_dx,
         "bbox": bbox,
-        "ridge_xs": ridge_xs,
-        "ridge_ys": ridge_ys,
         "geom": geom,
-        "plateau_candidate": frame_is_plateau_candidate({
-            "laser_detected": bool(laser_detected),
-            "y_weighted_exg": y_weighted_exg,
-            "mask_pixels": mask_pixels,
-            "band_px": band_px,
-            "laser_component": laser_component,
-            "geom": geom,
-        }),
     }
+    analysis["plateau_candidate"] = frame_is_plateau_candidate(analysis)
+    return analysis
 
 
 def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_window=None):
     frame = frame_bgr.copy()
     x0 = int(analysis["roi_x0"])
     x1 = int(analysis["roi_x1"])
-    roi = frame[:, x0:x1]
+    roi_y0 = int(analysis.get("roi_y0", 0))
+    roi_y1 = int(analysis.get("roi_y1", frame.shape[0]))
+    roi = frame[roi_y0:roi_y1, x0:x1]
 
     full_mask = analysis.get("full_mask", analysis["mask"])
     components = analysis.get("components", [])
     laser_component = analysis.get("laser_component")
 
-    cv2.rectangle(frame, (x0, 0), (x1, frame.shape[0] - 1), (255, 0, 0), 2)
+    cv2.rectangle(frame, (x0, roi_y0), (x1, roi_y1 - 1), (255, 0, 0), 2)
 
     contours, _ = cv2.findContours(full_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(roi, contours, -1, (0, 255, 0), 2)
@@ -853,12 +1303,6 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         cy = int(round(y_meas))
         cv2.circle(roi, (cx, cy), 6, (255, 0, 255), -1)
 
-    y_ridge_mean = analysis.get("y_ridge_mean", np.nan)
-    if np.isfinite(y_ridge_mean):
-        cx = roi.shape[1] // 2
-        cy = int(round(y_ridge_mean))
-        cv2.circle(roi, (cx, cy), 6, (255, 255, 0), -1)
-
     y_mask_median = analysis.get("y_mask_median", np.nan)
     if np.isfinite(y_mask_median):
         cx = roi.shape[1] // 2
@@ -891,13 +1335,15 @@ def build_mask_preview(frame_bgr, analysis):
     frame = frame_bgr.copy()
     x0 = int(analysis["roi_x0"])
     x1 = int(analysis["roi_x1"])
-    roi = frame[:, x0:x1]
+    roi_y0 = int(analysis.get("roi_y0", 0))
+    roi_y1 = int(analysis.get("roi_y1", frame.shape[0]))
+    roi = frame[roi_y0:roi_y1, x0:x1]
     mask = analysis["mask"]
 
     red = np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
     red[:, :, 2] = mask
     roi[:] = cv2.addWeighted(roi, 0.65, red, 0.55, 0)
-    cv2.rectangle(frame, (x0, 0), (x1, frame.shape[0] - 1), (255, 0, 0), 2)
+    cv2.rectangle(frame, (x0, roi_y0), (x1, roi_y1 - 1), (255, 0, 0), 2)
     return frame
 
 
@@ -910,7 +1356,7 @@ def finalize_status(metrics):
 
     if not np.isfinite(metrics["laser_y_median_px"]):
         reasons.append("NO_Y")
-    if not np.isfinite(metrics["mask_pixels_mean"]) or metrics["mask_pixels_mean"] < STATUS_MIN_MASK_MEAN:
+    if not np.isfinite(metrics["mask_pixels_mean"]) or metrics["mask_pixels_mean"] < float(_cfg.min_mask_pixels):
         reasons.append("LOW_MASK")
     if np.isfinite(metrics["laser_band_mean_px"]) and metrics["laser_band_mean_px"] > STATUS_MAX_BAND_MEAN:
         reasons.append("WIDE_BAND")
@@ -920,11 +1366,11 @@ def finalize_status(metrics):
         reasons.append("NOISY_LINE")
     if np.isfinite(metrics["exg_inlier_fraction"]) and metrics["exg_inlier_fraction"] < STATUS_MIN_INLIER_FRACTION:
         reasons.append("LOW_INLIERS")
-    if np.isfinite(metrics["exg_x_span_final"]) and metrics["exg_x_span_final"] < STATUS_MIN_X_SPAN:
+    if np.isfinite(metrics["exg_x_span_final"]) and metrics["exg_x_span_final"] < LINE_QUALITY_MIN_X_SPAN_PX:
         reasons.append("SHORT_LINE")
-    if int(metrics["stable_frames"]) < MIN_GOOD_FRAMES:
+    if int(metrics["stable_frames"]) < _cfg.min_good_frames:
         reasons.append("TOO_FEW_GOOD_FRAMES")
-    if int(metrics["measure_frames"]) < MIN_GOOD_FRAMES:
+    if int(metrics["measure_frames"]) < _cfg.min_good_frames:
         reasons.append("NO_CONSENSUS_GROUP")
 
     status = "OK" if not reasons else "BAD"
@@ -960,7 +1406,7 @@ def process_video(
     timing = TimingStats()
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
     tmp_video_path = None
-    min_event_frames_required = 1 if is_image_input else MIN_EVENT_FRAMES
+    min_event_frames_required = 1 if is_image_input else _cfg.min_event_frames
     if is_image_input:
         with time_scope(timing, "pv.image_to_temp_video"):
             frame = load_image_frame_with_orientation(video_path)
@@ -1091,7 +1537,7 @@ def process_video(
 
         with time_scope(timing, "evt.pick_rep_and_metrics"):
             event_idx += 1
-            good_frames, measure_frames, plateau_reason = select_measurement_frames(event_frames)
+            good_frames, measure_frames, plateau_reason, plateau_meta = select_measurement_frames(event_frames)
             source_frames = measure_frames
             rep = choose_representative_frame(source_frames)
             if rep is None and good_frames:
@@ -1112,10 +1558,18 @@ def process_video(
                     }
                 )
                 return
+            _log_event_plateau_diagnostics(
+                video_path.name,
+                event_idx,
+                event_frames,
+                good_frames,
+                plateau_reason,
+                plateau_meta,
+                rep,
+            )
 
             ys = [f["analysis"]["y_weighted_exg"] for f in source_frames if np.isfinite(f["analysis"]["y_weighted_exg"])]
             y_masks = [f["analysis"]["y_mask_median"] for f in source_frames if np.isfinite(f["analysis"]["y_mask_median"])]
-            y_ridges = [f["analysis"]["y_ridge_mean"] for f in source_frames if np.isfinite(f["analysis"]["y_ridge_mean"])]
             bands = [f["analysis"]["band_px"] for f in source_frames if np.isfinite(f["analysis"]["band_px"])]
             slopes = [f["analysis"]["slope_dy_dx"] for f in source_frames if np.isfinite(f["analysis"]["slope_dy_dx"])]
             masks = [f["analysis"]["mask_pixels"] for f in source_frames]
@@ -1151,7 +1605,7 @@ def process_video(
             status, fail_reason = finalize_status(metrics)
             if plateau_reason != "OK":
                 fail_reason = f"{fail_reason};{plateau_reason}" if fail_reason else plateau_reason
-                if len(source_frames) < MIN_GOOD_FRAMES:
+                if len(source_frames) < _cfg.min_good_frames:
                     status = "BAD"
             metrics["status"] = status
             metrics["fail_reason"] = fail_reason
@@ -1161,41 +1615,61 @@ def process_video(
         debug_frame_path = DEBUG_FRAMES_DIR / f"{debug_name_base}_frame_debug.png"
         debug_mask_path = DEBUG_MASKS_DIR / f"{debug_name_base}_frame_mask.png"
 
-        with time_scope(timing, "evt.imwrite_raw"):
-            cv2.imwrite(str(raw_frame_path), rep["frame"])
+        save_png_pair = (status == "OK" and _cfg.save_debug_png_ok) or (status == "BAD" and _cfg.save_debug_png_bad)
         measure_window = None
         if source_frames:
             measure_window = f"{source_frames[0]['frame_idx']}..{source_frames[-1]['frame_idx']}"
-        with time_scope(timing, "evt.draw_debug_overlay"):
-            overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status, measure_window=measure_window)
-        with time_scope(timing, "evt.build_mask_preview"):
-            mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
-        with time_scope(timing, "evt.imwrite_debug_png"):
-            cv2.imwrite(str(debug_frame_path), overlay)
-            cv2.imwrite(str(debug_mask_path), mask_preview)
+        overlay = None
+        mask_preview = None
+        mask_written = False
+        if save_png_pair:
+            with time_scope(timing, "evt.imwrite_raw"):
+                cv2.imwrite(str(raw_frame_path), rep["frame"])
+            with time_scope(timing, "evt.draw_debug_overlay"):
+                overlay = draw_debug_overlay(rep["frame"], rep["analysis"], event_idx, status, measure_window=measure_window)
+            with time_scope(timing, "evt.build_mask_preview"):
+                mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
+            with time_scope(timing, "evt.imwrite_debug_png"):
+                cv2.imwrite(str(debug_frame_path), overlay)
+                if _cfg.save_debug_mask:
+                    cv2.imwrite(str(debug_mask_path), mask_preview)
+                    mask_written = True
+        elif _cfg.save_debug_mask:
+            with time_scope(timing, "evt.build_mask_preview"):
+                mask_preview = build_mask_preview(rep["frame"], rep["analysis"])
+            with time_scope(timing, "evt.imwrite_debug_png"):
+                cv2.imwrite(str(debug_mask_path), mask_preview)
+                mask_written = True
 
         with time_scope(timing, "evt.metrics_world_manifest"):
             roi_x0 = int(rep["analysis"]["roi_x0"])
             roi_x1 = int(rep["analysis"]["roi_x1"])
-            y_weighted_exg = finite_or_none(metrics["y_weighted_exg"])
-            y_ridge_mean = finite_or_none(rep["analysis"].get("y_ridge_mean"))
-            y_mask_median = finite_or_none(rep["analysis"].get("y_mask_median"))
+            roi_y0 = int(rep["analysis"]["roi_y0"])
+            roi_y1 = int(rep["analysis"]["roi_y1"])
+            y_wr_roi = metrics["y_weighted_exg"]
+            y_weighted_exg = (
+                finite_or_none(float(roi_y0) + float(y_wr_roi)) if np.isfinite(y_wr_roi) else None
+            )
+            ym = rep["analysis"].get("y_mask_median")
+            y_mask_median = finite_or_none(float(roi_y0) + float(ym)) if np.isfinite(ym) else None
             k = finite_or_none(rep["analysis"]["geom"].get("k"))
             b = finite_or_none(rep["analysis"]["geom"].get("b"))
             bbox = rep["analysis"]["bbox"]
-            bbox_x0 = finite_or_none(bbox[0])
-            bbox_y0 = finite_or_none(bbox[1])
-            bbox_x1 = finite_or_none(bbox[2])
-            bbox_y1 = finite_or_none(bbox[3])
+            bbox_x0 = finite_or_none(bbox[0] + roi_x0) if np.isfinite(bbox[0]) else None
+            bbox_y0 = finite_or_none(bbox[1] + roi_y0) if np.isfinite(bbox[1]) else None
+            bbox_x1 = finite_or_none(bbox[2] + roi_x0) if np.isfinite(bbox[2]) else None
+            bbox_y1 = finite_or_none(bbox[3] + roi_y0) if np.isfinite(bbox[3]) else None
 
             metrics["label"] = debug_name_base
-            metrics["raw_frame_path"] = str(raw_frame_path).replace("\\", "/")
-            metrics["debug_frame_path"] = str(debug_frame_path).replace("\\", "/")
-            metrics["debug_mask_path"] = str(debug_mask_path).replace("\\", "/")
+            metrics["raw_frame_path"] = str(raw_frame_path).replace("\\", "/") if save_png_pair else ""
+            metrics["debug_frame_path"] = str(debug_frame_path).replace("\\", "/") if save_png_pair else ""
+            metrics["debug_mask_path"] = str(debug_mask_path).replace("\\", "/") if mask_written else ""
             metrics["roi_x0"] = roi_x0
             metrics["roi_x1"] = roi_x1
+            metrics["roi_y0"] = roi_y0
+            metrics["roi_y1"] = roi_y1
             metrics["y_weighted_exg"] = y_weighted_exg
-            metrics["y_ridge_mean"] = y_ridge_mean
+            metrics["y_ridge_mean"] = None
             metrics["y_mask_median"] = y_mask_median
             metrics["y_gauss_subpixel"] = None
             metrics["line_k"] = k
@@ -1203,11 +1677,11 @@ def process_video(
             line_center_x = None
             line_center_y = None
             if k is not None and b is not None:
-                b_full = float(b) - float(k) * float(roi_x0)
                 x_center = 0.5 * (float(roi_x0) + float(roi_x1))
-                y_center = float(k) * x_center + b_full
+                x_roi = x_center - float(roi_x0)
+                y_roi = float(k) * x_roi + float(b)
                 line_center_x = finite_or_none(x_center)
-                line_center_y = finite_or_none(y_center)
+                line_center_y = finite_or_none(float(roi_y0) + y_roi)
             metrics["line_center_x"] = line_center_x
             metrics["line_center_y"] = line_center_y
 
@@ -1230,9 +1704,7 @@ def process_video(
             metrics["y_weighted_exg_floor_mm"] = finite_or_none(
                 real_floor_height_mm(floor_height_coeffs, xc_roi, y_weighted_exg, h_i2w)
             )
-            metrics["y_ridge_mean_floor_mm"] = finite_or_none(
-                real_floor_height_mm(floor_height_coeffs, xc_roi, y_ridge_mean, h_i2w)
-            )
+            metrics["y_ridge_mean_floor_mm"] = None
             metrics["y_mask_median_floor_mm"] = finite_or_none(
                 real_floor_height_mm(floor_height_coeffs, xc_roi, y_mask_median, h_i2w)
             )
@@ -1247,10 +1719,11 @@ def process_video(
             metrics["bbox_y1"] = bbox_y1
             event_metrics_rows.append(metrics)
 
+            png_note = "PNG сохранены (raw/debug/mask)" if save_png_pair else "PNG не писались (saveDebugPng*)"
             pipeline_log(
                 f"[{video_path.name}] событие ev{event_idx} ({debug_name_base}): status={status} "
                 f"frames {metrics['start_frame']}..{metrics['end_frame']}, plateau={plateau_reason}, "
-                f"measure_frames={len(source_frames)}, stable={len(good_frames)} → файлы raw/debug/mask записаны"
+                f"measure_frames={len(source_frames)}, stable={len(good_frames)} → {png_note}"
             )
             pipeline_event(
                 {
@@ -1278,8 +1751,10 @@ def process_video(
                     "debugMaskPath": metrics["debug_mask_path"],
                     "roiX0": roi_x0,
                     "roiX1": roi_x1,
+                    "roiY0": roi_y0,
+                    "roiY1": roi_y1,
                     "yWeightedExg": y_weighted_exg,
-                    "yRidgeMean": y_ridge_mean,
+                    "yRidgeMean": metrics["y_ridge_mean"],
                     "yMaskMedian": y_mask_median,
                     "yGaussSubpixel": metrics["y_gauss_subpixel"],
                     "yWeightedExgFloorMm": metrics["y_weighted_exg_floor_mm"],
@@ -1318,8 +1793,21 @@ def process_video(
 
     pipeline_log(
         f"[{video_path.name}] основной проход: FRAME_STRIDE={FRAME_STRIDE}, "
-        f"MAX_GAP_FRAMES={MAX_GAP_FRAMES}, fps={fps}"
+        f"max_gap_frames={_cfg.max_gap_frames}, fps={float(fps):.3f}"
     )
+
+    fw = int(w_hint) if w_hint else 1920
+    fh = int(h_hint) if h_hint else 1080
+    debug_vw = None
+    if _cfg.save_debug_video:
+        debug_mp4 = DEBUG_DIR / f"{video_path.stem}_debug_scan.mp4"
+        fourcc_v = cv2.VideoWriter_fourcc(*"mp4v")
+        debug_vw = cv2.VideoWriter(str(debug_mp4), fourcc_v, fps, (fw, fh))
+        if not debug_vw.isOpened():
+            pipeline_log(f"[{video_path.name}] не удалось открыть VideoWriter для отладочного видео")
+            debug_vw = None
+        else:
+            pipeline_log(f"[{video_path.name}] отладочное видео: {debug_mp4.name}")
 
     while True:
         with time_scope(timing, "pv.cap_read_main_loop"):
@@ -1339,7 +1827,13 @@ def process_video(
             )
 
         analysis = analyze_frame(frame, timing=timing)
+        if _cfg.log_resid_std_per_frame:
+            _log_frame_resid_std(video_path.name, frame_idx, analysis)
         laser_detected = analysis["laser_detected"]
+
+        if debug_vw is not None:
+            ov = draw_debug_overlay(frame, analysis, frame_idx, "scan", "—")
+            debug_vw.write(ov)
 
         if laser_detected:
             if not laser_on:
@@ -1360,7 +1854,7 @@ def process_video(
         else:
             if laser_on:
                 gap_frames += 1
-                if gap_frames <= MAX_GAP_FRAMES:
+                if gap_frames <= _cfg.max_gap_frames:
                     continue
                 laser_on = False
                 pipeline_log(
@@ -1396,6 +1890,9 @@ def process_video(
         timing_stats.merge(timing)
     log_timing_summary(timing, f"видео: {video_path.name}", video_file=video_path.name)
 
+    if debug_vw is not None:
+        debug_vw.release()
+
     cap.release()
 
 
@@ -1409,6 +1906,7 @@ def main():
 
 def _main_inner():
     payload = read_stdin_payload()
+    apply_config_from_payload(payload)
     marker_size_mm = float(payload.get("markerSizeMm", DEFAULT_MARKER_SIZE_MM))
     gap_mm = float(payload.get("gapMm", DEFAULT_GAP_MM))
     aruco_dict_name = str(payload.get("arucoDictName", DEFAULT_ARUCO_DICT_NAME))
@@ -1420,10 +1918,20 @@ def _main_inner():
         payload.get("maxMeanAbsErrorCenterDistanceMm", DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM)
     )
 
+    _resid_log_mode = (
+        "off"
+        if not _cfg.log_resid_std_per_frame
+        else ("verbose" if _cfg.log_resid_std_verbose else "compact")
+    )
     pipeline_log(
         f"параметры: marker_mm={marker_size_mm} gap_mm={gap_mm} dict={aruco_dict_name} "
         f"expected_markers={expected_markers} initial_cal_frames={initial_calibration_frame_count} "
-        f"max_mae_mm={max_mean_abs_error_center_distance_mm}"
+        f"max_mae_mm={max_mean_abs_error_center_distance_mm} | "
+        f"ROI width%={_cfg.center_roi_frac * 100:.1f} Y%=[{_cfg.roi_y_start_frac * 100:.1f},{_cfg.roi_y_end_frac * 100:.1f}] "
+        f"minG={_cfg.min_g} exg={_cfg.exg_threshold} minMaskPx={_cfg.min_mask_pixels} "
+        f"event: gap={_cfg.max_gap_frames} minEv={_cfg.min_event_frames} minGood={_cfg.min_good_frames} "
+        f"save png ok/bad/mask/video={_cfg.save_debug_png_ok}/{_cfg.save_debug_png_bad}/{_cfg.save_debug_mask}/{_cfg.save_debug_video} | "
+        f"resid_std_log={_resid_log_mode} float_dec={_cfg.log_pipeline_float_decimals}"
     )
     pipeline_event(
         {
@@ -1436,6 +1944,22 @@ def _main_inner():
             "maxMeanAbsErrorCenterDistanceMm": max_mean_abs_error_center_distance_mm,
             "payload_inputs": payload.get("inputs"),
             "outDir": payload.get("outDir"),
+            "roiCenterWidthPercent": round(_cfg.center_roi_frac * 100.0, 4),
+            "roiYStartPercent": round(_cfg.roi_y_start_frac * 100.0, 4),
+            "roiYEndPercent": round(_cfg.roi_y_end_frac * 100.0, 4),
+            "minG": _cfg.min_g,
+            "exgThreshold": _cfg.exg_threshold,
+            "minMaskPixels": _cfg.min_mask_pixels,
+            "maxGapFrames": _cfg.max_gap_frames,
+            "minEventFrames": _cfg.min_event_frames,
+            "minGoodFrames": _cfg.min_good_frames,
+            "saveDebugPngOk": _cfg.save_debug_png_ok,
+            "saveDebugPngBad": _cfg.save_debug_png_bad,
+            "saveDebugMask": _cfg.save_debug_mask,
+            "saveDebugVideo": _cfg.save_debug_video,
+            "logResidStdPerFrame": _cfg.log_resid_std_per_frame,
+            "logResidStdVerbose": _cfg.log_resid_std_verbose,
+            "logPipelineFloatDecimals": _cfg.log_pipeline_float_decimals,
         }
     )
 
@@ -1489,6 +2013,8 @@ def _main_inner():
         "debug_mask_path",
         "roi_x0",
         "roi_x1",
+        "roi_y0",
+        "roi_y1",
         "y_mask_median",
         "line_k",
         "line_b",

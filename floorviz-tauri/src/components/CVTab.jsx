@@ -251,6 +251,28 @@ export function CVTab() {
   const [selected, setSelected] = useState(() => new Set());
   const [bulkActive, setBulkActive] = useState(false);
   const [analyzeBusy, setAnalyzeBusy] = useState(false);
+  /** Параметры `cv_analyze_selected.py` (camelCase как в Rust / stdin JSON). */
+  const [analyzeSettings, setAnalyzeSettings] = useState(() => ({
+    roiCenterWidthPercent: 40,
+    roiYStartPercent: 0,
+    roiYEndPercent: 100,
+    minG: 60,
+    exgThreshold: 60,
+    minMaskPixels: 120,
+    maxGapFrames: 1,
+    minEventFrames: 2,
+    minGoodFrames: 3,
+    saveDebugPngOk: true,
+    saveDebugPngBad: true,
+    saveDebugMask: true,
+    saveDebugVideo: false,
+    markerSizeMm: 30,
+    gapMm: 60,
+    arucoDictName: "DICT_4X4_50",
+    expectedMarkers: 4,
+    initialCalibrationFrameCount: 20,
+    maxMeanAbsErrorCenterDistanceMm: 0.01,
+  }));
   const [frames, setFrames] = useState([]);
   const [activeFrameIdx, setActiveFrameIdx] = useState(0);
   const [previewSrc, setPreviewSrc] = useState("");
@@ -412,15 +434,23 @@ export function CVTab() {
 
     const roiX0 = Number(activeFrame?.roiX0);
     const roiX1 = Number(activeFrame?.roiX1);
-    const hasRoi = Number.isFinite(roiX0) && Number.isFinite(roiX1) && roiX1 > roiX0;
+    const roiY0 = Number(activeFrame?.roiY0 ?? 0);
+    const roiY1 = Number(activeFrame?.roiY1 != null ? activeFrame?.roiY1 : H);
+    const hasRoi =
+      Number.isFinite(roiX0) &&
+      Number.isFinite(roiX1) &&
+      roiX1 > roiX0 &&
+      Number.isFinite(roiY0) &&
+      Number.isFinite(roiY1) &&
+      roiY1 > roiY0;
     const roiW = hasRoi ? roiX1 - roiX0 : 0;
+    const roiH = hasRoi ? roiY1 - roiY0 : 0;
 
     const bboxX0 = Number(activeFrame?.bboxX0);
     const bboxY0 = Number(activeFrame?.bboxY0);
     const bboxX1 = Number(activeFrame?.bboxX1);
     const bboxY1 = Number(activeFrame?.bboxY1);
-    const hasBbox =
-      hasRoi && [bboxX0, bboxY0, bboxX1, bboxY1].every((v) => Number.isFinite(v)) && bboxX1 >= bboxX0 && bboxY1 >= bboxY0;
+    const hasBbox = [bboxX0, bboxY0, bboxX1, bboxY1].every((v) => Number.isFinite(v)) && bboxX1 >= bboxX0 && bboxY1 >= bboxY0;
 
     const k = Number(activeFrame?.lineK);
     const b = Number(activeFrame?.lineB);
@@ -438,9 +468,9 @@ export function CVTab() {
     const hasYGauss = hasRoi && Number.isFinite(yGauss) && roiW > 0;
 
     const lineX0 = roiX0;
-    const lineX1 = roiX1 - 1;
-    const lineY0 = hasLine ? k * 0 + b : 0;
-    const lineY1 = hasLine ? k * (roiW - 1) + b : 0;
+    const lineX1 = roiX0 + roiW - 1;
+    const lineY0 = hasLine ? roiY0 + (k * 0 + b) : 0;
+    const lineY1 = hasLine ? roiY0 + (k * (roiW - 1) + b) : 0;
 
     const yCx = hasY ? roiX0 + roiW / 2 : 0;
     const yCy = hasY ? y : 0;
@@ -464,11 +494,11 @@ export function CVTab() {
     return (
       <svg className="cvPreviewSvg" viewBox={`0 0 ${W} ${H}`} width={W} height={H} aria-hidden="true">
         {svgLayers.roi && hasRoi && (
-          <rect x={roiX0} y={0} width={roiW} height={H} fill="none" stroke="rgba(37,99,235,0.95)" strokeWidth="2" />
+          <rect x={roiX0} y={roiY0} width={roiW} height={roiH} fill="none" stroke="rgba(37,99,235,0.95)" strokeWidth="2" />
         )}
         {svgLayers.bbox && hasBbox && (
           <rect
-            x={roiX0 + bboxX0}
+            x={bboxX0}
             y={bboxY0}
             width={Math.max(0, bboxX1 - bboxX0)}
             height={Math.max(0, bboxY1 - bboxY0)}
@@ -805,7 +835,25 @@ export function CVTab() {
     imageCacheRef.current = new Map();
     setThumbVersion((v) => v + 1);
     try {
-      const result = await invoke("analyze_cv_videos", { selectedPaths });
+      const request = {
+        selectedPaths,
+        ...analyzeSettings,
+      };
+      // #region agent log
+      fetch("http://127.0.0.1:7346/ingest/926a1857-e5cf-4343-9110-b01eb0de4a36", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "8b3eec" },
+        body: JSON.stringify({
+          sessionId: "8b3eec",
+          hypothesisId: "H1",
+          location: "CVTab.jsx:handleAnalyze",
+          message: "invoke analyze_cv_videos payload shape",
+          data: { hasRequestWrapper: true, keys: Object.keys(request) },
+          timestamp: Date.now(),
+        }),
+      }).catch(() => {});
+      // #endregion
+      const result = await invoke("analyze_cv_videos", { request });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
       setFrames(normalized);
       const outDir = result?.outDir ?? result?.out_dir ?? "";
@@ -828,16 +876,21 @@ export function CVTab() {
     } finally {
       setAnalyzeBusy(false);
     }
-  }, [selected]);
+  }, [selected, analyzeSettings]);
 
   const arucoParamsBase = useMemo(
     () => ({
-      markerSizeMm: 30,
-      gapMm: 60,
-      expectedMarkers: 4,
-      arucoDictName: "DICT_4X4_50",
+      markerSizeMm: analyzeSettings.markerSizeMm,
+      gapMm: analyzeSettings.gapMm,
+      expectedMarkers: analyzeSettings.expectedMarkers,
+      arucoDictName: analyzeSettings.arucoDictName,
     }),
-    []
+    [
+      analyzeSettings.markerSizeMm,
+      analyzeSettings.gapMm,
+      analyzeSettings.expectedMarkers,
+      analyzeSettings.arucoDictName,
+    ]
   );
 
   /** Только текущий кадр во вьювере (raw); после успеха — SVG ArUco и режим Raw. */
@@ -1160,6 +1213,239 @@ export function CVTab() {
             {selectedCount ? ` • выделено: ${selectedCount}` : ""}
             {selectedCount ? ` • ${bulkLabel}` : ""}
           </div>
+          <details className="cvAnalyzeSettings">
+            <summary className="cvAnalyzeSettingsSummary">Параметры анализа (ROI, пороги, события, отладка)</summary>
+            <div className="cvAnalyzeSettingsGrid">
+              <label className="cvField">
+                <span>Ширина ROI по центру, % ширины кадра</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={100}
+                  step={1}
+                  value={analyzeSettings.roiCenterWidthPercent}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, roiCenterWidthPercent: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Верх границы по Y, % (0 = верх кадра)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={analyzeSettings.roiYStartPercent}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, roiYStartPercent: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Низ границы по Y, % (100 = низ кадра)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={analyzeSettings.roiYEndPercent}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, roiYEndPercent: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>MIN_G (мин. зелёный)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={255}
+                  value={analyzeSettings.minG}
+                  onChange={(e) => setAnalyzeSettings((p) => ({ ...p, minG: Number(e.target.value) }))}
+                />
+              </label>
+              <label className="cvField">
+                <span>Порог ExG</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  value={analyzeSettings.exgThreshold}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, exgThreshold: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Мин. пикселей маски</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1000000}
+                  value={analyzeSettings.minMaskPixels}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, minMaskPixels: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>MAX_GAP_FRAMES</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  value={analyzeSettings.maxGapFrames}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, maxGapFrames: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>MIN_EVENT_FRAMES</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={analyzeSettings.minEventFrames}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, minEventFrames: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>MIN_GOOD_FRAMES</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={analyzeSettings.minGoodFrames}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, minGoodFrames: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvToggle">
+                <input
+                  type="checkbox"
+                  checked={analyzeSettings.saveDebugPngOk}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, saveDebugPngOk: e.target.checked }))
+                  }
+                />
+                <span>Сохранять PNG при OK</span>
+              </label>
+              <label className="cvToggle">
+                <input
+                  type="checkbox"
+                  checked={analyzeSettings.saveDebugPngBad}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, saveDebugPngBad: e.target.checked }))
+                  }
+                />
+                <span>Сохранять PNG при BAD</span>
+              </label>
+              <label className="cvToggle">
+                <input
+                  type="checkbox"
+                  checked={analyzeSettings.saveDebugMask}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, saveDebugMask: e.target.checked }))
+                  }
+                />
+                <span>Сохранять MASK</span>
+              </label>
+              <label className="cvToggle">
+                <input
+                  type="checkbox"
+                  checked={analyzeSettings.saveDebugVideo}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, saveDebugVideo: e.target.checked }))
+                  }
+                />
+                <span>Отладочное видео (overlay по кадрам)</span>
+              </label>
+              <label className="cvField">
+                <span>Маркер, мм (гомография)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  step={0.1}
+                  value={analyzeSettings.markerSizeMm}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, markerSizeMm: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Шаг сетки, мм</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  step={1}
+                  value={analyzeSettings.gapMm}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, gapMm: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Ожидается маркеров</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={analyzeSettings.expectedMarkers}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, expectedMarkers: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Кадров на калибровку</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={analyzeSettings.initialCalibrationFrameCount}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({
+                      ...p,
+                      initialCalibrationFrameCount: Number(e.target.value),
+                    }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Допуск MAE центров, мм</span>
+                <input
+                  type="number"
+                  min={0.0001}
+                  max={10}
+                  step={0.001}
+                  value={analyzeSettings.maxMeanAbsErrorCenterDistanceMm}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({
+                      ...p,
+                      maxMeanAbsErrorCenterDistanceMm: Number(e.target.value),
+                    }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>Словарь ArUco (DICT_4X4_50 …)</span>
+                <input
+                  type="text"
+                  value={analyzeSettings.arucoDictName}
+                  onChange={(e) =>
+                    setAnalyzeSettings((p) => ({ ...p, arucoDictName: e.target.value.trim() || "DICT_4X4_50" }))
+                  }
+                />
+              </label>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -1441,6 +1727,14 @@ export function CVTab() {
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">ROI x1</span>
                   <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiX1, 0)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">ROI y0</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiY0, 0)}</span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">ROI y1</span>
+                  <span className="cvFrameMetaVal">{formatMetric(activeFrame?.roiY1, 0)}</span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">H source</span>
