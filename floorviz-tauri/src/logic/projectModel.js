@@ -44,10 +44,14 @@ function getLevelingFillCost(surface) {
   return Number.isFinite(value) && value >= 0 ? value : 1;
 }
 
+const PROJECT_SCHEMA_VERSION = 1;
+const SUPPORTED_PROJECT_SCHEMA_VERSION = PROJECT_SCHEMA_VERSION;
+
 function makeProject(name = "Новый проект") {
   const now = new Date().toISOString();
   return {
     id: `prj-${Date.now()}`,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     version: 1,
     name,
     createdAt: now,
@@ -69,6 +73,28 @@ function makeProject(name = "Новый проект") {
     sources: [],
     points: [],
   };
+}
+
+function getProjectSchemaVersion(rawProject) {
+  if (!rawProject || typeof rawProject !== "object") return null;
+  return Number.isInteger(rawProject.schemaVersion) ? rawProject.schemaVersion : null;
+}
+
+function migrateProjectSchema(rawProject) {
+  if (!rawProject || typeof rawProject !== "object") {
+    throw new Error("Некорректный формат проекта.");
+  }
+  const schemaVersion = getProjectSchemaVersion(rawProject);
+  if (schemaVersion == null) {
+    return { ...rawProject, schemaVersion: PROJECT_SCHEMA_VERSION };
+  }
+  if (schemaVersion > SUPPORTED_PROJECT_SCHEMA_VERSION) {
+    throw new Error(`Неподдерживаемая версия схемы проекта: ${schemaVersion}`);
+  }
+  if (schemaVersion !== PROJECT_SCHEMA_VERSION) {
+    throw new Error(`Неподдерживаемая версия схемы проекта: ${schemaVersion}`);
+  }
+  return { ...rawProject };
 }
 
 function projectFromObject(raw) {
@@ -135,6 +161,12 @@ function projectFromObject(raw) {
   };
 }
 
+function normalizeProjectSchema(rawProject) {
+  const migrated = migrateProjectSchema(rawProject);
+  const normalized = projectFromObject(migrated);
+  return { ...normalized, schemaVersion: PROJECT_SCHEMA_VERSION };
+}
+
 function mergeMeasuredPoints(existingPoints, incomingPoints) {
   const merged = new Map();
   for (const p of existingPoints) {
@@ -189,7 +221,12 @@ export {
   getLevelingToleranceMm,
   getLevelingCutCost,
   getLevelingFillCost,
+  PROJECT_SCHEMA_VERSION,
+  SUPPORTED_PROJECT_SCHEMA_VERSION,
   makeProject,
+  getProjectSchemaVersion,
+  migrateProjectSchema,
+  normalizeProjectSchema,
   projectFromObject,
   mergeMeasuredPoints,
   getAxisStep,

@@ -8,7 +8,7 @@
 import { useState, useMemo, useEffect, useCallback } from "react";
 import {
   makeProject,
-  projectFromObject,
+  normalizeProjectSchema,
   buildGridFromProject,
   mergeMeasuredPoints,
   transformGridPoints,
@@ -35,15 +35,22 @@ export function useProject() {
       const raw = localStorage.getItem(PROJECT_SNAPSHOT_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw);
-      setProject(projectFromObject(parsed));
-    } catch {
-      // ignore broken local snapshot
+      setProject(normalizeProjectSchema(parsed));
+    } catch (e) {
+      setError(`Не удалось загрузить проект: ${String(e?.message ?? e)}`);
     }
   }, []);
 
   useEffect(() => {
+    let normalized;
     try {
-      localStorage.setItem(PROJECT_SNAPSHOT_KEY, JSON.stringify(project));
+      normalized = normalizeProjectSchema(project);
+    } catch (e) {
+      setError(`Не удалось сохранить проект: ${String(e?.message ?? e)}`);
+      return;
+    }
+    try {
+      localStorage.setItem(PROJECT_SNAPSHOT_KEY, JSON.stringify(normalized));
     } catch {
       // ignore storage quota issues
     }
@@ -100,7 +107,7 @@ export function useProject() {
 
   const handleSaveProject = useCallback(() => {
     setProject((prev) => {
-      const payload = { ...prev, updatedAt: new Date().toISOString() };
+      const payload = normalizeProjectSchema({ ...prev, updatedAt: new Date().toISOString() });
       const store = readProjectStore();
       store[payload.id] = payload;
       localStorage.setItem(PROJECT_STORE_KEY, JSON.stringify(store));
@@ -122,7 +129,7 @@ export function useProject() {
       try {
         const openText = await file.text();
         const raw = JSON.parse(openText);
-        const opened = projectFromObject(raw);
+        const opened = normalizeProjectSchema(raw);
         setProject(opened);
         setSavedProjectId(opened.id);
         if (setWorkspaceTab) setWorkspaceTab("data");
@@ -140,9 +147,14 @@ export function useProject() {
       const store = readProjectStore();
       const raw = store[savedProjectIdVal];
       if (!raw) return;
-      setProject(projectFromObject(raw));
-      if (setWorkspaceTab) setWorkspaceTab("data");
-      if (setHover) setHover(null);
+      try {
+        const opened = normalizeProjectSchema(raw);
+        setProject(opened);
+        if (setWorkspaceTab) setWorkspaceTab("data");
+        if (setHover) setHover(null);
+      } catch (e) {
+        setError(`Не удалось загрузить проект: ${String(e?.message ?? e)}`);
+      }
     },
     [readProjectStore]
   );
@@ -154,9 +166,14 @@ export function useProject() {
       const store = readProjectStore();
       const raw = store[id];
       if (!raw) return;
-      setProject(projectFromObject(raw));
-      if (setWorkspaceTab) setWorkspaceTab("data");
-      if (setHover) setHover(null);
+      try {
+        const opened = normalizeProjectSchema(raw);
+        setProject(opened);
+        if (setWorkspaceTab) setWorkspaceTab("data");
+        if (setHover) setHover(null);
+      } catch (e) {
+        setError(`Не удалось загрузить проект: ${String(e?.message ?? e)}`);
+      }
     },
     [readProjectStore]
   );
