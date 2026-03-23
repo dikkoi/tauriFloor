@@ -214,9 +214,9 @@ function formatManualCenterWithMm(manual, H, homographyOk, floorPlane) {
 function formatLineCenterWithMm(activeFrame, H, homographyOk) {
   const lx = Number(activeFrame?.lineCenterX);
   const ly = Number(activeFrame?.lineCenterY);
-  const xmm = activeFrame?.lineCenterXMm ?? activeFrame?.line_center_x_mm;
-  const ymm = activeFrame?.lineCenterYMm ?? activeFrame?.line_center_y_mm;
-  const floorMm = activeFrame?.lineCenterFloorMm ?? activeFrame?.line_center_floor_mm;
+  const xmm = activeFrame?.lineCenterXMm;
+  const ymm = activeFrame?.lineCenterYMm;
+  const floorMm = activeFrame?.lineCenterFloorMm;
   if (!Number.isFinite(lx) || !Number.isFinite(ly)) return "—";
   const base = `y=${formatMetric(ly, 1)} x=${formatMetric(lx, 1)}`;
   let out = base;
@@ -240,7 +240,7 @@ function formatLineCenterWithMm(activeFrame, H, homographyOk) {
 
 function getFrameVideoFile(frame) {
   if (!frame || typeof frame !== "object") return "";
-  const v = frame.videoFile ?? frame.video_file;
+  const v = frame.videoFile;
   return typeof v === "string" && v.length ? v : "";
 }
 
@@ -384,12 +384,12 @@ export function CVTab() {
   const manualCenter = manualCenters?.[activeFrameKey] ?? null;
   const arucoResult = arucoResultByFrame?.[activeFrameKey] ?? null;
 
-  const homographyH = activeFrame?.homographyImageToWorld ?? activeFrame?.homography_image_to_world;
-  const homographyOk = activeFrame?.homographyOk === true || activeFrame?.homography_ok === true;
+  const homographyH = activeFrame?.homographyImageToWorld;
+  const homographyOk = activeFrame?.homographyOk === true;
   const floorPlane = {
-    a: activeFrame?.floorHeightA ?? activeFrame?.floor_height_a,
-    b: activeFrame?.floorHeightB ?? activeFrame?.floor_height_b,
-    c: activeFrame?.floorHeightC ?? activeFrame?.floor_height_c,
+    a: activeFrame?.floorHeightA,
+    b: activeFrame?.floorHeightB,
+    c: activeFrame?.floorHeightC,
   };
 
   const getImageCoordsFromPointer = useCallback(
@@ -843,7 +843,7 @@ export function CVTab() {
       const result = await invoke("analyze_cv_videos", { request });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
       setFrames(normalized);
-      const outDir = result?.outDir ?? result?.out_dir ?? "";
+      const outDir = result?.outDir ?? "";
       setLastAnalyzeVideoPaths(selectedPaths);
       setLastAnalyzeOutDir(typeof outDir === "string" ? outDir : "");
       setArucoVideoSampleResult(null);
@@ -1732,15 +1732,14 @@ export function CVTab() {
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">H source</span>
                   <span className="cvFrameMetaVal">
-                    {homographyOk ? (activeFrame?.hSource || activeFrame?.h_source || "centers") : "—"}
+                    {homographyOk ? (activeFrame?.hSource || "centers") : "—"}
                   </span>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">mean error</span>
                   <span className="cvFrameMetaVal">
-                    {homographyOk &&
-                    (activeFrame?.calibrationMaeMm != null || activeFrame?.calibration_mae_mm != null)
-                      ? formatMeanErrorMm(activeFrame?.calibrationMaeMm ?? activeFrame?.calibration_mae_mm)
+                    {homographyOk && activeFrame?.calibrationMaeMm != null
+                      ? formatMeanErrorMm(activeFrame?.calibrationMaeMm)
                       : "—"}
                   </span>
                 </div>
@@ -1759,7 +1758,7 @@ export function CVTab() {
                       activeFrame?.roiX1,
                       homographyH,
                       homographyOk,
-                      activeFrame?.yWeightedExgFloorMm ?? activeFrame?.y_weighted_exg_floor_mm
+                      activeFrame?.yWeightedExgFloorMm
                     )}
                   </span>
                 </div>
@@ -1772,7 +1771,7 @@ export function CVTab() {
                       activeFrame?.roiX1,
                       homographyH,
                       homographyOk,
-                      activeFrame?.yRidgeMeanFloorMm ?? activeFrame?.y_ridge_mean_floor_mm
+                      activeFrame?.yRidgeMeanFloorMm
                     )}
                   </span>
                 </div>
@@ -1785,7 +1784,7 @@ export function CVTab() {
                       activeFrame?.roiX1,
                       homographyH,
                       homographyOk,
-                      activeFrame?.yMaskMedianFloorMm ?? activeFrame?.y_mask_median_floor_mm
+                      activeFrame?.yMaskMedianFloorMm
                     )}
                   </span>
                 </div>
@@ -1798,7 +1797,7 @@ export function CVTab() {
                       activeFrame?.roiX1,
                       homographyH,
                       homographyOk,
-                      activeFrame?.yGaussSubpixelFloorMm ?? activeFrame?.y_gauss_subpixel_floor_mm
+                      activeFrame?.yGaussSubpixelFloorMm
                     )}
                   </span>
                 </div>

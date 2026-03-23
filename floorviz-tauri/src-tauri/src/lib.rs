@@ -468,9 +468,89 @@ fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String
     Err(format!("Не удалось запустить Python solver. {}", errors.join(" | ")))
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+struct CvAnalyzeFrameRaw {
+    #[serde(default, alias = "rawFramePath")]
+    raw_frame_path: String,
+    #[serde(default, alias = "debugFramePath")]
+    debug_frame_path: String,
+    #[serde(default, alias = "debugMaskPath")]
+    debug_mask_path: String,
+    label: String,
+    /// Имя исходного видеофайла (для группировки кадров при bulk-анализе).
+    #[serde(default, alias = "videoFile")]
+    video_file: Option<String>,
+    #[serde(default, alias = "roiX0")]
+    roi_x0: Option<i64>,
+    #[serde(default, alias = "roiX1")]
+    roi_x1: Option<i64>,
+    #[serde(default, alias = "roiY0")]
+    roi_y0: Option<i64>,
+    #[serde(default, alias = "roiY1")]
+    roi_y1: Option<i64>,
+    #[serde(default, alias = "yWeightedExg")]
+    y_weighted_exg: Option<f64>,
+    #[serde(default, alias = "yRidgeMean")]
+    y_ridge_mean: Option<f64>,
+    #[serde(default, alias = "yMaskMedian")]
+    y_mask_median: Option<f64>,
+    #[serde(default, alias = "yGaussSubpixel")]
+    y_gauss_subpixel: Option<f64>,
+    #[serde(default, alias = "lineK")]
+    line_k: Option<f64>,
+    #[serde(default, alias = "lineB")]
+    line_b: Option<f64>,
+    #[serde(default, alias = "lineCenterX")]
+    line_center_x: Option<f64>,
+    #[serde(default, alias = "lineCenterY")]
+    line_center_y: Option<f64>,
+    #[serde(default, alias = "lineCenterXMm")]
+    line_center_x_mm: Option<f64>,
+    #[serde(default, alias = "lineCenterYMm")]
+    line_center_y_mm: Option<f64>,
+    #[serde(default, alias = "floorHeightA")]
+    floor_height_a: Option<f64>,
+    #[serde(default, alias = "floorHeightB")]
+    floor_height_b: Option<f64>,
+    #[serde(default, alias = "floorHeightC")]
+    floor_height_c: Option<f64>,
+    #[serde(default, alias = "yWeightedExgFloorMm")]
+    y_weighted_exg_floor_mm: Option<f64>,
+    #[serde(default, alias = "yRidgeMeanFloorMm")]
+    y_ridge_mean_floor_mm: Option<f64>,
+    #[serde(default, alias = "yMaskMedianFloorMm")]
+    y_mask_median_floor_mm: Option<f64>,
+    #[serde(default, alias = "yGaussSubpixelFloorMm")]
+    y_gauss_subpixel_floor_mm: Option<f64>,
+    #[serde(default, alias = "lineCenterFloorMm")]
+    line_center_floor_mm: Option<f64>,
+    #[serde(default, alias = "homographyOk")]
+    homography_ok: Option<bool>,
+    #[serde(default, alias = "calibrationFrameIdx")]
+    calibration_frame_idx: Option<i64>,
+    #[serde(default, alias = "calibrationMaeMm")]
+    calibration_mae_mm: Option<f64>,
+    #[serde(default, alias = "calibrationMethod")]
+    calibration_method: Option<String>,
+    #[serde(default, alias = "calibrationFailureReason")]
+    calibration_failure_reason: Option<String>,
+    #[serde(default, alias = "homographyImageToWorld")]
+    homography_image_to_world: Option<Vec<Vec<f64>>>,
+    #[serde(default, alias = "hSource")]
+    h_source: Option<String>,
+    #[serde(default, alias = "bboxX0")]
+    bbox_x0: Option<f64>,
+    #[serde(default, alias = "bboxY0")]
+    bbox_y0: Option<f64>,
+    #[serde(default, alias = "bboxX1")]
+    bbox_x1: Option<f64>,
+    #[serde(default, alias = "bboxY1")]
+    bbox_y1: Option<f64>,
+}
+
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CvAnalyzeFrame {
+struct CvAnalyzeFrameDto {
     #[serde(default)]
     raw_frame_path: String,
     #[serde(default)]
@@ -492,7 +572,11 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     y_weighted_exg: Option<f64>,
     #[serde(default)]
+    y_ridge_mean: Option<f64>,
+    #[serde(default)]
     y_mask_median: Option<f64>,
+    #[serde(default)]
+    y_gauss_subpixel: Option<f64>,
     #[serde(default)]
     line_k: Option<f64>,
     #[serde(default)]
@@ -514,7 +598,11 @@ struct CvAnalyzeFrame {
     #[serde(default)]
     y_weighted_exg_floor_mm: Option<f64>,
     #[serde(default)]
+    y_ridge_mean_floor_mm: Option<f64>,
+    #[serde(default)]
     y_mask_median_floor_mm: Option<f64>,
+    #[serde(default)]
+    y_gauss_subpixel_floor_mm: Option<f64>,
     #[serde(default)]
     line_center_floor_mm: Option<f64>,
     #[serde(default)]
@@ -541,18 +629,63 @@ struct CvAnalyzeFrame {
     bbox_y1: Option<f64>,
 }
 
+impl From<CvAnalyzeFrameRaw> for CvAnalyzeFrameDto {
+    fn from(raw: CvAnalyzeFrameRaw) -> Self {
+        Self {
+            raw_frame_path: raw.raw_frame_path,
+            debug_frame_path: raw.debug_frame_path,
+            debug_mask_path: raw.debug_mask_path,
+            label: raw.label,
+            video_file: raw.video_file,
+            roi_x0: raw.roi_x0,
+            roi_x1: raw.roi_x1,
+            roi_y0: raw.roi_y0,
+            roi_y1: raw.roi_y1,
+            y_weighted_exg: raw.y_weighted_exg,
+            y_ridge_mean: raw.y_ridge_mean,
+            y_mask_median: raw.y_mask_median,
+            y_gauss_subpixel: raw.y_gauss_subpixel,
+            line_k: raw.line_k,
+            line_b: raw.line_b,
+            line_center_x: raw.line_center_x,
+            line_center_y: raw.line_center_y,
+            line_center_x_mm: raw.line_center_x_mm,
+            line_center_y_mm: raw.line_center_y_mm,
+            floor_height_a: raw.floor_height_a,
+            floor_height_b: raw.floor_height_b,
+            floor_height_c: raw.floor_height_c,
+            y_weighted_exg_floor_mm: raw.y_weighted_exg_floor_mm,
+            y_ridge_mean_floor_mm: raw.y_ridge_mean_floor_mm,
+            y_mask_median_floor_mm: raw.y_mask_median_floor_mm,
+            y_gauss_subpixel_floor_mm: raw.y_gauss_subpixel_floor_mm,
+            line_center_floor_mm: raw.line_center_floor_mm,
+            homography_ok: raw.homography_ok,
+            calibration_frame_idx: raw.calibration_frame_idx,
+            calibration_mae_mm: raw.calibration_mae_mm,
+            calibration_method: raw.calibration_method,
+            calibration_failure_reason: raw.calibration_failure_reason,
+            homography_image_to_world: raw.homography_image_to_world,
+            h_source: raw.h_source,
+            bbox_x0: raw.bbox_x0,
+            bbox_y0: raw.bbox_y0,
+            bbox_x1: raw.bbox_x1,
+            bbox_y1: raw.bbox_y1,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct CvAnalyzeManifest {
     #[serde(default)]
-    frames: Vec<CvAnalyzeFrame>,
+    frames: Vec<CvAnalyzeFrameRaw>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CvAnalyzeResult {
     run_id: String,
     out_dir: String,
-    frames: Vec<CvAnalyzeFrame>,
+    frames: Vec<CvAnalyzeFrameDto>,
 }
 
 fn resolve_cv_root_dir() -> Result<PathBuf, String> {
@@ -1084,7 +1217,7 @@ fn run_python_script_in_dir(script_path: &Path, payload: &str, work_dir: &Path) 
     Err(format!("Не удалось запустить Python solver. {}", errors.join(" | ")))
 }
 
-fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
+fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
     let manifest_path = out_dir.join("analysis_manifest.json");
     if manifest_path.is_file() {
         let raw =
@@ -1108,7 +1241,11 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             f.debug_frame_path = absolutize(&f.debug_frame_path);
             f.debug_mask_path = absolutize(&f.debug_mask_path);
         }
-        let frames: Vec<_> = frames.into_iter().filter(|f| !f.label.is_empty()).collect();
+        let frames: Vec<_> = frames
+            .into_iter()
+            .filter(|f| !f.label.is_empty())
+            .map(CvAnalyzeFrameDto::from)
+            .collect();
 
         if !frames.is_empty() {
             return Ok(frames);
@@ -1147,7 +1284,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
         let raw_path = frames_dir.join(raw_name);
         let mask_name = file_name.replace("_frame_debug.png", "_frame_mask.png");
         let mask_path = masks_dir.join(mask_name);
-        frames.push(CvAnalyzeFrame {
+        frames.push(CvAnalyzeFrameDto {
             raw_frame_path: if raw_path.is_file() {
                 raw_path.to_string_lossy().to_string()
             } else {
@@ -1162,7 +1299,9 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             roi_y0: None,
             roi_y1: None,
             y_weighted_exg: None,
+            y_ridge_mean: None,
             y_mask_median: None,
+            y_gauss_subpixel: None,
             line_k: None,
             line_b: None,
             line_center_x: None,
@@ -1173,7 +1312,9 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrame>, String> {
             floor_height_b: None,
             floor_height_c: None,
             y_weighted_exg_floor_mm: None,
+            y_ridge_mean_floor_mm: None,
             y_mask_median_floor_mm: None,
+            y_gauss_subpixel_floor_mm: None,
             line_center_floor_mm: None,
             homography_ok: None,
             calibration_frame_idx: None,
