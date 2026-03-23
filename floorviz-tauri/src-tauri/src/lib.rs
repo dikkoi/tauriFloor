@@ -90,6 +90,29 @@ struct PythonErrorPayload {
     error: String,
 }
 
+#[derive(Clone, Copy)]
+struct CalibrationProfile {
+    marker_size_mm: f64,
+    gap_mm: f64,
+    expected_markers: i32,
+    aruco_dict_name: &'static str,
+}
+
+impl CalibrationProfile {
+    const fn app_default() -> Self {
+        Self {
+            marker_size_mm: 30.0,
+            gap_mm: 60.0,
+            expected_markers: 4,
+            aruco_dict_name: "DICT_4X4_50",
+        }
+    }
+}
+
+fn default_calibration_profile() -> CalibrationProfile {
+    CalibrationProfile::app_default()
+}
+
 /// Параметры анализа видео из UI → JSON stdin для `cv_analyze_selected.py`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -121,13 +144,13 @@ struct CvAnalyzeVideosRequest {
     save_debug_mask: bool,
     #[serde(default)]
     save_debug_video: bool,
-    #[serde(default = "default_marker_mm")]
+    #[serde(default = "default_marker_size_mm")]
     marker_size_mm: f64,
-    #[serde(default = "default_gap_mm")]
+    #[serde(default = "default_calibration_gap_mm")]
     gap_mm: f64,
-    #[serde(default = "default_aruco_dict")]
+    #[serde(default = "default_aruco_dict_name")]
     aruco_dict_name: String,
-    #[serde(default = "default_expected_markers")]
+    #[serde(default = "default_calibration_expected_markers")]
     expected_markers: i32,
     #[serde(default = "default_initial_cal_frames")]
     initial_calibration_frame_count: i32,
@@ -162,17 +185,17 @@ fn default_min_good_frames() -> i32 {
 fn default_true() -> bool {
     true
 }
-fn default_marker_mm() -> f64 {
-    30.0
+fn default_marker_size_mm() -> f64 {
+    default_calibration_profile().marker_size_mm
 }
-fn default_gap_mm() -> f64 {
-    60.0
+fn default_calibration_gap_mm() -> f64 {
+    default_calibration_profile().gap_mm
 }
-fn default_aruco_dict() -> String {
-    "DICT_4X4_50".to_string()
+fn default_aruco_dict_name() -> String {
+    default_calibration_profile().aruco_dict_name.to_string()
 }
-fn default_expected_markers() -> i32 {
-    4
+fn default_calibration_expected_markers() -> i32 {
+    default_calibration_profile().expected_markers
 }
 fn default_initial_cal_frames() -> i32 {
     20
@@ -1436,12 +1459,16 @@ fn detect_aruco_on_frame(request: ArucoDetectRequest) -> Result<serde_json::Valu
         return Err("Запрещено читать файлы вне openCV/.".to_string());
     }
 
-    let marker_size_mm = request.marker_size_mm.unwrap_or(30.0);
-    let gap_mm = request.gap_mm.unwrap_or(60.0);
-    let expected_markers = request.expected_markers.unwrap_or(4).max(1);
+    let calibration = default_calibration_profile();
+    let marker_size_mm = request.marker_size_mm.unwrap_or(calibration.marker_size_mm);
+    let gap_mm = request.gap_mm.unwrap_or(calibration.gap_mm);
+    let expected_markers = request
+        .expected_markers
+        .unwrap_or(i64::from(calibration.expected_markers))
+        .max(1);
     let aruco_dict_name = request
         .aruco_dict_name
-        .unwrap_or_else(|| "DICT_4X4_50".to_string());
+        .unwrap_or_else(|| calibration.aruco_dict_name.to_string());
 
     let script_path = resolve_python_script("aruco_calibration.py")?;
     let payload = serde_json::to_string(&serde_json::json!({
@@ -1484,13 +1511,17 @@ fn detect_aruco_video_sampled(request: ArucoVideoSampleRequest) -> Result<serde_
         }
     }
 
-    let marker_size_mm = request.marker_size_mm.unwrap_or(30.0);
-    let gap_mm = request.gap_mm.unwrap_or(60.0);
-    let expected_markers = request.expected_markers.unwrap_or(4).max(1);
+    let calibration = default_calibration_profile();
+    let marker_size_mm = request.marker_size_mm.unwrap_or(calibration.marker_size_mm);
+    let gap_mm = request.gap_mm.unwrap_or(calibration.gap_mm);
+    let expected_markers = request
+        .expected_markers
+        .unwrap_or(i64::from(calibration.expected_markers))
+        .max(1);
     let aruco_dict_name = request
         .aruco_dict_name
         .clone()
-        .unwrap_or_else(|| "DICT_4X4_50".to_string());
+        .unwrap_or_else(|| calibration.aruco_dict_name.to_string());
     let frame_stride = request.frame_stride.unwrap_or(10).max(1);
 
     let script_path = resolve_python_script("aruco_calibration.py")?;

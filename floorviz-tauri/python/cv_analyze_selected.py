@@ -314,10 +314,11 @@ LINE_QUALITY_MIN_X_SPAN_PX = 90.0
 Y_CONSENSUS_SPAN = 3.5
 
 # Калибровка ArUco / гомография при анализе видео
-DEFAULT_MARKER_SIZE_MM = 30.0
-DEFAULT_GAP_MM = 60.0
-DEFAULT_ARUCO_DICT_NAME = "DICT_4X4_50"
-DEFAULT_EXPECTED_MARKERS = 4
+# Источник правды — Rust payload; эти значения только аварийный fallback.
+EMERGENCY_FALLBACK_MARKER_SIZE_MM = 30.0
+EMERGENCY_FALLBACK_GAP_MM = 60.0
+EMERGENCY_FALLBACK_ARUCO_DICT_NAME = "DICT_4X4_50"
+EMERGENCY_FALLBACK_EXPECTED_MARKERS = 4
 DEFAULT_INITIAL_CALIBRATION_FRAMES = 20
 DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM = 0.01
 
@@ -333,6 +334,30 @@ def read_stdin_payload():
         return json.loads(raw)
     except Exception:
         return {}
+
+
+def _payload_float(payload: dict, key: str, fallback: float) -> float:
+    """Reads required float from payload; uses fallback only as emergency guard."""
+    if key in payload:
+        return float(payload[key])
+    pipeline_log(f"[warn] отсутствует payload['{key}'], применён аварийный fallback={fallback}")
+    return float(fallback)
+
+
+def _payload_int(payload: dict, key: str, fallback: int) -> int:
+    """Reads required int from payload; uses fallback only as emergency guard."""
+    if key in payload:
+        return int(payload[key])
+    pipeline_log(f"[warn] отсутствует payload['{key}'], применён аварийный fallback={fallback}")
+    return int(fallback)
+
+
+def _payload_str(payload: dict, key: str, fallback: str) -> str:
+    """Reads required string from payload; uses fallback only as emergency guard."""
+    if key in payload:
+        return str(payload[key])
+    pipeline_log(f"[warn] отсутствует payload['{key}'], применён аварийный fallback={fallback}")
+    return str(fallback)
 
 
 def image_point_xy_to_world_mm(x: float, y: float, h_i2w: np.ndarray):
@@ -1435,10 +1460,10 @@ def process_video(
     manifest_frames,
     calibration_reports: list,
     *,
-    marker_size_mm: float = DEFAULT_MARKER_SIZE_MM,
-    gap_mm: float = DEFAULT_GAP_MM,
-    aruco_dict_name: str = DEFAULT_ARUCO_DICT_NAME,
-    expected_markers: int = DEFAULT_EXPECTED_MARKERS,
+    marker_size_mm: float = EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+    gap_mm: float = EMERGENCY_FALLBACK_GAP_MM,
+    aruco_dict_name: str = EMERGENCY_FALLBACK_ARUCO_DICT_NAME,
+    expected_markers: int = EMERGENCY_FALLBACK_EXPECTED_MARKERS,
     initial_calibration_frame_count: int = DEFAULT_INITIAL_CALIBRATION_FRAMES,
     max_mean_abs_error_center_distance_mm: float = DEFAULT_MAX_MEAN_ABS_ERROR_CENTER_DISTANCE_MM,
     floor_height_coeffs=None,
@@ -1950,10 +1975,10 @@ def main():
 def _main_inner():
     payload = read_stdin_payload()
     apply_config_from_payload(payload)
-    marker_size_mm = float(payload.get("markerSizeMm", DEFAULT_MARKER_SIZE_MM))
-    gap_mm = float(payload.get("gapMm", DEFAULT_GAP_MM))
-    aruco_dict_name = str(payload.get("arucoDictName", DEFAULT_ARUCO_DICT_NAME))
-    expected_markers = int(payload.get("expectedMarkers", DEFAULT_EXPECTED_MARKERS))
+    marker_size_mm = _payload_float(payload, "markerSizeMm", EMERGENCY_FALLBACK_MARKER_SIZE_MM)
+    gap_mm = _payload_float(payload, "gapMm", EMERGENCY_FALLBACK_GAP_MM)
+    aruco_dict_name = _payload_str(payload, "arucoDictName", EMERGENCY_FALLBACK_ARUCO_DICT_NAME)
+    expected_markers = _payload_int(payload, "expectedMarkers", EMERGENCY_FALLBACK_EXPECTED_MARKERS)
     initial_calibration_frame_count = int(
         payload.get("initialCalibrationFrameCount", DEFAULT_INITIAL_CALIBRATION_FRAMES)
     )

@@ -9,9 +9,10 @@ import cv2
 import numpy as np
 
 
-MARKER_SIZE_MM = 30.0
-GAP_MM = 60.0
-DEFAULT_ARUCO_DICT = "DICT_4X4_50"
+EMERGENCY_FALLBACK_MARKER_SIZE_MM = 30.0
+EMERGENCY_FALLBACK_GAP_MM = 60.0
+EMERGENCY_FALLBACK_ARUCO_DICT = "DICT_4X4_50"
+EMERGENCY_FALLBACK_EXPECTED_MARKERS = 4
 
 
 def _resolve_aruco_dictionary(dict_name: str) -> cv2.aruco.Dictionary:
@@ -26,6 +27,24 @@ def _resolve_aruco_dictionary(dict_name: str) -> cv2.aruco.Dictionary:
     if hasattr(cv2.aruco, "getPredefinedDictionary"):
         return cv2.aruco.getPredefinedDictionary(dict_id)
     return cv2.aruco.Dictionary_get(dict_id)
+
+
+def _payload_float(payload: dict, key: str, fallback: float) -> float:
+    if key in payload:
+        return float(payload[key])
+    return float(fallback)
+
+
+def _payload_int(payload: dict, key: str, fallback: int) -> int:
+    if key in payload:
+        return int(payload[key])
+    return int(fallback)
+
+
+def _payload_str(payload: dict, key: str, fallback: str) -> str:
+    if key in payload:
+        return str(payload[key])
+    return str(fallback)
 
 
 def _create_detector_parameters() -> cv2.aruco.DetectorParameters:
@@ -663,10 +682,10 @@ def _aggregate_numeric_series(rows: list[dict[str, float]]) -> dict[str, Any]:
 
 def calibrate_video_sampled_frames(
     video_path: str | Path,
-    marker_size_mm: float = MARKER_SIZE_MM,
-    gap_mm: float = GAP_MM,
-    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
-    expected_markers: int = 4,
+    marker_size_mm: float = EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+    gap_mm: float = EMERGENCY_FALLBACK_GAP_MM,
+    aruco_dict_name: str = EMERGENCY_FALLBACK_ARUCO_DICT,
+    expected_markers: int = EMERGENCY_FALLBACK_EXPECTED_MARKERS,
     frame_stride: int = 10,
 ) -> Dict[str, Any]:
     """
@@ -749,10 +768,10 @@ def calibrate_video_sampled_frames(
 
 def calibrate_videos_sampled_batch(
     video_paths: list[str | Path],
-    marker_size_mm: float = MARKER_SIZE_MM,
-    gap_mm: float = GAP_MM,
-    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
-    expected_markers: int = 4,
+    marker_size_mm: float = EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+    gap_mm: float = EMERGENCY_FALLBACK_GAP_MM,
+    aruco_dict_name: str = EMERGENCY_FALLBACK_ARUCO_DICT,
+    expected_markers: int = EMERGENCY_FALLBACK_EXPECTED_MARKERS,
     frame_stride: int = 10,
 ) -> Dict[str, Any]:
     """Несколько видео: для каждого — calibrate_video_sampled_frames, плюс aggregate_all_videos по всем успешным кадрам."""
@@ -791,10 +810,10 @@ def calibrate_videos_sampled_batch(
 
 def calibrate_from_video_first_frame(
     video_path: str | Path,
-    marker_size_mm: float = MARKER_SIZE_MM,
-    gap_mm: float = GAP_MM,
-    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
-    expected_markers: int = 4,
+    marker_size_mm: float = EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+    gap_mm: float = EMERGENCY_FALLBACK_GAP_MM,
+    aruco_dict_name: str = EMERGENCY_FALLBACK_ARUCO_DICT,
+    expected_markers: int = EMERGENCY_FALLBACK_EXPECTED_MARKERS,
     output_homography_path: str | Path | None = None,
 ) -> Dict[str, Any]:
     """Detect ArUco markers on the first frame and compute homography."""
@@ -901,10 +920,10 @@ def calibrate_from_video_first_frame(
 
 def calibrate_from_image_path(
     image_path: str | Path,
-    marker_size_mm: float = MARKER_SIZE_MM,
-    gap_mm: float = GAP_MM,
-    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
-    expected_markers: int = 4,
+    marker_size_mm: float = EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+    gap_mm: float = EMERGENCY_FALLBACK_GAP_MM,
+    aruco_dict_name: str = EMERGENCY_FALLBACK_ARUCO_DICT,
+    expected_markers: int = EMERGENCY_FALLBACK_EXPECTED_MARKERS,
 ) -> Dict[str, Any]:
     path = Path(image_path)
     if not path.exists():
@@ -965,10 +984,10 @@ def _rewind_capture(cap: cv2.VideoCapture) -> None:
 
 def find_homography_for_video_analysis(
     cap: cv2.VideoCapture,
-    marker_size_mm: float = MARKER_SIZE_MM,
-    gap_mm: float = GAP_MM,
-    aruco_dict_name: str = DEFAULT_ARUCO_DICT,
-    expected_markers: int = 4,
+    marker_size_mm: float = EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+    gap_mm: float = EMERGENCY_FALLBACK_GAP_MM,
+    aruco_dict_name: str = EMERGENCY_FALLBACK_ARUCO_DICT,
+    expected_markers: int = EMERGENCY_FALLBACK_EXPECTED_MARKERS,
     initial_frame_count: int = 20,
     max_mean_abs_error_center_distance_mm: float = 0.01,
     laser_detector: Optional[Callable[[np.ndarray], bool]] = None,
@@ -1146,10 +1165,10 @@ def _run_from_stdin_payload() -> bool:
 
     payload = json.loads(raw)
     mode = str(payload.get("mode", "")).strip().lower()
-    marker_size_mm = float(payload.get("markerSizeMm", MARKER_SIZE_MM))
-    gap_mm = float(payload.get("gapMm", GAP_MM))
-    expected_markers = int(payload.get("expectedMarkers", 4))
-    aruco_dict_name = str(payload.get("arucoDictName", DEFAULT_ARUCO_DICT))
+    marker_size_mm = _payload_float(payload, "markerSizeMm", EMERGENCY_FALLBACK_MARKER_SIZE_MM)
+    gap_mm = _payload_float(payload, "gapMm", EMERGENCY_FALLBACK_GAP_MM)
+    expected_markers = _payload_int(payload, "expectedMarkers", EMERGENCY_FALLBACK_EXPECTED_MARKERS)
+    aruco_dict_name = _payload_str(payload, "arucoDictName", EMERGENCY_FALLBACK_ARUCO_DICT)
 
     if mode == "image":
         image_path = payload.get("imagePath")
@@ -1210,8 +1229,8 @@ if __name__ == "__main__":
         output_arg = sys.argv[2] if len(sys.argv) > 2 else None
         result = calibrate_from_video_first_frame(
             video_arg,
-            marker_size_mm=MARKER_SIZE_MM,
-            gap_mm=GAP_MM,
+            marker_size_mm=EMERGENCY_FALLBACK_MARKER_SIZE_MM,
+            gap_mm=EMERGENCY_FALLBACK_GAP_MM,
             output_homography_path=output_arg,
         )
         print(json.dumps(result, ensure_ascii=True))
