@@ -46,6 +46,35 @@ function getLevelingFillCost(surface) {
 
 const PROJECT_SCHEMA_VERSION = 1;
 const SUPPORTED_PROJECT_SCHEMA_VERSION = PROJECT_SCHEMA_VERSION;
+const SOURCE_KINDS = ["cv_run", "csv", "manual"];
+const SOURCE_STATUSES = ["draft", "applied", "rejected"];
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeSourceKind(kind, fallback = "manual") {
+  return SOURCE_KINDS.includes(kind) ? kind : fallback;
+}
+
+function normalizeSourceStatus(status, fallback = "draft") {
+  return SOURCE_STATUSES.includes(status) ? status : fallback;
+}
+
+function normalizeProjectPoint(point, sourceIdFallback = "") {
+  if (!isPlainObject(point)) return null;
+  const x = Number(point.x);
+  const y = Number(point.y);
+  const z = Number(point.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  return {
+    ...point,
+    x,
+    y,
+    z,
+    sourceId: typeof point.sourceId === "string" && point.sourceId ? point.sourceId : sourceIdFallback,
+  };
+}
 
 function makeProject(name = "Новый проект") {
   const now = new Date().toISOString();
@@ -73,6 +102,178 @@ function makeProject(name = "Новый проект") {
     sources: [],
     points: [],
   };
+}
+
+function makeProjectSource(input = {}) {
+  if (!isPlainObject(input)) {
+    throw new Error("Некорректный формат source.");
+  }
+  const now = new Date().toISOString();
+  const kind = normalizeSourceKind(input.kind, "");
+  if (!kind) {
+    throw new Error(`Неподдерживаемый тип source: ${String(input.kind ?? "")}`);
+  }
+  const status = normalizeSourceStatus(input.status, "draft");
+  const id = typeof input.id === "string" && input.id.trim() ? input.id.trim() : `src-${Date.now()}`;
+  const createdAt = typeof input.createdAt === "string" && input.createdAt ? input.createdAt : now;
+  const updatedAt = typeof input.updatedAt === "string" && input.updatedAt ? input.updatedAt : createdAt;
+  const projectPoints = Array.isArray(input.projectPoints)
+    ? input.projectPoints
+        .map((point) => normalizeProjectPoint(point, id))
+        .filter(Boolean)
+    : [];
+  return {
+    ...input,
+    id,
+    kind,
+    status,
+    name: typeof input.name === "string" && input.name.trim() ? input.name : `${kind} source`,
+    createdAt,
+    updatedAt,
+    origin: isPlainObject(input.origin) ? input.origin : {},
+    meta: isPlainObject(input.meta) ? input.meta : {},
+    data: isPlainObject(input.data) ? input.data : {},
+    projectPoints,
+  };
+}
+
+function normalizeProjectSource(rawSource) {
+  if (!isPlainObject(rawSource)) {
+    return makeProjectSource({ kind: "manual", status: "applied", origin: { type: "legacy" } });
+  }
+  const now = new Date().toISOString();
+  const normalizationWarnings = [];
+  const legacyKind = rawSource.kind;
+  const hasKnownKind = SOURCE_KINDS.includes(legacyKind);
+  const kind = hasKnownKind
+    ? legacyKind
+    : rawSource.grid
+      ? "csv"
+      : isPlainObject(rawSource.origin) && rawSource.origin.runId
+        ? "cv_run"
+        : "manual";
+  if (legacyKind != null && !hasKnownKind) {
+    normalizationWarnings.push(`unknown_kind:${String(legacyKind)}`);
+  }
+  const hasKnownStatus = SOURCE_STATUSES.includes(rawSource.status);
+  const status = hasKnownStatus
+    ? rawSource.status
+    : rawSource.draftDirty === true
+      ? "draft"
+      : Array.isArray(rawSource.projectPoints) && rawSource.projectPoints.length > 0
+        ? "applied"
+        : "draft";
+  if (rawSource.status != null && !hasKnownStatus) {
+    normalizationWarnings.push(`unknown_status:${String(rawSource.status)}`);
+  }
+  const id =
+    typeof rawSource.id === "string" && rawSource.id.trim() ? rawSource.id.trim() : `src-${Date.now()}`;
+  const createdAt =
+    typeof rawSource.createdAt === "string" && rawSource.createdAt
+      ? rawSource.createdAt
+      : typeof rawSource.importedAt === "string" && rawSource.importedAt
+        ? rawSource.importedAt
+        : now;
+  const updatedAt = typeof rawSource.updatedAt === "string" && rawSource.updatedAt ? rawSource.updatedAt : createdAt;
+  const origin = isPlainObject(rawSource.origin)
+    ? rawSource.origin
+    : kind === "manual"
+      ? { type: "legacy" }
+      : {};
+  const metaBase = isPlainObject(rawSource.meta)
+    ? rawSource.meta
+    : {
+        ...(Number.isFinite(Number(rawSource.points)) ? { points: Number(rawSource.points) } : {}),
+        ...(Number.isFinite(Number(rawSource.totalPoints))
+          ? { totalPoints: Number(rawSource.totalPoints) }
+          : {}),
+      };
+  const meta = {
+    ...metaBase,
+    ...(normalizationWarnings.length
+      ? {
+          normalizationWarnings: Array.isArray(metaBase?.normalizationWarnings)
+            ? [...metaBase.normalizationWarnings, ...normalizationWarnings]
+            : normalizationWarnings,
+        }
+      : {}),
+  };
+  const data = isPlainObject(rawSource.data)
+    ? rawSource.data
+    : {
+        ...(rawSource.grid ? { grid: rawSource.grid } : {}),
+      };
+  const projectPoints = Array.isArray(rawSource.projectPoints)
+    ? rawSource.projectPoints
+        .map((point) => normalizeProjectPoint(point, id))
+        .filter(Boolean)
+    : [];
+
+  return {
+    ...rawSource,
+    id,
+    kind,
+    status: normalizeSourceStatus(status, "draft"),
+    name: typeof rawSource.name === "string" && rawSource.name.trim() ? rawSource.name : `${kind} source`,
+    createdAt,
+    updatedAt,
+    origin,
+    meta,
+    data: isPlainObject(data) ? data : {},
+    projectPoints,
+  };
+}
+
+function normalizeProjectSources(rawSources) {
+  if (!Array.isArray(rawSources)) return [];
+  return rawSources.map((source) => normalizeProjectSource(source));
+}
+
+function getAppliedSources(project) {
+  const sources = normalizeProjectSources(project?.sources);
+  return sources.filter((source) => source.status === "applied");
+}
+
+function getAppliedProjectPoints(project) {
+  return getAppliedSources(project).flatMap((source) =>
+    (Array.isArray(source.projectPoints) ? source.projectPoints : [])
+      .map((point) => normalizeProjectPoint(point, source.id))
+      .filter(Boolean)
+  );
+}
+
+function rebuildProjectPointsFromSources(project, options = {}) {
+  const preserveLegacyPointsWhenNoSources = options.preserveLegacyPointsWhenNoSources !== false;
+  const preserveOrphanLegacyPoints = options.preserveOrphanLegacyPoints === true;
+  const normalizedSources = normalizeProjectSources(project?.sources);
+  const legacyPoints = Array.isArray(project?.points)
+    ? project.points.map((point) => normalizeProjectPoint(point, point?.sourceId || "")).filter(Boolean)
+    : [];
+  if (!normalizedSources.length && preserveLegacyPointsWhenNoSources) {
+    return { ...project, sources: normalizedSources, points: legacyPoints };
+  }
+  const sourceIds = new Set(normalizedSources.map((source) => source.id));
+  const appliedPoints = getAppliedProjectPoints({ sources: normalizedSources });
+  const orphanLegacyPoints = preserveOrphanLegacyPoints
+    ? legacyPoints.filter((point) => !point.sourceId || !sourceIds.has(point.sourceId))
+    : [];
+  return {
+    ...project,
+    sources: normalizedSources,
+    points: mergeMeasuredPoints(appliedPoints, orphanLegacyPoints),
+  };
+}
+
+function addSourceToProject(project, source) {
+  const normalizedProject = projectFromObject(project || {});
+  const normalizedSource = normalizeProjectSource(source);
+  return rebuildProjectPointsFromSources(
+    {
+      ...normalizedProject,
+      sources: [...normalizedProject.sources, normalizedSource],
+    },
+    { preserveLegacyPointsWhenNoSources: false }
+  );
 }
 
 function getProjectSchemaVersion(rawProject) {
@@ -148,15 +349,15 @@ function projectFromObject(raw) {
     id: raw?.id || base.id,
     mediaFolder: typeof raw?.mediaFolder === "string" ? raw.mediaFolder : base.mediaFolder,
     surface: { ...base.surface, ...surface },
-    sources: Array.isArray(raw?.sources)
-      ? raw.sources.map((source) => ({
-          ...source,
-          draft: normalizeDraft(source?.draft) ?? source?.draft,
-          appliedDraft: normalizeDraft(source?.appliedDraft) ?? source?.appliedDraft,
-          revokedPoints: Array.isArray(source?.revokedPoints) ? source.revokedPoints : source?.revokedPoints,
-        }))
+    sources: normalizeProjectSources(raw?.sources).map((source) => ({
+      ...source,
+      draft: normalizeDraft(source?.draft) ?? source?.draft,
+      appliedDraft: normalizeDraft(source?.appliedDraft) ?? source?.appliedDraft,
+      revokedPoints: Array.isArray(source?.revokedPoints) ? source.revokedPoints : source?.revokedPoints,
+    })),
+    points: Array.isArray(raw?.points)
+      ? raw.points.map((point) => normalizeProjectPoint(point, point?.sourceId || "")).filter(Boolean)
       : [],
-    points: Array.isArray(raw?.points) ? raw.points : [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -224,9 +425,16 @@ export {
   PROJECT_SCHEMA_VERSION,
   SUPPORTED_PROJECT_SCHEMA_VERSION,
   makeProject,
+  makeProjectSource,
   getProjectSchemaVersion,
   migrateProjectSchema,
   normalizeProjectSchema,
+  normalizeProjectSource,
+  normalizeProjectSources,
+  addSourceToProject,
+  getAppliedSources,
+  getAppliedProjectPoints,
+  rebuildProjectPointsFromSources,
   projectFromObject,
   mergeMeasuredPoints,
   getAxisStep,

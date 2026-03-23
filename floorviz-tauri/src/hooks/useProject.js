@@ -8,9 +8,12 @@
 import { useState, useMemo, useEffect, useCallback } from "react";
 import {
   makeProject,
+  makeProjectSource,
+  addSourceToProject,
+  normalizeProjectSource,
   normalizeProjectSchema,
+  rebuildProjectPointsFromSources,
   buildGridFromProject,
-  mergeMeasuredPoints,
   transformGridPoints,
   countFiniteGridPoints,
   getAxisStep,
@@ -107,7 +110,11 @@ export function useProject() {
 
   const handleSaveProject = useCallback(() => {
     setProject((prev) => {
-      const payload = normalizeProjectSchema({ ...prev, updatedAt: new Date().toISOString() });
+      const rebuilt = rebuildProjectPointsFromSources(
+        { ...prev, updatedAt: new Date().toISOString() },
+        { preserveOrphanLegacyPoints: true }
+      );
+      const payload = normalizeProjectSchema(rebuilt);
       const store = readProjectStore();
       store[payload.id] = payload;
       localStorage.setItem(PROJECT_STORE_KEY, JSON.stringify(store));
@@ -202,19 +209,24 @@ export function useProject() {
   }, []);
 
   const handleUpdateImportDraft = useCallback((sourceId, draftPatch) => {
-    setProject((prev) => ({
-      ...prev,
-      sources: prev.sources.map((source) =>
-        source.id === sourceId
-          ? {
-              ...source,
-              draft: { ...source.draft, ...draftPatch },
-              draftDirty: true,
-            }
-          : source
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
+    setProject((prev) => {
+      const next = {
+        ...prev,
+        sources: prev.sources.map((source) =>
+          source.id === sourceId
+            ? normalizeProjectSource({
+                ...source,
+                draft: { ...source.draft, ...draftPatch },
+                draftDirty: true,
+                status: "draft",
+                updatedAt: new Date().toISOString(),
+              })
+            : source
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      return rebuildProjectPointsFromSources(next);
+    });
   }, []);
 
   const handleApplyImportDraft = useCallback((sourceId) => {
@@ -238,8 +250,11 @@ export function useProject() {
         startCorner: normalizeStartCorner(draft.startCorner),
         fillMode: normalizeFillMode(draft.fillMode, draft.axis),
       };
+      const sourceDataGrid =
+        source.grid ||
+        (source.data && typeof source.data === "object" ? source.data.grid : null);
       const hasGrid = Boolean(
-        source.grid?.xs?.length && source.grid?.ys?.length && Array.isArray(source.grid?.z)
+        sourceDataGrid?.xs?.length && sourceDataGrid?.ys?.length && Array.isArray(sourceDataGrid?.z)
       );
       const hasRevokedSnapshot =
         Array.isArray(source.revokedPoints) && source.revokedPoints.length > 0;
@@ -253,7 +268,7 @@ export function useProject() {
         return prev;
       }
 
-      let sourceGridForApply = source.grid;
+      let sourceGridForApply = sourceDataGrid;
       if (!hasGrid && hasRevokedSnapshot) {
         const points = source.revokedPoints.filter(
           (pt) => Number.isFinite(pt?.x) && Number.isFinite(pt?.y) && Number.isFinite(pt?.z)
@@ -266,7 +281,6 @@ export function useProject() {
       }
 
       const nextPoints = transformGridPoints(sourceGridForApply, sourceId, resolvedDraft);
-      const otherPoints = prev.points.filter((pt) => pt.sourceId !== sourceId);
       const appliedDraft = { ...resolvedDraft };
 
       setImportSummary(
@@ -283,22 +297,30 @@ export function useProject() {
           (hasGrid ? "." : ". (Восстановлено из снимка точек.)")
       );
 
-      return {
+      const next = {
         ...prev,
-        points: mergeMeasuredPoints(otherPoints, nextPoints),
         sources: prev.sources.map((item) =>
           item.id === sourceId
-            ? {
+            ? normalizeProjectSource({
                 ...item,
+                kind: item.kind || "csv",
+                status: "applied",
                 draftDirty: false,
                 draft: appliedDraft,
                 appliedDraft,
                 revokedPoints: item.revokedPoints,
-              }
+                projectPoints: nextPoints,
+                data:
+                  item.data && typeof item.data === "object"
+                    ? { ...item.data, grid: sourceGridForApply }
+                    : { grid: sourceGridForApply },
+                updatedAt: new Date().toISOString(),
+              })
             : item
         ),
         updatedAt: new Date().toISOString(),
       };
+      return rebuildProjectPointsFromSources(next);
     });
   }, []);
 
@@ -306,15 +328,17 @@ export function useProject() {
     setProject((prev) => {
       const source = prev.sources.find((item) => item.id === sourceId);
       if (!source) return prev;
-      const pointsToRevoke = prev.points.filter((pt) => pt.sourceId === sourceId);
-      return {
+      const pointsToRevoke = Array.isArray(source.projectPoints)
+        ? source.projectPoints
+        : prev.points.filter((pt) => pt.sourceId === sourceId);
+      const next = {
         ...prev,
-        points: prev.points.filter((pt) => pt.sourceId !== sourceId),
         sources: prev.sources.map((item) =>
           item.id === sourceId
-            ? {
+            ? normalizeProjectSource({
                 ...item,
                 draftDirty: true,
+                status: "rejected",
                 draft:
                   item.draft ||
                   item.appliedDraft ||
@@ -323,11 +347,14 @@ export function useProject() {
                     Math.max(0.1, Number(prev.surface?.gridStepCm) || 5)
                   ),
                 revokedPoints: pointsToRevoke.map((pt) => ({ ...pt })),
-              }
+                projectPoints: [],
+                updatedAt: new Date().toISOString(),
+              })
             : item
         ),
         updatedAt: new Date().toISOString(),
       };
+      return rebuildProjectPointsFromSources(next);
     });
     setImportSummary("Источник отозван: точки удалены из финальной таблицы.");
   }, []);
@@ -336,12 +363,12 @@ export function useProject() {
     setProject((prev) => {
       const source = prev.sources.find((item) => item.id === sourceId);
       if (!source) return prev;
-      return {
+      const next = {
         ...prev,
-        points: prev.points.filter((pt) => pt.sourceId !== sourceId),
         sources: prev.sources.filter((item) => item.id !== sourceId),
         updatedAt: new Date().toISOString(),
       };
+      return rebuildProjectPointsFromSources(next);
     });
     setImportSummary("Источник удален из проекта.");
   }, []);
@@ -361,23 +388,36 @@ export function useProject() {
       };
       const incomingCount = countFiniteGridPoints(parsed);
 
-      setProject((prev) => ({
-        ...prev,
-        sources: [
-          ...prev.sources,
-          {
+      setProject((prev) => {
+        const next = addSourceToProject(
+          { ...prev, updatedAt: new Date().toISOString() },
+          makeProjectSource({
             id: sourceId,
+            kind: "csv",
+            status: "draft",
             name: file.name,
+            origin: {
+              fileName: file.name,
+              importedAt: new Date().toISOString(),
+            },
+            meta: {
+              points: incomingCount,
+              totalPoints: incomingCount,
+            },
+            data: {
+              grid: parsed,
+            },
+            projectPoints: [],
             importedAt: new Date().toISOString(),
             points: incomingCount,
             totalPoints: incomingCount,
             grid: parsed,
             draft: defaultDraft,
             draftDirty: true,
-          },
-        ],
-        updatedAt: new Date().toISOString(),
-      }));
+          })
+        );
+        return rebuildProjectPointsFromSources(next);
+      });
 
       setImportSummary(
         "Файл " +
