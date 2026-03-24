@@ -13,6 +13,7 @@ cursor ver/                          ← корень репозитория
 │   ├── src/                         ← React 19 + Vite (JSX, JS)
 │   │   ├── components/              ← UI-компоненты (CVTab, ProjectEditor, VisualizationTab, ThreeView, Heatmap)
 │   │   ├── hooks/                   ← useProject, useSolver, useVizState
+│   │   ├── stores/                  ← workspaceStore.js, userPrefsStore.js (Zustand; prefs с persist)
 │   │   ├── logic/                   ← projectModel, gridBuilder, csvParser
 │   │   ├── math/                    ← geometry, planeFit, alphaShape
 │   │   ├── rendering/               ← surfaceGeometry, residualColors
@@ -61,7 +62,7 @@ cursor ver/                          ← корень репозитория
 | Что | Где | Формат |
 |-----|-----|--------|
 | Табличные метрики событий | `openCV/.runs/cv/<run_id>/laser_technical_fixed.csv` | CSV (UTF-8-BOM) |
-| Манифест кадров для UI | `openCV/.runs/cv/<run_id>/analysis_manifest.json` | JSON: `{frames: [...], debugScanVideos: [...]}` |
+| Манифест событий/кадров для UI | `openCV/.runs/cv/<run_id>/analysis_manifest.json` | JSON **manifest v2.0**: `manifestVersion`, `runMeta`, `calibration`, `events[]` (валидация jsonschema: ищется `contracts/analysis_manifest.schema.json` от каталога `python/` вверх по дереву; **файл может отсутствовать в клоне** — тогда `validate_manifest_v2_or_raise` не сработает до добавления схемы) |
 | Отчёт по гомографии | `openCV/.runs/cv/<run_id>/homography_calibration.json` | JSON: параметры, MAE, выбранный кадр, коэфф. плоскости высоты |
 | Отладочные кадры | `openCV/.runs/cv/<run_id>/debug_frames_fixed/frames/` | PNG: `*_raw.png`, `*_debug.png` |
 | Маски лазера | `openCV/.runs/cv/<run_id>/debug_frames_fixed/masks/` | PNG |
@@ -80,11 +81,12 @@ cursor ver/                          ← корень репозитория
 #### Хранилище
 | Что | Где | Формат |
 |-----|-----|--------|
-| Текущий проект | `localStorage['floorviz_project_v1']` | JSON-строка |
-| Список сохранённых проектов | `localStorage['floorviz_projects_v1']` | JSON-объект (`{ [projectId]: project }`) |
-| Импорт CSV | Файловый диалог браузера | CSV |
-| Экспорт/открытие проекта | Файловый диалог (`<input type="file">`) | JSON |
-| Медиа-папка (просмотр) | Произвольная папка на диске | видео/фото |
+| Черновик текущего проекта (быстрый снимок) | `localStorage['floorviz_project_v1']` | JSON-строка |
+| Недавние файлы проектов (пути на диске) | `localStorage['floorviz_project_recent_paths_v1']` | JSON-массив путей (до ~20) |
+| Сохранение проекта на диск | Tauri `save` dialog → `invoke("save_project_file", { path, project })` | JSON-файл |
+| Открытие проекта с диска | Tauri `open` dialog → `invoke("load_project_file", { path })` | JSON |
+| Импорт CSV | `<input type="file">` в UI | CSV |
+| Медиа-папка (просмотр) | Tauri + `invoke("list_media_files", { folderPath })` | видео/фото |
 
 #### Структура проекта (JS)
 ```
@@ -92,7 +94,7 @@ cursor ver/                          ← корень репозитория
   id, schemaVersion, version, name, createdAt, updatedAt,
   zUnits: "mm" | "cm",
   mediaFolder: "...",
-  surface: { widthCm, heightCm, gridStepCm, coverageMode, alphaRadiusCm, levelingToleranceMm, levelingCutCost, levelingFillCost },
+  surface: { widthCm, heightCm, gridStepCm, originX, originY, coverageMode, alphaRadiusCm, levelingToleranceMm, levelingCutCost, levelingFillCost },
   sources: [
     {
       id, kind, status, name, createdAt, updatedAt,
@@ -122,15 +124,17 @@ cursor ver/                          ← корень репозитория
 
 **Задача:** построение поверхности по сетке, вычисление остатков относительно референс-плоскости, отображение 3D и теплокарт.
 
-#### Данные (в памяти, не персистятся)
-| Что | Откуда | Формат |
-|-----|--------|--------|
+#### Данные
+| Что | Откуда | Формат / персистенция |
+|-----|--------|----------------------|
 | Сетка `{xs, ys, z}` | `buildGridFromProject(project)` | JS-объект: `xs: number[], ys: number[], z: (number|null)[][]` |
 | Референс-плоскость | `useSolver` (клиентская математика или Tauri → Python) | Коэффициенты `a, b, c` плоскости |
 | Остатки Δ | `useSolver` | 2D-массив `residualGrid` |
 | Статистика допусков | `useSolver` | `criticalCount`, `maxPositive`, `maxNegative` |
 | Cut/fill сетки | Tauri → `optimal_leveling_plane.py` | `cutGridMm[][]`, `fillGridMm[][]` |
-| Состояние UI визуализации | `useVizState` (React state) | палитра, экзаггерация, пороги, камера, hover и т.д. |
+| Настройки визуализации (палитра, экзаггерация, пороги, камера, режимы Δ и т.д.) | `useVizState` → **`userPrefsStore`** (Zustand `persist`) | `localStorage['floorviz_user_prefs_v1']`, частичная сериализация; запись на диск **debounce ~300 ms** (кастомный storage) |
+| Transient UI визуализации | `useVizState` (локальный React state) | `hover`, `profileOverlay` — не в prefs |
+| Слайдеры «масштаб Δ» и «скорость камеры» (range) | `VisualizationTab.jsx` | Локальное значение + **debounced** запись в prefs (мгновенный превью в 3D, реже триггер persist) |
 
 ---
 
@@ -138,58 +142,60 @@ cursor ver/                          ← корень репозитория
 
 ### 3.1 CV-пайплайн: от видео до результатов в UI
 
+**Рабочий путь в UI:** асинхронный анализ — `start_cv_analysis` + события `cv-analysis-progress`, состояние сессии в **Zustand** (`workspaceStore`), чтобы переживать смену вкладок. Синхронная команда `analyze_cv_videos` в Rust **оставлена** (тот же payload и Python), удобна для отладки/скриптов.
+
 ```
 ┌─────────────┐     invoke("list_cv_videos")      ┌──────────┐    fs::read_dir     ┌──────────────┐
 │  CVTab.jsx  │ ◄──────────────────────────────── │  lib.rs  │ ◄──────────────── │ openCV/videos │
-│  (React)    │     Vec<MediaFileEntry>            │  (Rust)  │                    └──────────────┘
+│  + store    │     Vec<MediaFileEntry>            │  (Rust)  │                    └──────────────┘
 └──────┬──────┘                                    └──────────┘
        │
-       │ invoke("analyze_cv_videos", { request })
-       │   request = { selectedPaths, roiCenterWidthPercent, exgThreshold,
-       │               markerSizeMm, gapMm, arucoDictName, ... }
+       │ invoke("start_cv_analysis", { request })  →  CvAnalysisStarted { runId, outDir }
+       │   (одновременно только один job; guard в Rust)
        ▼
 ┌──────────┐  1. Валидация путей (под openCV/videos)
 │  lib.rs  │  2. Создание openCV/.runs/cv/<run_id>/
-│  (Rust)  │  3. Формирование JSON-пейлоада
-└──────┬───┘  4. Запуск: python cv_analyze_selected.py (cwd = run_dir, stdin = JSON)
-       │
-       │  stdin: JSON
-       ▼
+│  (Rust)  │  3. JSON stdin + spawn Python в отдельном потоке (cwd = run_dir)
+└────┬─────┘  4. Строки stdout с префиксом __FLOORVIZ_CV__ → emit("cv-analysis-progress", …)
+     │        5. По завершении процесса: list_debug_frames(out_dir) → финальное событие
+     │           status completed | failed (+ frames, stderrTail, exitCode)
+     ▼
 ┌──────────────────────┐
 │ cv_analyze_selected.py│  Импортирует:
-│  (Python, OpenCV)     │   ├── aruco_calibration.find_homography_for_video_analysis()
-│                       │   └── height_model.fit_height_plane_robust()
+│  (Python, OpenCV)     │   ├── aruco_calibration (гомография для анализа)
+│                       │   └── height_model (плоскость высоты)
 │  Для каждого видео:   │
-│  1. Поиск гомографии  │  ← ArUco-маркеры на первых N кадрах
+│  1. Поиск гомографии  │  ← ArUco на первых N кадрах
 │  2. Цикл по кадрам    │  ← ExG-маска, connected components, fitLine
 │  3. Детекция событий  │  ← laser on/off, gap-объединение
 │  4. Финализация       │  ← плато, консенсус, представительный кадр
 │  5. Перевод в мм      │  ← H × pixel → world мм + height_model
 └──────────┬───────────┘
            │
-           │  Пишет файлы в cwd (= run_dir):
-           │    analysis_manifest.json, laser_technical_fixed.csv,
+           │  Пишет в cwd (= run_dir):
+           │    analysis_manifest.json (v2), laser_technical_fixed.csv,
            │    homography_calibration.json, debug PNG/MP4, логи
            ▼
-┌──────────┐  5. Читает analysis_manifest.json (или сканирует debug_frames_fixed/)
-│  lib.rs  │  6. Формирует CvAnalyzeResult { run_id, out_dir, frames }
-└──────┬───┘
-       │  → CvAnalyzeResult
-       ▼
-┌─────────────┐  7. Отображает: список кадров, превью (data URL),
-│  CVTab.jsx  │     SVG-оверлеи (лазер, ArUco), числовые метрики
+┌──────────────────────┐
+│  App.jsx             │  listen("cv-analysis-progress") →
+│                      │  useWorkspaceStore.getState().applyCvAnalysisProgressEvent(payload)
+└──────────┬───────────┘
+           ▼
+┌─────────────┐  Кадры в store; CVTab читает из workspaceStore, превью через
+│  CVTab.jsx  │  invoke("read_image_data_url", { path }), оверлеи, метрики
 └─────────────┘
 ```
 
-**Формат stdin-пейлоада для `cv_analyze_selected.py`** (JSON, camelCase):
+**Формат stdin-пейлоада для `cv_analyze_selected.py`** (JSON, camelCase; формирует `build_cv_analyze_payload_json` в Rust). Числовые значения ниже — **дефолты Rust** `CvAnalyzeVideosRequest` (совпадают с `DEFAULT_CV_ANALYZE_SETTINGS` в `userPrefsStore.js`, пока UI их не переопределит):
 ```json
 {
+  "runId": "VID_…__HHMMSS",
   "inputs": ["/abs/path/video1.mp4", "/abs/path/video2.mp4"],
   "outDir": "/abs/path/openCV/.runs/cv/run_id",
   "roiCenterWidthPercent": 40,
-  "roiYStartPercent": 20, "roiYEndPercent": 40,
-  "minG": 80, "exgThreshold": 30,
-  "minMaskPixels": 50, "maxGapFrames": 3, "minEventFrames": 2, "minGoodFrames": 3,
+  "roiYStartPercent": 0, "roiYEndPercent": 100,
+  "minG": 60, "exgThreshold": 60,
+  "minMaskPixels": 120, "maxGapFrames": 1, "minEventFrames": 2, "minGoodFrames": 3,
   "saveDebugPngOk": true, "saveDebugPngBad": true, "saveDebugMask": true, "saveDebugVideo": false,
   "markerSizeMm": 30, "gapMm": 60,
   "arucoDictName": "DICT_4X4_50", "expectedMarkers": 4,
@@ -198,11 +204,17 @@ cursor ver/                          ← корень репозитория
 }
 ```
 
+**Событие `cv-analysis-progress`:** `schemaVersion: 1`, `channel: "cv-progress"`, `status`: `running` | `completed` | `failed`, `runId`, опционально `outDir`, `message`, `stage` (например `starting`, `analyzing`, `video_done`, `scanning`, `writing`), `progress` (`current`, `total`, `phase`). В финале: `frames` (DTO кадров), `exitCode`, **`stderrTail`** — в Rust **последние ~80 строк** stderr (с префиксом о пропущенных строках сверху), затем обрезка по **~24 000 символов** при очень длинных строках.
+
+**Python (`emit_cv_ui_event`):** строки stdout **`__FLOORVIZ_CV__` + JSON** (остальной stdout не парсится). Этапы: старт списка видео, перед каждым файлом, **`video_done`** после `process_video`, при длинном проходе кадров — периодически (`read_frames % 600`), фаза `writing` перед записью manifest. Финальный успех/ошибка процесса всегда формирует **Rust** после `wait()` и `list_debug_frames`.
+
+**Диагностика (DEV):** в `App.jsx` при старте — `invoke("list_cv_incomplete_runs")`: папки `openCV/.runs/cv/<run_id>/` **без** `analysis_manifest.json` → `console.info` (подсказка при обрыве UI во время анализа). `listen("cv-analysis-progress")` с **`.catch`** в DEV. В `applyCvAnalysisProgressEvent` — `console.warn`, если в финале нет `runId` или при `running` нет `runId` и нет `job.runId`.
+
 ### 3.2 ArUco по одному кадру (интерактивно)
 
 ```
 CVTab.jsx
-  │ invoke("detect_aruco_on_frame", { imagePath, markerSizeMm, ... })
+  │ invoke("detect_aruco_on_frame", { request: { imagePath, markerSizeMm, ... } })
   ▼
 lib.rs
   │ Валидация (путь под openCV/)
@@ -225,7 +237,7 @@ CVTab.jsx → SVG-оверлей, матрицы, метрики MAE
 
 ```
 CVTab.jsx
-  │ invoke("detect_aruco_video_sampled", { videoPaths, frameStride, ... })
+  │ invoke("detect_aruco_video_sampled", { request: { videoPaths, frameStride, ... } })
   ▼
 lib.rs → stdin JSON { mode: "video_sample", videoPaths, ... }
   ▼
@@ -237,7 +249,26 @@ lib.rs → опционально пишет aruco_video_sample.json
 CVTab.jsx → сводная таблица по видео
 ```
 
-### 3.4 Проект пола: от CSV до визуализации
+### 3.4 Импорт из CV-манифестов во вкладку «Данные»
+
+Связка **прогон CV → черновик источника `cv_run`** в проекте (не автоматический apply).
+
+```
+ProjectEditor.jsx
+  │ invoke("list_cv_run_manifests") — таблица прогонов с analysis_manifest.json
+  │ выбор манифестов + measureType (например lineCenter.floorMm)
+  │ invoke("build_cv_manifest_import_rows", { request: { manifestPaths, measureType } })
+  ▼
+lib.rs — читает manifest v2, для каждого события в events[] берёт result.<measureType> как число
+  ▼
+rows: [{ runId, name, points, values: number[] }]
+  ▼
+useProject.handleImportCvManifestRows(rows, measureType)
+  │ addSourceToProject: kind "cv_run", status "draft", data.grid 1×N из values
+  │ пользователь настраивает draft и жмёт «Применить» → applied → rebuildProjectPointsFromSources
+```
+
+### 3.5 Проект пола: от CSV до визуализации
 
 ```
 ┌──────────────────────┐
@@ -260,9 +291,9 @@ CVTab.jsx → сводная таблица по видео
 │  (React hook)        │   • horizontal → meanZ (клиентская математика)
 │                      │   • plane-lsq → fitPlaneLeastSquares (клиент)
 │                      │   • col-lsq → buildColumnLSQRefGrid (клиент)
-│                      │   • optimal-leveling-plane → invoke("compute_optimal_leveling_plane")
+│                      │   • optimal-leveling-plane → invoke("compute_optimal_leveling_plane", { request })
 │                      │       └─→ lib.rs → stdin JSON → optimal_leveling_plane.py (scipy LP)
-│                      │   • supporting-plane → invoke("compute_supporting_plane")
+│                      │   • supporting-plane → invoke("compute_supporting_plane", { request })
 │                      │       └─→ lib.rs → stdin JSON → supporting_plane.py (scipy LP)
 │                      │
 │                      │  residualGrid = z_факт − z_реф
@@ -279,13 +310,12 @@ CVTab.jsx → сводная таблица по видео
 └──────────────────────────────┘
 ```
 
-### 3.5 Python-солверы (supporting / optimal)
+### 3.6 Python-солверы (supporting / optimal)
 
 ```
 useSolver.js
   │ invoke("compute_supporting_plane", {
-  │   xs: [...], ys: [...], z: [[...], ...],
-  │   centerX, centerY
+  │   request: { xs, ys, z, centerX, centerY }
   │ })
   ▼
 lib.rs → run_python_script("supporting_plane.py", stdin = JSON)
@@ -297,7 +327,7 @@ supporting_plane.py
 lib.rs → десериализация в SupportingPlaneResult → фронтенд
 ```
 
-(Аналогично для `optimal_leveling_plane.py`, но с полями `cutGridMm`, `fillGridMm`, стоимостями.)
+(Аналогично для `optimal_leveling_plane.py` через `invoke(..., { request })`, в ответе — `cutGridMm`, `fillGridMm`, стоимости и т.д.)
 
 ---
 
@@ -307,20 +337,19 @@ lib.rs → десериализация в SupportingPlaneResult → фронт�
 
 | Направление | Протокол | Сериализация |
 |-------------|----------|--------------|
-| JS → Rust | `invoke("command_name", { args })` | JSON (camelCase) |
+| JS → Rust | `invoke("command_name", { … })` | JSON (camelCase); структурированные команды часто завёрнуты в `{ request: { … } }` |
 | Rust → JS | Возврат из `#[tauri::command]` | JSON (serde, camelCase через `rename_all`) |
 | Ошибки | `Result<T, String>` | строка ошибки |
+| Прогресс CV (фон) | `listen("cv-analysis-progress", …)` | payload см. §3.1 |
 
-**Ключевая особенность:** `CvAnalyzeFrame` в Rust сейчас реализован как двухшаговая схема:
-- вход из `analysis_manifest.json` читается через raw-структуру с `snake_case` полями и `alias` для `camelCase`;
-- в UI отдаётся DTO с `#[serde(rename_all = "camelCase")]` (основной контракт фронтенда).
+**Ключевая особенность:** для **manifest v2** Rust разбирает `events[]` вручную (`parse_manifest_v2_frames` → `CvAnalyzeFrameRaw`), затем маппит в DTO с `#[serde(rename_all = "camelCase")]` — это основной контракт UI. Отдельные поля raw-структуры по-прежнему несут `alias` для совместимости, если когда-либо десериализуются из плоского JSON.
 
 ### 4.2 Rust ↔ Python (stdin/stdout)
 
 | Направление | Протокол | Особенности |
 |-------------|----------|-------------|
-| Rust → Python | stdin: JSON-строка | Один JSON-объект; `PYTHONIOENCODING=utf-8` |
-| Python → Rust | stdout: JSON-строка (или `{ "error": "..." }`) | Парсится как `serde_json::Value` или типизированная структура |
+| Rust → Python | stdin: JSON-строка | Один JSON-объект; при запуске из Tauri задаётся `PYTHONIOENCODING=utf-8`, `PYTHONUTF8=1` |
+| Python → Rust | stdout | Для **CV job**: строки с префиксом `__FLOORVIZ_CV__` + JSON → эмитится как `cv-analysis-progress`; для **ArUco/LP**: одна JSON-строка (или `{ "error": "..." }`) |
 | Python → диск | Файлы в cwd (для CV) или абсолютные пути | CSV, JSON, PNG, MP4 |
 | Rust ← диск | Чтение `analysis_manifest.json` после завершения Python | `fs::read_to_string` + `serde_json::from_str` |
 
@@ -332,11 +361,11 @@ lib.rs → десериализация в SupportingPlaneResult → фронт�
 
 | Данные | Хранилище | Формат | Время жизни |
 |--------|-----------|--------|-------------|
-| Проект пола | `localStorage` | JSON | Сессия браузера; ручной экспорт в `.json` |
+| Проект пола | `localStorage` (снимок) + файл `.json` на диске | JSON | Снимок при правках; «Сохранить»/`load_project_file` — канон на диске; недавние пути в `floorviz_project_recent_paths_v1` |
 | CV-прогоны | Файловая система `openCV/.runs/cv/` | JSON + CSV + PNG + MP4 | Постоянно на диске |
 | ArUco-калибровка по прогону | `aruco_calibration.json` в папке прогона | JSON | Постоянно |
-| Настройки UI визуализации | React state (в памяти) | — | Только текущая сессия |
-| Настройки CV-анализа | React state (в памяти) | — | Только текущая сессия |
+| Настройки UI визуализации + параметры **анализа видео** (ROI, пороги, ArUco в форме analyze) | **`userPrefsStore`** → `localStorage['floorviz_user_prefs_v1']` | JSON (Zustand `persist` + `partialize`, `version: 1`, заглушка `migrate`) | Между перезапусками приложения; **не** смешивается с `workspaceStore` и **не** в `project.json` |
+| CV-сессия (кадры, статус строки, выбор видео, `cvAnalysisJob`) | **`workspaceStore`** (Zustand, без persist) | В памяти | До закрытия приложения / `resetWorkspace` |
 
 ---
 
@@ -344,20 +373,19 @@ lib.rs → десериализация в SupportingPlaneResult → фронт�
 
 ### 5.1 CvAnalyzeFrame — кадр результата CV
 
-Создаётся в Python (`analysis_manifest.json` → `frames[i]`), читается в Rust как raw-структура, затем преобразуется в DTO и отдаётся в JS.
+В **manifest v2** нет массива `frames`: есть `events[]` (лазерные события) и общий блок `calibration`. Rust собирает плоский список кадров для UI функцией `parse_manifest_v2_frames`: для каждого события подмешиваются пути артефактов, ROI, линия, мм-метрики и данные калибровки (гомография, плоскость пола).
 
 ```
-Python manifest                    Rust raw (Deserialize)                     Rust DTO/JS (camelCase)
-──────────────                     ─────────────────────                       ───────────────────────
-raw_frame_path            →        raw_frame_path (+ alias rawFramePath)  →   rawFramePath
-debug_frame_path          →        debug_frame_path (+ alias debugFramePath) → debugFramePath
-debug_mask_path           →        debug_mask_path (+ alias debugMaskPath) →   debugMaskPath
-video_file                →        video_file (+ alias videoFile)          →   videoFile
-homography_image_to_world →        homography_image_to_world (+ alias ...)  →   homographyImageToWorld
-... (~30+ полей ROI/линии/bbox/мм-координат с тем же паттерном)
+Python manifest v2 (events[i])      Rust parse_manifest_v2_frames → CvAnalyzeFrameRaw → DTO (camelCase) → UI
+────────────────────────────────    ───────────────────────────────────────────────────────────────────
+eventId, status, videoFile          → label = "{eventId}_{status}", videoFile
+tech.artifacts (rawFrame, …)        → rawFramePath, debugFramePath, debugMaskPath
+tech.roi / tech.line / tech.bbox    → roi*, line*, bbox*
+result.* (weightedExg, lineCenter…) → y*, lineCenter*, *_mm, floor height fields
+calibration (общий для прогона)     → homographyImageToWorld, calibration*, floorHeight*
 ```
 
-**Текущее состояние:** основной контракт фронтенда — `camelCase`; совместимость с `snake_case` поддерживается на этапе чтения manifest в Rust (через `alias`), а не как отдельный публичный контракт UI.
+**Текущее состояние:** основной контракт фронтенда — `camelCase`; на диске manifest v2 использует вложенную структуру `events`/`result`/`tech`; нормализация в плоский DTO — на стороне Rust.
 
 ### 5.2 Гомография (H) — матрица 3×3
 
@@ -438,7 +466,7 @@ useSolver: refGrid, residualGrid, toleranceStats
 | `marker_generator_pdf.py` | ArUco-маркеры в PDF | Нет |
 | `undistort2.py` | Коррекция дисторсии | Нет |
 | `cv_analyze_selected - old.py` | Архивная версия анализатора | Нет |
-| `cv_analyze_selected_reworked*.py` | Экспериментальные версии | Нет |
+| `cv_analyze_selected_reworked - gemini.py`, `cv_analyze_selected_reworked gpt.py` | Экспериментальные версии | Нет |
 
 ### 6.3 whisper/
 
@@ -461,10 +489,14 @@ logic (модель проекта, построение сетки) ─── �
 rendering (Three.js геометрия, цвета) ──── зависит от math, utils/colors
   │
   ▼
-hooks (useProject, useSolver, useVizState) ── зависит от logic, math, Tauri invoke
+stores (Zustand: workspaceStore — CV-сессия, cvAnalysisJob, импорт-черновик;
+         userPrefsStore — персист визуализации + cvAnalyzeSettings)
+  │      ← события Tauri (cv-analysis-progress) → applyCvAnalysisProgressEvent
+  ▼
+hooks (useProject, useSolver, useVizState) ── logic, math, invoke; useVizState читает/пишет userPrefsStore; useProject ↔ store при сбросе сессии
   │
   ▼
-components (React UI) ──── зависит от hooks, rendering, logic (через пропсы)
+components (React UI) ──── hooks, rendering, logic, store (CVTab и др.)
 ```
 
 **Алиас импорта:** `@/` → `src/` (из `vite.config.ts`).
@@ -474,19 +506,19 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 ## 8. Потенциальные точки улучшения (наблюдения)
 
 ### 8.1 Единый протокол данных
-- **snake_case vs camelCase:** Python по-прежнему пишет `snake_case` в manifest, но Rust нормализует это в `camelCase` DTO для UI. То есть внешний контракт фронтенда уже в основном унифицирован.
-- **Что ещё улучшить:** формализовать этот контракт в одном месте (типизация/схема) и убрать остаточные fallback-риды в UI там, где они больше не нужны.
+- **На диске (manifest v2):** вложенный JSON с полями в стиле `camelCase` / коротких ключей (`events`, `result`, `tech`); **в UI:** плоский DTO кадра в `camelCase` после `parse_manifest_v2_frames`.
+- **Что ещё улучшить:** формализовать контракт (TS/specta/схема) и сократить ручные `pick`-fallback в UI там, где уже есть стабильные имена.
 
 ### 8.2 Хранение состояния
-- Проект в localStorage уже имеет `schemaVersion` и нормализацию схемы, но ограничения localStorage (размер/синхронизация) остаются.
-- CV-результаты на диске, проект в localStorage — **два разных мира**, не связанных между собой.
-- Настройки UI визуализации и CV **не персистятся** — теряются при перезагрузке.
-- **Предложение:** единое хранилище (файл `.floorviz` или SQLite через Tauri) для проекта + ссылок на прогоны + настроек.
+- Снимок проекта в `localStorage` + сохранение в файл через Tauri; недавние пути — отдельный ключ `floorviz_project_recent_paths_v1`.
+- CV-прогоны на диске в `openCV/.runs/cv/`; с проектом связаны через импорт манифестов (`cv_run`), но это не единый «проектный» файл со встроенными прогонами.
+- **Персист пользовательских prefs:** `userPrefsStore` — визуализация + `cvAnalyzeSettings`; отдельно от проекта и от `workspaceStore`.
+- **Предложение:** при росте — file-backed проект + ссылки на `run_id`; при необходимости — экспорт/импорт prefs или привязка prefs к профилю проекта.
 
 ### 8.3 Связь CV → Проект пола
-- Сейчас результаты CV (мм-координаты) **не передаются** автоматически в проект пола (вкладка «Данные»).
-- В UI есть заготовка блока «Медиа и распознавание», но без полноценного review/apply пайплайна в sources.
-- **Предложение:** pipeline CV → извлечение точек (x_mm, y_mm, z_mm) → draft для проекта.
+- Реализован импорт рядов из `analysis_manifest.json`: `list_cv_run_manifests` → `build_cv_manifest_import_rows` → `handleImportCvManifestRows` → источники `kind: "cv_run"`, `draft`, сетка 1×N из выбранного `measureType`.
+- Полная геопривязка к плану пола (X/Y в см без ручного draft) не автоматизирована.
+- **Предложение:** при необходимости — мастер сопоставления координат и предпросмотр до apply.
 
 ### 8.4 Дублирование констант
 - Основные калибровочные значения централизованы в Rust `CalibrationProfile`.
@@ -497,9 +529,10 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 - Каждый вызов Python — новый процесс (`Command::new`). Для LP-солверов (мелкие задачи) это overhead.
 - **Предложение:** для мелких скриптов (plane solvers) — переписать на Rust (linprog или nalgebra), оставить Python только для CV (тяжёлый OpenCV).
 
-### 8.6 Синхронный вызов Python из Rust
-- `run_python_script` блокирует Tauri command handler. Длинный CV-анализ (35+ секунд) блокирует UI.
-- **Предложение:** async с progress events (Tauri events / channels).
+### 8.6 Долгий CV-анализ
+- Основной путь: **фоновый поток** + события `cv-analysis-progress`; UI не блокируется на всё время Python; один активный job (`CV_ANALYSIS_IN_FLIGHT` в Rust).
+- LP-солверы и ArUco по-прежнему синхронные в рамках одного `invoke`.
+- **Обрыв UI:** Python может продолжить работу без фронта; после перезапуска в DEV в консоли подсказка по `list_cv_incomplete_runs` (папки без manifest).
 
 ### 8.7 Standalone-скрипты в openCV/
 - Дублируют функционал `cv_analyze_selected.py` (те же идеи: ExG, ROI, события) — но с другими параметрами и форматами.
@@ -509,10 +542,10 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 - Весь фронтенд — JS (не TypeScript). Нет TypeScript-определений для Tauri-команд.
 - **Предложение:** миграция на TS + auto-generated types из Rust (tauri-specta или ручные `.d.ts`).
 
-### 8.9 Отсутствие центрального «состояния приложения»
-- Нет Redux/Zustand/Context; всё — локальные useState в хуках и компонентах.
-- CV-состояние (>500 строк useState в CVTab.jsx) **не разделяется** с другими вкладками.
-- **Предложение:** выделить CV-стейт в отдельный хук/стор; ввести лёгкий глобальный стор для cross-tab данных.
+### 8.9 Глобальное состояние сессии
+- **Zustand** (`workspaceStore`): CV-сессия (кадры, статус анализа), объект **`cvAnalysisJob`** (фаза, прогресс, runId/outDir), черновик импорта CV, список прогонов; сброс при «Новый проект».
+- **`userPrefsStore`**: персист настроек визуализации и формы параметров CV-анализа (отдельный слой).
+- Тяжёлая бизнес-логика проекта остаётся в `logic` + `useProject`.
 
 ---
 
@@ -530,33 +563,40 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 ║                                                                            ║
 ║  ┌──────────┐   ┌──────────────┐   ┌─────────────────────┐                ║
 ║  │ CVTab    │   │ProjectEditor │   │ VisualizationTab    │                ║
-║  │          │   │              │   │  ├─SurfaceView(R3F) │                ║
-║  │ Файлы,   │   │ Проект,CSV,  │   │  ├─Heatmap2D       │                ║
+║  │ +store   │   │ CSV,манифест │   │  ├─SurfaceView(R3F) │                ║
+║  │ Файлы,   │   │ импорт CV    │   │  ├─Heatmap2D       │                ║
 ║  │ Превью,  │   │ Сетка,Точки  │   │  ├─ProfileSlice    │                ║
 ║  │ Оверлеи  │   │              │   │  └─Legend,Controls  │                ║
 ║  └────┬─────┘   └──────┬───────┘   └────────┬────────────┘                ║
 ║       │                │                     │                             ║
+║       │    workspaceStore + userPrefsStore ← listen(cv-analysis-progress)  ║
+║       │                │                     │                             ║
 ║       │         ┌──────┴───────┐      ┌──────┴──────┐                     ║
-║       │         │ useProject   │      │ useSolver   │ ← useVizState       ║
+║       │         │ useProject   │      │ useSolver   │ ← useVizState(prefs)║
 ║       │         │ (schema +    │      │ (math +     │                     ║
 ║       │         │  source model│      │  Tauri LP)  │                     ║
 ║       │         │  + rebuild   │      │             │                     ║
 ║       │         │  points)     │      │             │                     ║
 ║       │         └──────────────┘      └──────┬──────┘                     ║
 ╚═══════╤══════════════════════════════════════╤════════════════════════════╝
-        │ invoke()                             │ invoke()
+        │ invoke()          listen(cv-analysis-progress)
         ▼                                      ▼
 ╔══════════════════════════════════════════════════════════════════════════════╗
 ║                        RUST BACKEND (src-tauri/lib.rs)                     ║
 ║                                                                            ║
-║  Команды:  list_cv_videos, analyze_cv_videos, detect_aruco_on_frame,      ║
-║            detect_aruco_video_sampled, read_image_data_url,                ║
-║            compute_supporting_plane, compute_optimal_leveling_plane,       ║
-║            list_media_files                                                ║
+║  Команды:  list_cv_videos, start_cv_analysis, analyze_cv_videos (sync),   ║
+║            list_cv_run_manifests, list_cv_incomplete_runs,                 ║
+║            build_cv_manifest_import_rows, detect_aruco_on_frame,          ║
+║            detect_aruco_video_sampled, read_image_data_url,               ║
+║            list_media_files, load_project_file, save_project_file,        ║
+║            compute_supporting_plane, compute_optimal_leveling_plane         ║
 ║                                                                            ║
-║  Функции:  resolve_python_script, run_python_script,                      ║
+║  События:  emit("cv-analysis-progress", …) — прогресс/финал CV job        ║
+║                                                                            ║
+║  Внутреннее: resolve_python_script, run_python_script,                    ║
 ║            run_python_script_in_dir, create_unique_cv_run_dir,            ║
-║            list_debug_frames, save_aruco_calibration_to_run_dir           ║
+║            list_debug_frames, parse_manifest_v2_frames,                   ║
+║            save_aruco_calibration_to_run_dir                                ║
 ╚═══════╤════════════════════════════╤═════════════════════════════════════╝
         │ stdin JSON                 │ stdin JSON
         │ + cwd = run_dir            │
@@ -572,7 +612,7 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 ║                    ║    ║                               ║
 ║ stdin: {inputs,    ║    ╚═══════════════════════════════╝
 ║  aruco params,...} ║
-║ stdout: прогресс   ║
+║ stdout: __FLOORVIZ_CV__ JSON (прогресс) ║
 ║ disk: manifest,    ║
 ║  CSV, PNG, JSON    ║
 ╚════════╤═══════════╝
@@ -594,4 +634,4 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 
 ---
 
-*Документ актуализирован: 2026-03-24. Для актуализации — пересмотреть при изменении архитектуры.*
+*Документ синхронизирован с текущим кодом: async CV (`start_cv_analysis`, события, `cvAnalysisJob`), `userPrefsStore` (виз + analyze settings), `list_cv_incomplete_runs`, manifest v2, Zustand workspace, файлы проекта, импорт манифестов. При смене контрактов — обновить §3.1, §4.3, §5.1 и список команд в §9.*

@@ -31,6 +31,20 @@ from aruco_calibration import find_homography_for_video_analysis
 _pipeline_log_fp = None
 _pipeline_jsonl_fp = None
 
+# UI progress (Tauri): одна строка stdout = одно JSON-событие с префиксом (остальной stdout не трогаем).
+FLOORVIZ_CV_UI_PREFIX = "__FLOORVIZ_CV__"
+_last_cv_ui_run_id: str = ""
+
+
+def emit_cv_ui_event(run_id: Optional[str], **kwargs) -> None:
+    """Событие для Rust → Tauri emit (не смешивать с обычными print)."""
+    rid = (run_id or "").strip()
+    if not rid:
+        return
+    payload = {"schemaVersion": 1, "channel": "cv-progress", "runId": rid, **kwargs}
+    sys.stdout.write(FLOORVIZ_CV_UI_PREFIX + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
 
 class TimingStats:
     """Накопление wall-clock (perf_counter) по именованным блокам."""
@@ -1538,6 +1552,7 @@ def process_video(
     floor_height_coeffs=None,
     timing_stats: Optional[TimingStats] = None,
     debug_scan_manifest_rows: Optional[list] = None,
+    cv_ui_run_id: str = "",
 ):
     timing = TimingStats()
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
@@ -1995,6 +2010,18 @@ def process_video(
                 f"[{video_path.name}] прогресс: прочитано кадров с диска={read_frames}, "
                 f"анализируемый индекс={frame_idx}, laser_on={laser_on}"
             )
+            if cv_ui_run_id:
+                emit_cv_ui_event(
+                    cv_ui_run_id,
+                    status="running",
+                    stage="scanning",
+                    message=f"{video_path.name}: кадров с диска ≈ {read_frames}",
+                    progress={
+                        "current": read_frames,
+                        "total": int(n_frames_hint) if n_frames_hint and n_frames_hint > 0 else None,
+                        "phase": "frames",
+                    },
+                )
 
         analysis = analyze_frame(frame, timing=timing)
         if _cfg.log_resid_std_per_frame:
@@ -2078,7 +2105,9 @@ def process_video(
 
 
 def main():
+    global _last_cv_ui_run_id
     open_pipeline_logging()
+    _last_cv_ui_run_id = ""
     try:
         _main_inner()
     finally:
@@ -2086,7 +2115,9 @@ def main():
 
 
 def _main_inner():
+    global _last_cv_ui_run_id
     payload = read_stdin_payload()
+    _last_cv_ui_run_id = str(payload.get("runId") or "").strip()
     apply_config_from_payload(payload)
     marker_size_mm = _payload_float(payload, "markerSizeMm", EMERGENCY_FALLBACK_MARKER_SIZE_MM)
     gap_mm = _payload_float(payload, "gapMm", EMERGENCY_FALLBACK_GAP_MM)
@@ -2157,6 +2188,13 @@ def _main_inner():
 
     pipeline_log(f"файлов к обработке: {len(video_files)} → {[p.name for p in video_files]}")
     pipeline_event({"stage": "video_list", "count": len(video_files), "files": [p.name for p in video_files]})
+    emit_cv_ui_event(
+        _last_cv_ui_run_id,
+        status="running",
+        stage="starting",
+        message=f"К обработке файлов: {len(video_files)}",
+        progress={"current": 0, "total": len(video_files), "phase": "videos"},
+    )
 
     DEBUG_FRAMES_DIR.mkdir(parents=True, exist_ok=True)
     DEBUG_MASKS_DIR.mkdir(parents=True, exist_ok=True)
@@ -2219,7 +2257,14 @@ def _main_inner():
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
 
-        for video_path in video_files:
+        for vi, video_path in enumerate(video_files):
+            emit_cv_ui_event(
+                _last_cv_ui_run_id,
+                status="running",
+                stage="analyzing",
+                message=f"Видео {vi + 1}/{len(video_files)}: {video_path.name}",
+                progress={"current": vi, "total": len(video_files), "phase": "videos"},
+            )
             process_video(
                 video_path,
                 writer,
@@ -2234,10 +2279,25 @@ def _main_inner():
                 floor_height_coeffs=floor_height_coeffs,
                 timing_stats=run_timing,
                 debug_scan_manifest_rows=debug_scan_videos,
+                cv_ui_run_id=_last_cv_ui_run_id,
+            )
+            emit_cv_ui_event(
+                _last_cv_ui_run_id,
+                status="running",
+                stage="video_done",
+                message=f"Готово: {video_path.name}",
+                progress={"current": vi + 1, "total": len(video_files), "phase": "videos"},
             )
             print(f"Готово: {video_path.name}")
 
     with time_scope(run_timing, "main.write_manifest_and_homography_json"):
+        emit_cv_ui_event(
+            _last_cv_ui_run_id,
+            status="running",
+            stage="writing",
+            message="Запись manifest и отчётов…",
+            progress={"current": len(video_files), "total": len(video_files), "phase": "write"},
+        )
         fps_values = {
             finite_or_none((ev.get("tech") or {}).get("fps"))
             for ev in manifest_frames

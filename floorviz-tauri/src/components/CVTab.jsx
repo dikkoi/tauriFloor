@@ -263,6 +263,9 @@ export function CVTab() {
   const activeFrameIdx = useWorkspaceStore((state) => state.lastCvAnalysis?.ui?.activeFrameIdx ?? 0);
   const setActiveFrameIdx = useWorkspaceStore((state) => state.setActiveFrameIdx);
   const setActiveRunId = useWorkspaceStore((state) => state.setActiveRunId);
+  const cvAnalysisJob = useWorkspaceStore((state) => state.cvAnalysisJob);
+  const setCvAnalysisJob = useWorkspaceStore((state) => state.setCvAnalysisJob);
+  const resetCvAnalysisJob = useWorkspaceStore((state) => state.resetCvAnalysisJob);
 
   const cv = useMemo(
     () => ({ ...emptyCvAnalysis(), ...(lastCvAnalysis || {}) }),
@@ -286,7 +289,8 @@ export function CVTab() {
 
   const [busy, setBusy] = useState(false);
   const [bulkActive, setBulkActive] = useState(false);
-  const [analyzeBusy, setAnalyzeBusy] = useState(false);
+  const analyzeBusy = cvAnalysisJob?.phase === "running";
+  const [, setAnalyzeUiTick] = useState(0);
   /** Параметры `cv_analyze_selected.py` (camelCase); персистятся в userPrefsStore. */
   const analyzeSettings = useUserPrefsStore((s) => s.cvAnalyzeSettings);
   const setCvAnalyzeSettings = useUserPrefsStore((s) => s.setCvAnalyzeSettings);
@@ -826,6 +830,27 @@ export function CVTab() {
     };
   }, [frames, resolveImage]);
 
+  useEffect(() => {
+    if (!analyzeBusy) return;
+    const id = setInterval(() => setAnalyzeUiTick((n) => n + 1), 8000);
+    return () => clearInterval(id);
+  }, [analyzeBusy]);
+
+  const analyzeStallHint =
+    analyzeBusy &&
+    cvAnalysisJob?.lastEventMs &&
+    Date.now() - cvAnalysisJob.lastEventMs > 120000;
+
+  const lastHandledCompletedRunId = useRef(null);
+  useEffect(() => {
+    if (cvAnalysisJob?.phase !== "completed") return;
+    const rid = cvAnalysisJob?.runId;
+    if (!rid || lastHandledCompletedRunId.current === rid) return;
+    lastHandledCompletedRunId.current = rid;
+    setActiveFrameIdx(0);
+    dispatchPreviewTransform({ type: "reset" });
+  }, [cvAnalysisJob?.phase, cvAnalysisJob?.runId, setActiveFrameIdx, dispatchPreviewTransform]);
+
   const handleAnalyze = useCallback(async () => {
     const selectedPaths = Array.from(selected);
     if (!selectedPaths.length) {
@@ -833,7 +858,6 @@ export function CVTab() {
       return;
     }
 
-    setAnalyzeBusy(true);
     setCvAnalysisStatus("loading");
     setCvAnalysisError(null);
     patchCvSession({
@@ -843,6 +867,7 @@ export function CVTab() {
       },
       data: {
         frames: [],
+        lastAnalyzeVideoPaths: selectedPaths,
         arucoResultByFrame: {},
         arucoVideoSampleResult: null,
       },
@@ -858,53 +883,44 @@ export function CVTab() {
         selectedPaths,
         ...analyzeSettings,
       };
-      const result = await invoke("analyze_cv_videos", { request });
-      const normalized = Array.isArray(result?.frames) ? result.frames : [];
-      const outDir = result?.outDir ?? "";
-      setFrames(normalized);
-      patchCvSession({
-        data: {
-          lastAnalyzeVideoPaths: selectedPaths,
-          outDir: typeof outDir === "string" ? outDir : "",
-          arucoVideoSampleResult: null,
-        },
-        ui: {
-          statusLine: normalized.length
-            ? `Анализ завершён • кадров: ${normalized.length}`
-            : "Анализ завершён, но кадры не были созданы.",
-        },
+      const started = await invoke("start_cv_analysis", { request });
+      setCvAnalysisJob({
+        phase: "running",
+        runId: typeof started?.runId === "string" ? started.runId : null,
+        outDir: typeof started?.outDir === "string" ? started.outDir : null,
+        message: "Ожидание процесса Python…",
+        lastEventMs: Date.now(),
       });
-      setActiveRunId(typeof result?.runId === "string" ? result.runId : null);
-      setCvAnalysisStatus("ready");
-      setActiveFrameIdx(0);
-      dispatchPreviewTransform({ type: "reset" });
     } catch (e) {
       const msg = String(e?.message ?? e);
       setFrames([]);
+      resetCvAnalysisJob();
       patchCvSession({
         data: {
           lastAnalyzeVideoPaths: [],
           outDir: "",
         },
         ui: {
-          statusLine: `Ошибка анализа: ${msg}`,
+          statusLine: `Ошибка запуска анализа: ${msg}`,
         },
       });
       setActiveRunId(null);
       setPreviewSrc("");
       setCvAnalysisStatus("error");
       setError(msg);
-    } finally {
-      setAnalyzeBusy(false);
     }
   }, [
     selected,
     analyzeSettings,
     patchCvSession,
+    resetCvAnalysisJob,
     setActiveRunId,
     setActiveFrameIdx,
     setCvAnalysisError,
     setCvAnalysisStatus,
+    setCvAnalysisJob,
+    setError,
+    setFrames,
     setStatusLine,
   ]);
 
@@ -1253,6 +1269,21 @@ export function CVTab() {
             {selectedCount ? ` • выделено: ${selectedCount}` : ""}
             {selectedCount ? ` • ${bulkLabel}` : ""}
           </div>
+          {analyzeBusy && cvAnalysisJob?.message ? (
+            <div className="cvSubtitle" style={{ marginTop: 4 }}>
+              <span className="cvMono">{cvAnalysisJob.stage || "…"}</span> • {cvAnalysisJob.message}
+              {cvAnalysisJob.progress != null &&
+              cvAnalysisJob.progress.total != null &&
+              cvAnalysisJob.progress.current != null
+                ? ` (${cvAnalysisJob.progress.current}/${cvAnalysisJob.progress.total})`
+                : ""}
+            </div>
+          ) : null}
+          {analyzeStallHint ? (
+            <div className="cvSubtitle" style={{ marginTop: 2, color: "#b45309" }}>
+              Долго нет событий прогресса — возможна тяжёлая фаза (калибровка / длинное видео).
+            </div>
+          ) : null}
           <details className="cvAnalyzeSettings">
             <summary className="cvAnalyzeSettingsSummary">Параметры анализа (ROI, пороги, события, отладка)</summary>
             <div className="cvAnalyzeSettingsGrid">

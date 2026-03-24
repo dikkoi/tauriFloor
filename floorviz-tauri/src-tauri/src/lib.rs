@@ -3,10 +3,13 @@ use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose, Engine as _};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 #[tauri::command]
@@ -33,6 +36,14 @@ struct CvRunManifestEntry {
     manifest_version: String,
     created_ms: u64,
     modified_ms: u64,
+}
+
+/// Папка прогона без `analysis_manifest.json` (возможный обрыв / перезапуск UI во время анализа).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvIncompleteRunEntry {
+    run_id: String,
+    run_dir: String,
 }
 
 #[derive(Deserialize)]
@@ -476,6 +487,43 @@ fn list_cv_run_manifests() -> Result<Vec<CvRunManifestEntry>, String> {
     }
 
     out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+    Ok(out)
+}
+
+#[tauri::command]
+fn list_cv_incomplete_runs() -> Result<Vec<CvIncompleteRunEntry>, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    if !runs_dir.is_dir() {
+        return Ok(vec![]);
+    }
+
+    let mut out: Vec<CvIncompleteRunEntry> = Vec::new();
+    for entry in fs::read_dir(&runs_dir).map_err(|e| format!("Не удалось прочитать runs/cv: {}", e))? {
+        let entry = entry.map_err(|e| format!("Ошибка чтения runs/cv: {}", e))?;
+        let run_dir = entry.path();
+        if !run_dir.is_dir() {
+            continue;
+        }
+        let manifest_path = run_dir.join("analysis_manifest.json");
+        if manifest_path.is_file() {
+            continue;
+        }
+        let run_id = run_dir
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        if run_id.is_empty() {
+            continue;
+        }
+        out.push(CvIncompleteRunEntry {
+            run_id: run_id.clone(),
+            run_dir: run_dir.to_string_lossy().to_string(),
+        });
+    }
+
+    out.sort_by(|a, b| a.run_id.cmp(&b.run_id));
     Ok(out)
 }
 
@@ -978,6 +1026,345 @@ struct CvAnalyzeResult {
     run_id: String,
     out_dir: String,
     frames: Vec<CvAnalyzeFrameDto>,
+}
+
+/// Быстрый ответ UI: прогон создаётся, Python стартует в фоне; прогресс — событие `cv-analysis-progress`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvAnalysisStarted {
+    run_id: String,
+    out_dir: String,
+}
+
+/// Префикс строки stdout от Python с JSON UI-события (остальной stdout игнорируется при разборе).
+const CV_UI_STDOUT_PREFIX: &str = "__FLOORVIZ_CV__";
+const CV_PROGRESS_EVENT: &str = "cv-analysis-progress";
+
+static CV_ANALYSIS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct CvAnalysisJobFinishGuard;
+
+impl Drop for CvAnalysisJobFinishGuard {
+    fn drop(&mut self) {
+        CV_ANALYSIS_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+fn collect_cv_analyze_input_paths(request: &CvAnalyzeVideosRequest) -> Result<Vec<String>, String> {
+    if request.selected_paths.is_empty() {
+        return Err("Нужно выбрать хотя бы один файл.".to_string());
+    }
+    let videos_dir = resolve_cv_videos_dir()?;
+    let mut inputs = Vec::<String>::new();
+    for path_str in &request.selected_paths {
+        let path = PathBuf::from(path_str);
+        if !path.is_file() {
+            return Err(format!("Файл не найден: {}", path_str));
+        }
+        if !is_path_inside_dir(&path, &videos_dir) {
+            return Err(format!("Файл не из openCV/videos: {}", path_str));
+        }
+        inputs.push(path.to_string_lossy().to_string());
+    }
+    Ok(inputs)
+}
+
+fn build_cv_analyze_payload_json(
+    run_id: &str,
+    out_dir: &Path,
+    inputs: &[String],
+    request: &CvAnalyzeVideosRequest,
+) -> Result<String, String> {
+    serde_json::to_string(&serde_json::json!({
+        "runId": run_id,
+        "inputs": inputs,
+        "outDir": out_dir.to_string_lossy().to_string(),
+        "markerSizeMm": request.marker_size_mm,
+        "gapMm": request.gap_mm,
+        "arucoDictName": request.aruco_dict_name,
+        "expectedMarkers": request.expected_markers,
+        "initialCalibrationFrameCount": request.initial_calibration_frame_count,
+        "maxMeanAbsErrorCenterDistanceMm": request.max_mean_abs_error_center_distance_mm,
+        "roiCenterWidthPercent": request.roi_center_width_percent,
+        "roiYStartPercent": request.roi_y_start_percent,
+        "roiYEndPercent": request.roi_y_end_percent,
+        "minG": request.min_g,
+        "exgThreshold": request.exg_threshold,
+        "minMaskPixels": request.min_mask_pixels,
+        "maxGapFrames": request.max_gap_frames,
+        "minEventFrames": request.min_event_frames,
+        "minGoodFrames": request.min_good_frames,
+        "saveDebugPngOk": request.save_debug_png_ok,
+        "saveDebugPngBad": request.save_debug_png_bad,
+        "saveDebugMask": request.save_debug_mask,
+        "saveDebugVideo": request.save_debug_video,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))
+}
+
+fn truncate_utf8(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let tail: String = s.chars().rev().take(max_chars).collect::<Vec<_>>().into_iter().rev().collect();
+        format!("…{}", tail)
+    }
+}
+
+/// Хвост stderr: последние `max_lines` строк, затем обрезка по символам (длинные строки OpenCV).
+fn stderr_tail_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
+    let s = s.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = s.lines().collect();
+    let body = if lines.len() <= max_lines {
+        s.to_string()
+    } else {
+        let skip = lines.len() - max_lines;
+        format!(
+            "…({} строк выше пропущено)\n{}",
+            skip,
+            lines[skip..].join("\n")
+        )
+    };
+    if body.chars().count() <= max_chars {
+        body
+    } else {
+        truncate_utf8(&body, max_chars)
+    }
+}
+
+const CV_STDERR_TAIL_LINES: usize = 80;
+const CV_STDERR_TAIL_MAX_CHARS: usize = 24_000;
+
+/// Фон: читает префиксные JSON-строки из stdout, по завершении процесса шлёт финальное событие с кадрами.
+fn run_cv_analysis_job_worker(
+    app: tauri::AppHandle,
+    script_path: PathBuf,
+    payload: String,
+    out_dir: PathBuf,
+    run_id: String,
+) {
+    let _finish = CvAnalysisJobFinishGuard;
+
+    let emit = |v: serde_json::Value| {
+        let _ = app.emit(CV_PROGRESS_EVENT, v);
+    };
+
+    let candidates: Vec<(&str, Vec<&str>)> = vec![("python", vec![]), ("python3", vec![]), ("py", vec!["-3"])];
+    let mut spawn_errors: Vec<String> = Vec::new();
+
+    for (program, extra_args) in candidates {
+        let mut command = Command::new(program);
+        for a in &extra_args {
+            command.arg(a);
+        }
+        command
+            .arg(&script_path)
+            .current_dir(&out_dir)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                spawn_errors.push(format!("{program}: {e}"));
+                continue;
+            }
+        };
+
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                spawn_errors.push(format!("{program}: нет stdin"));
+                continue;
+            }
+        };
+        if let Err(e) = stdin.write_all(payload.as_bytes()) {
+            let _ = child.kill();
+            spawn_errors.push(format!("{program}: запись stdin: {e}"));
+            continue;
+        }
+        drop(stdin);
+
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = thread::spawn(move || -> String {
+            let mut buf = String::new();
+            if let Some(mut err) = stderr_pipe {
+                let _ = err.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let stdout_pipe = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = stderr_handle.join();
+                spawn_errors.push(format!("{program}: нет stdout"));
+                continue;
+            }
+        };
+
+        let reader = BufReader::new(stdout_pipe);
+        for line_res in reader.lines() {
+            let Ok(line) = line_res else {
+                break;
+            };
+            let Some(rest) = line.strip_prefix(CV_UI_STDOUT_PREFIX) else {
+                continue;
+            };
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(obj) = v.as_object_mut() {
+                    if !obj.contains_key("runId") {
+                        obj.insert(
+                            "runId".to_string(),
+                            serde_json::Value::String(run_id.clone()),
+                        );
+                    }
+                }
+                emit(v);
+            }
+        }
+
+        let status = match child.wait() {
+            Ok(s) => s,
+            Err(e) => {
+                let stderr_text = stderr_handle.join().unwrap_or_default();
+                emit(serde_json::json!({
+                    "schemaVersion": 1,
+                    "channel": "cv-progress",
+                    "runId": &run_id,
+                    "status": "failed",
+                    "message": format!("Ошибка ожидания процесса Python: {}", e),
+                    "error": { "code": "WAIT_FAILED", "message": e.to_string() },
+                    "exitCode": serde_json::Value::Null,
+                    "stderrTail": stderr_tail_lines(&stderr_text, CV_STDERR_TAIL_LINES, CV_STDERR_TAIL_MAX_CHARS),
+                    "tsMs": now_ms_u64(),
+                }));
+                return;
+            }
+        };
+
+        let stderr_text = stderr_handle.join().unwrap_or_default();
+        let exit_code = status.code();
+        let success = status.success();
+
+        let frames_result = list_debug_frames(&out_dir);
+        let frames_json = match frames_result {
+            Ok(frames) => serde_json::to_value(&frames).unwrap_or(serde_json::json!([])),
+            Err(e) => {
+                emit(serde_json::json!({
+                    "schemaVersion": 1,
+                    "channel": "cv-progress",
+                    "runId": &run_id,
+                    "status": "failed",
+                    "message": format!("Не удалось прочитать кадры после анализа: {}", e),
+                    "error": { "code": "FRAMES_LIST_FAILED", "message": e },
+                    "exitCode": exit_code,
+                    "stderrTail": stderr_tail_lines(&stderr_text, CV_STDERR_TAIL_LINES, CV_STDERR_TAIL_MAX_CHARS),
+                    "tsMs": now_ms_u64(),
+                }));
+                return;
+            }
+        };
+
+        let stderr_tail = stderr_tail_lines(&stderr_text, CV_STDERR_TAIL_LINES, CV_STDERR_TAIL_MAX_CHARS);
+        if success {
+            emit(serde_json::json!({
+                "schemaVersion": 1,
+                "channel": "cv-progress",
+                "runId": &run_id,
+                "status": "completed",
+                "outDir": out_dir.to_string_lossy().to_string(),
+                "message": "Анализ завершён",
+                "frames": frames_json,
+                "exitCode": exit_code,
+                "stderrTail": stderr_tail,
+                "tsMs": now_ms_u64(),
+            }));
+        } else {
+            let detail = if !stderr_text.trim().is_empty() {
+                truncate_utf8(stderr_text.trim(), 600)
+            } else {
+                format!("Python завершился с кодом {:?}", exit_code)
+            };
+            emit(serde_json::json!({
+                "schemaVersion": 1,
+                "channel": "cv-progress",
+                "runId": &run_id,
+                "status": "failed",
+                "message": detail,
+                "error": { "code": "PYTHON_EXIT", "message": detail },
+                "exitCode": exit_code,
+                "frames": frames_json,
+                "stderrTail": stderr_tail,
+                "tsMs": now_ms_u64(),
+            }));
+        }
+        return;
+    }
+
+    emit(serde_json::json!({
+        "schemaVersion": 1,
+        "channel": "cv-progress",
+        "runId": &run_id,
+        "status": "failed",
+        "message": format!("Не удалось запустить Python: {}", spawn_errors.join(" | ")),
+        "error": { "code": "SPAWN_FAILED", "message": spawn_errors.join(" | ") },
+        "tsMs": now_ms_u64(),
+    }));
+}
+
+#[tauri::command]
+fn start_cv_analysis(app: tauri::AppHandle, request: CvAnalyzeVideosRequest) -> Result<CvAnalysisStarted, String> {
+    let inputs = collect_cv_analyze_input_paths(&request)?;
+    let cv_root = resolve_cv_root_dir()?;
+    let (run_id, out_dir) = create_unique_cv_run_dir(&cv_root, &inputs)?;
+    let payload = build_cv_analyze_payload_json(&run_id, &out_dir, &inputs, &request)?;
+    let script_path = resolve_python_script("cv_analyze_selected.py")?;
+
+    if CV_ANALYSIS_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(
+            "Уже выполняется анализ. Дождитесь завершения или перезапустите приложение.".to_string(),
+        );
+    }
+
+    let app_clone = app.clone();
+    let run_id_thread = run_id.clone();
+    let out_dir_thread = out_dir.clone();
+    thread::Builder::new()
+        .name("floorviz-cv-analysis".to_string())
+        .spawn(move || {
+            run_cv_analysis_job_worker(
+                app_clone,
+                script_path,
+                payload,
+                out_dir_thread,
+                run_id_thread,
+            );
+        })
+        .map_err(|e| {
+            CV_ANALYSIS_IN_FLIGHT.store(false, Ordering::SeqCst);
+            format!("Не удалось запустить поток анализа: {}", e)
+        })?;
+
+    Ok(CvAnalysisStarted {
+        run_id,
+        out_dir: out_dir.to_string_lossy().to_string(),
+    })
 }
 
 fn resolve_cv_root_dir() -> Result<PathBuf, String> {
@@ -1627,57 +2014,12 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
 
 #[tauri::command]
 fn analyze_cv_videos(request: CvAnalyzeVideosRequest) -> Result<CvAnalyzeResult, String> {
-    if request.selected_paths.is_empty() {
-        return Err("Нужно выбрать хотя бы один файл.".to_string());
-    }
-
-    let videos_dir = resolve_cv_videos_dir()?;
+    let inputs = collect_cv_analyze_input_paths(&request)?;
     let cv_root = resolve_cv_root_dir()?;
-
-    // Validate inputs: must be files inside openCV/videos
-    let mut inputs = Vec::<String>::new();
-    for path_str in &request.selected_paths {
-        let path = PathBuf::from(path_str);
-        if !path.is_file() {
-            return Err(format!("Файл не найден: {}", path_str));
-        }
-        if !is_path_inside_dir(&path, &videos_dir) {
-            return Err(format!("Файл не из openCV/videos: {}", path_str));
-        }
-        inputs.push(path.to_string_lossy().to_string());
-    }
-
-    // Create run folder: openCV/.runs/cv/<basename>__HHMMSS/ или bulk_HHMMSS/
     let (run_id, out_dir) = create_unique_cv_run_dir(&cv_root, &inputs)?;
 
     let script_path = resolve_python_script("cv_analyze_selected.py")?;
-    // Видео не копируем в папку прогона: в payload передаются абсолютные пути (inputs),
-    // Python читает файлы напрямую из openCV/videos.
-
-    let payload = serde_json::to_string(&serde_json::json!({
-        "inputs": inputs,
-        "outDir": out_dir.to_string_lossy().to_string(),
-        "markerSizeMm": request.marker_size_mm,
-        "gapMm": request.gap_mm,
-        "arucoDictName": request.aruco_dict_name,
-        "expectedMarkers": request.expected_markers,
-        "initialCalibrationFrameCount": request.initial_calibration_frame_count,
-        "maxMeanAbsErrorCenterDistanceMm": request.max_mean_abs_error_center_distance_mm,
-        "roiCenterWidthPercent": request.roi_center_width_percent,
-        "roiYStartPercent": request.roi_y_start_percent,
-        "roiYEndPercent": request.roi_y_end_percent,
-        "minG": request.min_g,
-        "exgThreshold": request.exg_threshold,
-        "minMaskPixels": request.min_mask_pixels,
-        "maxGapFrames": request.max_gap_frames,
-        "minEventFrames": request.min_event_frames,
-        "minGoodFrames": request.min_good_frames,
-        "saveDebugPngOk": request.save_debug_png_ok,
-        "saveDebugPngBad": request.save_debug_png_bad,
-        "saveDebugMask": request.save_debug_mask,
-        "saveDebugVideo": request.save_debug_video,
-    }))
-    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+    let payload = build_cv_analyze_payload_json(&run_id, &out_dir, &inputs, &request)?;
 
     let _raw = run_python_script_in_dir(&script_path, &payload, &out_dir)?;
 
@@ -1923,8 +2265,10 @@ pub fn run() {
             list_media_files,
             list_cv_videos,
             list_cv_run_manifests,
+            list_cv_incomplete_runs,
             build_cv_manifest_import_rows,
             analyze_cv_videos,
+            start_cv_analysis,
             read_image_data_url,
             detect_aruco_on_frame,
             detect_aruco_video_sampled,

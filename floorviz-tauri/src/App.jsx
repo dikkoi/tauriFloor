@@ -3,7 +3,10 @@
  * Uses useProject(), useVizState(), useSolver(); delegates UI to Editor and VisualizationTab.
  */
 import React, { useState, useEffect } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useProject } from "@/hooks/useProject";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 import { useVizState } from "@/hooks/useVizState";
 import { useSolver } from "@/hooks/useSolver";
 import { ProjectEditor } from "@/components/Editor";
@@ -39,6 +42,46 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  /** Глобально: прогресс CV-анализа (async job + Tauri emit), не теряется при смене вкладок. */
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten;
+    listen("cv-analysis-progress", (event) => {
+      useWorkspaceStore.getState().applyCvAnalysisProgressEvent(event.payload);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      })
+      .catch((err) => {
+        if (import.meta.env.DEV) {
+          console.warn("[floorviz] listen(cv-analysis-progress) failed", err);
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (typeof unlisten === "function") unlisten();
+    };
+  }, []);
+
+  /** DEV: папки прогона без manifest — возможный обрыв при перезагрузке UI во время анализа. */
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    invoke("list_cv_incomplete_runs")
+      .then((rows) => {
+        if (Array.isArray(rows) && rows.length > 0) {
+          console.info(
+            "[floorviz] CV: каталоги без analysis_manifest.json (проверьте при обрыве анализа):",
+            rows
+          );
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const onNewProject = () => projectState.handleNewProject(setWorkspaceTab, viz.setHover);

@@ -50,6 +50,22 @@ export function defaultImportDraft() {
   };
 }
 
+/** Состояние фонового CV-анализа (Tauri events → applyCvAnalysisProgressEvent). */
+export function defaultCvAnalysisJob() {
+  return {
+    phase: "idle",
+    runId: null,
+    outDir: null,
+    progress: null,
+    message: null,
+    stage: null,
+    lastEventMs: null,
+    exitCode: null,
+    error: null,
+    stderrTail: null,
+  };
+}
+
 /**
  * Session / workspace state: живёт пока открыто приложение.
  * UI-мусор и project model сюда не кладём.
@@ -71,6 +87,9 @@ export const useWorkspaceStore = create((set, get) => ({
   // Импорт (только пользовательский ввод), без UI-сообщений.
   importDraft: null,
   importStatus: "idle",
+
+  /** Фоновый job анализа видео (Phase 4 async + cv-analysis-progress). */
+  cvAnalysisJob: defaultCvAnalysisJob(),
 
   setCurrentProjectPath: (currentProjectPath) =>
     set({
@@ -278,6 +297,167 @@ export const useWorkspaceStore = create((set, get) => ({
 
   setImportDraft: (importDraft) => set({ importDraft }),
 
+  setCvAnalysisJob: (patch) =>
+    set((state) => ({
+      cvAnalysisJob: {
+        ...defaultCvAnalysisJob(),
+        ...(state.cvAnalysisJob || {}),
+        ...(patch && typeof patch === "object" ? patch : {}),
+      },
+    })),
+
+  resetCvAnalysisJob: () => set({ cvAnalysisJob: defaultCvAnalysisJob() }),
+
+  /**
+   * События из Rust (`cv-analysis-progress`). channel === cv-progress, schemaVersion === 1.
+   */
+  applyCvAnalysisProgressEvent: (payload) => {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.channel !== "cv-progress") return;
+
+    const status = payload.status;
+    const isDev = typeof import.meta !== "undefined" && import.meta.env?.DEV;
+    if (isDev) {
+      const rid = payload.runId;
+      if (
+        (status === "completed" || status === "failed") &&
+        (rid == null || (typeof rid === "string" && !rid.trim()))
+      ) {
+        console.warn("[floorviz] cv-analysis-progress: финал без runId", payload);
+      } else if (
+        status === "running" &&
+        (rid == null || (typeof rid === "string" && !rid.trim())) &&
+        !(get().cvAnalysisJob?.runId)
+      ) {
+        console.warn("[floorviz] cv-analysis-progress: running без runId и без job.runId", payload);
+      }
+    }
+    const now = Date.now();
+    const prevJob = { ...defaultCvAnalysisJob(), ...(get().cvAnalysisJob || {}) };
+
+    if (
+      prevJob.phase === "running" &&
+      prevJob.runId &&
+      payload.runId &&
+      typeof payload.runId === "string" &&
+      payload.runId !== prevJob.runId
+    ) {
+      return;
+    }
+
+    const jobSlice = {
+      runId:
+        typeof payload.runId === "string" && payload.runId.trim()
+          ? payload.runId.trim()
+          : prevJob.runId,
+      outDir:
+        typeof payload.outDir === "string" && payload.outDir.length
+          ? payload.outDir
+          : prevJob.outDir,
+      progress:
+        payload.progress && typeof payload.progress === "object" ? payload.progress : prevJob.progress,
+      message: typeof payload.message === "string" ? payload.message : prevJob.message,
+      stage: typeof payload.stage === "string" ? payload.stage : prevJob.stage,
+      lastEventMs: now,
+      exitCode: payload.exitCode != null ? payload.exitCode : null,
+      error: payload.error && typeof payload.error === "object" ? payload.error : null,
+      stderrTail: typeof payload.stderrTail === "string" ? payload.stderrTail : null,
+    };
+
+    if (status === "completed") {
+      const frames = Array.isArray(payload.frames) ? payload.frames : [];
+      set((state) => {
+        const prev = { ...emptyCvAnalysis(), ...(state.lastCvAnalysis || {}) };
+        const statusLine = frames.length
+          ? `Анализ завершён • кадров: ${frames.length}`
+          : "Анализ завершён, но кадры не были созданы.";
+        return {
+          cvAnalysisJob: { ...defaultCvAnalysisJob(), ...jobSlice, phase: "completed" },
+          lastCvAnalysis: {
+            ...prev,
+            data: {
+              ...emptyCvAnalysis().data,
+              ...prev.data,
+              frames,
+              runId: typeof payload.runId === "string" ? payload.runId : prev.data?.runId ?? null,
+              outDir: typeof payload.outDir === "string" ? payload.outDir : prev.data?.outDir ?? "",
+              cvAnalysisStatus: "ready",
+              cvAnalysisError: null,
+            },
+            ui: {
+              ...emptyCvAnalysis().ui,
+              ...prev.ui,
+              statusLine,
+            },
+          },
+          activeRunId:
+            typeof payload.runId === "string" && payload.runId.trim()
+              ? payload.runId.trim()
+              : state.activeRunId,
+        };
+      });
+      return;
+    }
+
+    if (status === "failed") {
+      const msg =
+        (payload.error && typeof payload.error.message === "string" && payload.error.message) ||
+        (typeof payload.message === "string" && payload.message) ||
+        "Ошибка анализа";
+      set((state) => {
+        const prev = { ...emptyCvAnalysis(), ...(state.lastCvAnalysis || {}) };
+        return {
+          cvAnalysisJob: { ...defaultCvAnalysisJob(), ...jobSlice, phase: "failed" },
+          lastCvAnalysis: {
+            ...prev,
+            data: {
+              ...emptyCvAnalysis().data,
+              ...prev.data,
+              frames: [],
+              outDir: "",
+              lastAnalyzeVideoPaths: [],
+              cvAnalysisStatus: "error",
+              cvAnalysisError: msg,
+            },
+            ui: {
+              ...emptyCvAnalysis().ui,
+              ...prev.ui,
+              statusLine: `Ошибка анализа: ${msg}`,
+            },
+          },
+          activeRunId: null,
+        };
+      });
+      return;
+    }
+
+    set((state) => {
+      const nextJob = {
+        ...defaultCvAnalysisJob(),
+        ...(state.cvAnalysisJob || {}),
+        ...jobSlice,
+        phase: "running",
+      };
+      if (!state.lastCvAnalysis) {
+        return { cvAnalysisJob: nextJob };
+      }
+      return {
+        cvAnalysisJob: nextJob,
+        lastCvAnalysis: {
+          ...emptyCvAnalysis(),
+          ...state.lastCvAnalysis,
+          ui: {
+            ...emptyCvAnalysis().ui,
+            ...state.lastCvAnalysis.ui,
+            ...(typeof payload.message === "string" && payload.message
+              ? { statusLine: payload.message }
+              : {}),
+          },
+        },
+      };
+    });
+  },
+
   patchImportDraft: (patchOrFn) =>
     set((state) => {
       const base = { ...defaultImportDraft(), ...(state.importDraft || {}) };
@@ -297,5 +477,6 @@ export const useWorkspaceStore = create((set, get) => ({
       lastCvAnalysis: null,
       importDraft: null,
       importStatus: "idle",
+      cvAnalysisJob: defaultCvAnalysisJob(),
     }),
 }));
