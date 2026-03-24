@@ -114,6 +114,7 @@ export default function App() {
           onSurfaceChange={projectState.handleSurfaceChange}
           onZUnitsChange={(zUnits) => patchProject((prev) => ({ ...prev, zUnits }))}
           onImportCsv={onImportCsv}
+          onImportCvManifestRows={projectState.handleImportCvManifestRows}
           importSummary={importSummary}
           onUpdateImportDraft={projectState.handleUpdateImportDraft}
           onApplyImportDraft={projectState.handleApplyImportDraft}

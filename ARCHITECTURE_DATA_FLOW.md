@@ -75,13 +75,13 @@ cursor ver/                          ← корень репозитория
 
 ### 2.2 Вкладка «Данные» — проект измерений пола
 
-**Задача:** управление набором точек измерений (x, y, z), параметрами поверхности, импортом CSV.
+**Задача:** управление проектом измерений, где первичный слой данных — `project.sources`, а `project.points` поддерживается как канонический слой совместимости.
 
 #### Хранилище
 | Что | Где | Формат |
 |-----|-----|--------|
 | Текущий проект | `localStorage['floorviz_project_v1']` | JSON-строка |
-| Список сохранённых проектов | `localStorage['floorviz_projects_v1']` | JSON-массив |
+| Список сохранённых проектов | `localStorage['floorviz_projects_v1']` | JSON-объект (`{ [projectId]: project }`) |
 | Импорт CSV | Файловый диалог браузера | CSV |
 | Экспорт/открытие проекта | Файловый диалог (`<input type="file">`) | JSON |
 | Медиа-папка (просмотр) | Произвольная папка на диске | видео/фото |
@@ -89,14 +89,28 @@ cursor ver/                          ← корень репозитория
 #### Структура проекта (JS)
 ```
 {
-  id, version, name, createdAt, updatedAt,
+  id, schemaVersion, version, name, createdAt, updatedAt,
   zUnits: "mm" | "cm",
   mediaFolder: "...",
-  surface: { widthCm, heightCm, gridStepCm, coverageMode, alphaRadius, levelingTolerance, cutCost, fillCost },
-  sources: [ { id, name, draft: {...}, appliedDraft: {...} } ],
+  surface: { widthCm, heightCm, gridStepCm, coverageMode, alphaRadiusCm, levelingToleranceMm, levelingCutCost, levelingFillCost },
+  sources: [
+    {
+      id, kind, status, name, createdAt, updatedAt,
+      origin: {}, meta: {}, data: {}, projectPoints: [],
+      // transitional legacy-поля для CSV workflow:
+      // grid, draft, appliedDraft, draftDirty, revokedPoints, points, totalPoints
+    }
+  ],
   points: [ { x, y, z, sourceId?, measuredAt? } ]
 }
 ```
+
+**Правила источников и канона:**
+- `schemaVersion` проекта: целое число, текущая версия `1`.
+- `sources` — первичный контейнер входных/сырых данных.
+- В канон попадают только `source.projectPoints` у `source.status === "applied"`.
+- `draft` и `rejected` в `project.points` не попадают.
+- Для безопасной миграции legacy-точки могут сохраняться, если нет источников или при явной опции `preserveOrphanLegacyPoints`.
 
 ### 2.3 Вкладка «Визуализация» — 3D/2D отображение
 
@@ -167,10 +181,10 @@ cursor ver/                          ← корень репозитория
   "inputs": ["/abs/path/video1.mp4", "/abs/path/video2.mp4"],
   "outDir": "/abs/path/openCV/.runs/cv/run_id",
   "roiCenterWidthPercent": 40,
-  "roiYMinPercent": 20, "roiYMaxPercent": 40,
+  "roiYStartPercent": 20, "roiYEndPercent": 40,
   "minG": 80, "exgThreshold": 30,
-  "minMaskPixels": 50, "maxGapFrames": 3, "minGoodFrames": 3,
-  "saveDebugFrames": true, "saveDebugScanVideo": false,
+  "minMaskPixels": 50, "maxGapFrames": 3, "minEventFrames": 2, "minGoodFrames": 3,
+  "saveDebugPngOk": true, "saveDebugPngBad": true, "saveDebugMask": true, "saveDebugVideo": false,
   "markerSizeMm": 30, "gapMm": 60,
   "arucoDictName": "DICT_4X4_50", "expectedMarkers": 4,
   "initialCalibrationFrameCount": 20,
@@ -225,8 +239,10 @@ CVTab.jsx → сводная таблица по видео
 └──────────┬───────────┘
            ▼
 ┌──────────────────────┐
-│  useProject.js       │  parseGridFromCsv() → draft → «Применить» → project.points
-│  (React hook)        │  Сохраняет в localStorage
+│  useProject.js       │  parseGridFromCsv() → makeProjectSource(kind="csv", status="draft")
+│  (React hook)        │  «Применить»/«Отозвать» меняют status и projectPoints source
+│                      │  rebuildProjectPointsFromSources() → project.points
+│                      │  normalizeProjectSchema() + localStorage
 └──────────┬───────────┘
            ▼
 ┌──────────────────────┐
@@ -289,7 +305,9 @@ lib.rs → десериализация в SupportingPlaneResult → фронт�
 | Rust → JS | Возврат из `#[tauri::command]` | JSON (serde, camelCase через `rename_all`) |
 | Ошибки | `Result<T, String>` | строка ошибки |
 
-**Ключевая особенность:** Rust-структуры используют `#[serde(rename_all = "camelCase")]` на части DTO, но `CvAnalyzeFrame` (наиболее тяжёлая структура) использует `snake_case` по умолчанию. В UI обрабатываются **оба варианта** (dual-field reads).
+**Ключевая особенность:** `CvAnalyzeFrame` в Rust сейчас реализован как двухшаговая схема:
+- вход из `analysis_manifest.json` читается через raw-структуру с `snake_case` полями и `alias` для `camelCase`;
+- в UI отдаётся DTO с `#[serde(rename_all = "camelCase")]` (основной контракт фронтенда).
 
 ### 4.2 Rust ↔ Python (stdin/stdout)
 
@@ -320,20 +338,20 @@ lib.rs → десериализация в SupportingPlaneResult → фронт�
 
 ### 5.1 CvAnalyzeFrame — кадр результата CV
 
-Создаётся в Python (`analysis_manifest.json` → `frames[i]`), читается в Rust (`CvAnalyzeFrame`), отдаётся в JS.
+Создаётся в Python (`analysis_manifest.json` → `frames[i]`), читается в Rust как raw-структура, затем преобразуется в DTO и отдаётся в JS.
 
 ```
-Python (snake_case)              Rust (snake_case struct)              JS (dual read)
-─────────────────                ──────────────────────                ─────────────
-raw_frame_path          →        raw_frame_path: Option<String>   →   f.raw_frame_path || f.rawFramePath
-debug_frame_path        →        debug_frame_path: Option<String> →   f.debug_frame_path || f.debugFramePath
-label                   →        label: Option<String>            →   f.label
-video_file              →        video_file: Option<String>       →   f.video_file || f.videoFile
-homography_image_to_world →      homography_image_to_world: ...   →   f.homography_image_to_world || f.homographyImageToWorld
-... (ещё ~30 полей: ROI, метрики линии, bbox, плато, мм-координаты)
+Python manifest                    Rust raw (Deserialize)                     Rust DTO/JS (camelCase)
+──────────────                     ─────────────────────                       ───────────────────────
+raw_frame_path            →        raw_frame_path (+ alias rawFramePath)  →   rawFramePath
+debug_frame_path          →        debug_frame_path (+ alias debugFramePath) → debugFramePath
+debug_mask_path           →        debug_mask_path (+ alias debugMaskPath) →   debugMaskPath
+video_file                →        video_file (+ alias videoFile)          →   videoFile
+homography_image_to_world →        homography_image_to_world (+ alias ...)  →   homographyImageToWorld
+... (~30+ полей ROI/линии/bbox/мм-координат с тем же паттерном)
 ```
 
-**Проблема:** двойные имена полей (snake_case из Python, иногда camelCase из Rust serde), обработка в JS «на оба варианта».
+**Текущее состояние:** основной контракт фронтенда — `camelCase`; совместимость с `snake_case` поддерживается на этапе чтения manifest в Rust (через `alias`), а не как отдельный публичный контракт UI.
 
 ### 5.2 Гомография (H) — матрица 3×3
 
@@ -356,7 +374,11 @@ CVTab.jsx
 ### 5.3 Сетка высот пола
 
 ```
-CSV-файл → parseGridFromCsv → draft → Применить → project.points
+CSV-файл → parseGridFromCsv → source(kind="csv", status="draft", data.grid)
+  ▼
+Применить source → source.status="applied", source.projectPoints=[...]
+  ▼
+rebuildProjectPointsFromSources(project) → project.points (канон совместимости)
   ▼
 buildGridFromProject → { xs: [0,5,10,...], ys: [0,5,10,...], z: [[1.2, 1.3, ...], ...] }
   ▼
@@ -379,11 +401,10 @@ useSolver: refGrid, residualGrid, toleranceStats
 Маркер: 30×30 мм, зазор между маркерами: 60 мм (по умолчанию)
 Сетка 2×2: TL(0,0), TR(90,0), BL(0,90), BR(90,90)
 
-Константы продублированы в:
-  - aruco_calibration.py: MARKER_SIZE_MM=30, GAP_MM=60
-  - height_model.py: те же значения (через параметры)
-  - cv_analyze_selected.py: через config/payload
-  - lib.rs: дефолты в serde (marker_size_mm=30, gap_mm=60)
+Калибровочные константы:
+  - единый источник правды: `CalibrationProfile` в `src-tauri/src/lib.rs`
+  - в Python (`cv_analyze_selected.py`, `aruco_calibration.py`) в штатном потоке читаются из payload
+  - локальные Python-константы используются только как аварийный fallback
 ```
 
 ---
@@ -447,23 +468,24 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 ## 8. Потенциальные точки улучшения (наблюдения)
 
 ### 8.1 Единый протокол данных
-- **snake_case vs camelCase:** Python выдаёт snake_case, часть Rust DTO — camelCase, в JS — двойное чтение. Нет единого контракта.
-- **Предложение:** зафиксировать единую конвенцию (camelCase для всего фронтенд-контракта) с явным маппингом в Rust.
+- **snake_case vs camelCase:** Python по-прежнему пишет `snake_case` в manifest, но Rust нормализует это в `camelCase` DTO для UI. То есть внешний контракт фронтенда уже в основном унифицирован.
+- **Что ещё улучшить:** формализовать этот контракт в одном месте (типизация/схема) и убрать остаточные fallback-риды в UI там, где они больше не нужны.
 
 ### 8.2 Хранение состояния
-- **localStorage** для проекта — хрупко (нет версионирования, нет синхронизации между вкладками, ограничение размера).
+- Проект в localStorage уже имеет `schemaVersion` и нормализацию схемы, но ограничения localStorage (размер/синхронизация) остаются.
 - CV-результаты на диске, проект в localStorage — **два разных мира**, не связанных между собой.
 - Настройки UI визуализации и CV **не персистятся** — теряются при перезагрузке.
 - **Предложение:** единое хранилище (файл `.floorviz` или SQLite через Tauri) для проекта + ссылок на прогоны + настроек.
 
 ### 8.3 Связь CV → Проект пола
 - Сейчас результаты CV (мм-координаты) **не передаются** автоматически в проект пола (вкладка «Данные»).
-- В UI есть mock-элементы («Проанализировать», Inbox, Review Table), но они **не функциональны**.
+- В UI есть заготовка блока «Медиа и распознавание», но без полноценного review/apply пайплайна в sources.
 - **Предложение:** pipeline CV → извлечение точек (x_mm, y_mm, z_mm) → draft для проекта.
 
 ### 8.4 Дублирование констант
-- `MARKER_SIZE_MM=30`, `GAP_MM=60`, `DICT_4X4_50`, `expectedMarkers=4` — продублированы в 4 местах (aruco_calibration.py, height_model.py, cv_analyze_selected.py, lib.rs defaults).
-- **Предложение:** единый источник правды (конфиг-файл или передача через JSON payload всегда).
+- Основные калибровочные значения централизованы в Rust `CalibrationProfile`.
+- В Python для штатного запуска используется payload; fallback-константы оставлены аварийно.
+- **Открытый вопрос:** вынести профиль в внешний конфиг/файл проекта при переходе на file-backed storage.
 
 ### 8.5 Python-запуск
 - Каждый вызов Python — новый процесс (`Command::new`). Для LP-солверов (мелкие задачи) это overhead.
@@ -510,8 +532,10 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 ║       │                │                     │                             ║
 ║       │         ┌──────┴───────┐      ┌──────┴──────┐                     ║
 ║       │         │ useProject   │      │ useSolver   │ ← useVizState       ║
-║       │         │ (localStorage│      │ (math +     │                     ║
-║       │         │  + CSV parse)│      │  Tauri LP)  │                     ║
+║       │         │ (schema +    │      │ (math +     │                     ║
+║       │         │  source model│      │  Tauri LP)  │                     ║
+║       │         │  + rebuild   │      │             │                     ║
+║       │         │  points)     │      │             │                     ║
 ║       │         └──────────────┘      └──────┬──────┘                     ║
 ╚═══════╤══════════════════════════════════════╤════════════════════════════╝
         │ invoke()                             │ invoke()
@@ -564,4 +588,4 @@ components (React UI) ──── зависит от hooks, rendering, logic (
 
 ---
 
-*Документ создан: 2026-03-23. Для актуализации — пересмотреть при изменении архитектуры.*
+*Документ актуализирован: 2026-03-24. Для актуализации — пересмотреть при изменении архитектуры.*

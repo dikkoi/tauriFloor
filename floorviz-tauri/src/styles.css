@@ -899,6 +899,7 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 
 .reviewSetupCard {
   padding: 14px;
+  min-width: 0;
 }
 
 .setupGrid {
@@ -1055,6 +1056,7 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   border: 1px solid #d8e0eb;
   border-radius: 12px;
   background: #ffffff;
+  max-width: 100%;
 }
 
 .reviewTable {
@@ -1067,9 +1069,63 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   overflow-x: auto;
 }
 
+.reviewTableWrap--manifestCollapsed {
+  max-height: 255px;
+  overflow-y: auto;
+}
+
 .reviewTable--draft {
   width: max-content;
   min-width: 0;
+}
+
+.reviewTable--manifest {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+}
+
+.reviewTable--manifest th:nth-child(1),
+.reviewTable--manifest td:nth-child(1) {
+  width: 4%;
+  text-align: center;
+}
+
+.reviewTable--manifest th:nth-child(2),
+.reviewTable--manifest td:nth-child(2) {
+  width: 32%;
+}
+
+.reviewTable--manifest th:nth-child(3),
+.reviewTable--manifest td:nth-child(3) {
+  width: 9%;
+}
+
+.reviewTable--manifest th:nth-child(4),
+.reviewTable--manifest td:nth-child(4) {
+  width: 10%;
+}
+
+.reviewTable--manifest th:nth-child(5),
+.reviewTable--manifest td:nth-child(5) {
+  width: 14%;
+}
+
+.reviewTable--manifest th:nth-child(6),
+.reviewTable--manifest td:nth-child(6) {
+  width: 23%;
+}
+
+.reviewTable--manifest th:nth-child(7),
+.reviewTable--manifest td:nth-child(7) {
+  width: 12%;
+}
+
+.reviewManifestRunName,
+.reviewManifestRunPath {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .reviewTable--draft th,
@@ -1077,6 +1133,21 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   padding: 8px 10px;
   white-space: nowrap;
   vertical-align: middle;
+}
+
+/* Keep import draft table compact enough to avoid page overflow */
+.reviewTable--draftImport th:nth-child(3),
+.reviewTable--draftImport td:nth-child(3) {
+  width: 84px;
+  min-width: 84px;
+}
+
+.reviewTable--draftImport th:nth-child(4),
+.reviewTable--draftImport td:nth-child(4),
+.reviewTable--draftImport th:nth-child(5),
+.reviewTable--draftImport td:nth-child(5) {
+  width: 96px;
+  min-width: 96px;
 }
 
 .reviewTable th,
@@ -1096,6 +1167,19 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.05em;
+}
+
+.reviewTableSort {
+  cursor: pointer;
+  user-select: none;
+}
+
+.reviewTableSort:hover {
+  color: #2b5f9e;
+}
+
+.reviewTableRow--selected td {
+  background: #eaf3ff;
 }
 
 .reviewBottom {
@@ -1260,6 +1344,10 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   align-items: start;
 }
 
+.mediaMockGrid--single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .mediaMockPanel {
   display: grid;
   gap: 10px;
@@ -1299,6 +1387,10 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   border-radius: 9px;
   background: #f8fafc;
   color: #334155;
+}
+
+.reviewTable--draftImport .tableMiniInput--num {
+  min-width: 0;
 }
 
 .reviewMatrixTable {

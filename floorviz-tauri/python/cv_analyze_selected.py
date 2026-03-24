@@ -2,8 +2,11 @@
 # -*- coding: utf-8 -*-
 
 import csv
+import datetime
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -473,6 +476,72 @@ def finite_or_none(value):
     except (TypeError, ValueError):
         return None
     return out if np.isfinite(out) else None
+
+
+def _utc_now_iso8601() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _detect_git_commit() -> Optional[str]:
+    """Best-effort git commit lookup; returns None if unavailable."""
+    env_commit = os.environ.get("GIT_COMMIT") or os.environ.get("VCS_COMMIT") or os.environ.get("COMMIT_SHA")
+    if env_commit:
+        return str(env_commit).strip() or None
+    try:
+        script_dir = Path(__file__).resolve().parent
+        root = script_dir
+        for _ in range(8):
+            if (root / ".git").exists():
+                break
+            if root.parent == root:
+                break
+            root = root.parent
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(root),
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _resolve_tool_version(payload: dict) -> str:
+    for k in ("toolVersion", "appVersion", "version"):
+        v = payload.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return "cv_analyze_selected.py"
+
+
+def _resolve_manifest_schema_path() -> Path:
+    script_dir = Path(__file__).resolve().parent
+    for base in [script_dir] + list(script_dir.parents):
+        candidate = base / "contracts" / "analysis_manifest.schema.json"
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError("Не найден contracts/analysis_manifest.schema.json")
+
+
+def validate_manifest_v2_or_raise(manifest_obj: dict) -> None:
+    schema_path = _resolve_manifest_schema_path()
+    schema_raw = schema_path.read_text(encoding="utf-8")
+    schema = json.loads(schema_raw)
+    try:
+        import jsonschema
+    except Exception as exc:
+        raise RuntimeError(
+            "Для валидации analysis_manifest нужен пакет jsonschema. "
+            "Установите зависимости из openCV/requirements.txt."
+        ) from exc
+    validator = jsonschema.Draft202012Validator(schema)
+    errors = sorted(validator.iter_errors(manifest_obj), key=lambda e: list(e.path))
+    if not errors:
+        return
+    top = errors[0]
+    path_str = ".".join(str(p) for p in top.path) or "<root>"
+    raise ValueError(f"analysis_manifest v2 не прошёл schema validation: {path_str}: {top.message}")
 
 
 def round_for_csv(value):
@@ -1805,48 +1874,92 @@ def process_video(
                 }
             )
 
+            point_coords = {
+                "weightedExg": {
+                    "pixel": {
+                        "x": finite_or_none((float(roi_x0) + float(roi_x1)) / 2.0),
+                        "y": finite_or_none(y_weighted_exg),
+                    },
+                    "worldMm": (
+                        (
+                            lambda w: {
+                                "x": finite_or_none(w[0]),
+                                "y": finite_or_none(w[1]),
+                            }
+                        )(
+                            image_point_xy_to_world_mm(
+                                (float(roi_x0) + float(roi_x1)) / 2.0,
+                                float(y_weighted_exg),
+                                h_i2w,
+                            )
+                        )
+                        if (h_i2w is not None and y_weighted_exg is not None and np.isfinite(float(y_weighted_exg)))
+                        else {"x": None, "y": None}
+                    ),
+                    "floorMm": finite_or_none(metrics["y_weighted_exg_floor_mm"]),
+                },
+                "maskMedian": {
+                    "pixel": {
+                        "x": finite_or_none((float(roi_x0) + float(roi_x1)) / 2.0),
+                        "y": finite_or_none(y_mask_median),
+                    },
+                    "worldMm": (
+                        (
+                            lambda w: {
+                                "x": finite_or_none(w[0]),
+                                "y": finite_or_none(w[1]),
+                            }
+                        )(
+                            image_point_xy_to_world_mm(
+                                (float(roi_x0) + float(roi_x1)) / 2.0,
+                                float(y_mask_median),
+                                h_i2w,
+                            )
+                        )
+                        if (h_i2w is not None and y_mask_median is not None and np.isfinite(float(y_mask_median)))
+                        else {"x": None, "y": None}
+                    ),
+                    "floorMm": finite_or_none(metrics["y_mask_median_floor_mm"]),
+                },
+                # Keep "lineCenter" naming as requested.
+                "lineCenter": {
+                    "pixel": {
+                        "x": finite_or_none(line_center_x),
+                        "y": finite_or_none(line_center_y),
+                    },
+                    "worldMm": {
+                        "x": finite_or_none(line_center_x_mm),
+                        "y": finite_or_none(line_center_y_mm),
+                    },
+                    "floorMm": finite_or_none(metrics["line_center_floor_mm"]),
+                },
+            }
+
             manifest_frames.append(
                 {
-                    "label": debug_name_base,
+                    "eventId": f"ev{event_idx:03d}",
+                    "status": "ok" if status == "OK" else "bad",
                     "videoFile": video_path.name,
-                    "rawFramePath": metrics["raw_frame_path"],
-                    "debugFramePath": metrics["debug_frame_path"],
-                    "debugMaskPath": metrics["debug_mask_path"],
-                    "roiX0": roi_x0,
-                    "roiX1": roi_x1,
-                    "roiY0": roi_y0,
-                    "roiY1": roi_y1,
-                    "yWeightedExg": y_weighted_exg,
-                    "yMaskMedian": y_mask_median,
-                    "yWeightedExgFloorMm": metrics["y_weighted_exg_floor_mm"],
-                    "yMaskMedianFloorMm": metrics["y_mask_median_floor_mm"],
-                    "lineCenterFloorMm": metrics["line_center_floor_mm"],
-                    "lineK": k,
-                    "lineB": b,
-                    "lineCenterX": line_center_x,
-                    "lineCenterY": line_center_y,
-                    # serde rename_all camelCase: line_center_x_mm → lineCenterXMm
-                    "lineCenterXMm": line_center_x_mm,
-                    "lineCenterYMm": line_center_y_mm,
-                    "floorHeightA": (float(floor_height_coeffs.a) if floor_height_coeffs is not None else None),
-                    "floorHeightB": (float(floor_height_coeffs.b) if floor_height_coeffs is not None else None),
-                    "floorHeightC": (float(floor_height_coeffs.c) if floor_height_coeffs is not None else None),
-                    "homographyOk": bool(h_i2w is not None),
-                    "calibrationFrameIdx": cal_report.get("calibration_frame_index"),
-                    "calibrationMaeMm": cal_report.get("mean_abs_error_center_distance_mm"),
-                    "calibrationMethod": cal_report.get("method"),
-                    "calibrationFailureReason": cal_report.get("failure_reason"),
-                    "homographyImageToWorld": cal_report.get("homography_image_to_world")
-                    if cal_report.get("ok")
-                    else None,
-                    "hSource": "centers" if cal_report.get("ok") else None,
-                    "bboxX0": bbox_x0,
-                    "bboxY0": bbox_y0,
-                    "bboxX1": bbox_x1,
-                    "bboxY1": bbox_y1,
-                    "plateauReason": plateau_reason,
-                    "measureFrames": int(len(source_frames)),
-                    "stableFrames": int(len(good_frames)),
+                    "result": point_coords,
+                    "tech": {
+                        "line": {"k": k, "b": b},
+                        "bbox": {"x0": bbox_x0, "y0": bbox_y0, "x1": bbox_x1, "y1": bbox_y1},
+                        "frames": {"measure": int(len(source_frames)), "stable": int(len(good_frames))},
+                        "quality": {"plateauReason": plateau_reason, "statusReason": fail_reason},
+                        "artifacts": {
+                            "rawFrame": metrics["raw_frame_path"],
+                            "debugFrame": metrics["debug_frame_path"],
+                            "mask": metrics["debug_mask_path"],
+                        },
+                        "roi": {"x0": roi_x0, "x1": roi_x1, "y0": roi_y0, "y1": roi_y1},
+                        "timing": {
+                            "startFrame": metrics["start_frame"],
+                            "endFrame": metrics["end_frame"],
+                            "startTimeS": metrics["start_time_s"],
+                            "endTimeS": metrics["end_time_s"],
+                        },
+                        "fps": finite_or_none(fps),
+                    },
                 }
             )
 
@@ -2125,9 +2238,57 @@ def _main_inner():
             print(f"Готово: {video_path.name}")
 
     with time_scope(run_timing, "main.write_manifest_and_homography_json"):
+        fps_values = {
+            finite_or_none((ev.get("tech") or {}).get("fps"))
+            for ev in manifest_frames
+            if finite_or_none((ev.get("tech") or {}).get("fps")) is not None
+        }
+        fps_run = next(iter(fps_values)) if len(fps_values) == 1 else None
+
+        first_cal = calibration_reports[0] if calibration_reports else {}
+        first_roi = (((manifest_frames[0] if manifest_frames else {}).get("tech") or {}).get("roi")) or {}
+        floor_plane = (
+            {
+                "a": float(floor_height_coeffs.a),
+                "b": float(floor_height_coeffs.b),
+                "c": float(floor_height_coeffs.c),
+            }
+            if floor_height_coeffs is not None
+            else None
+        )
+        manifest_v2 = {
+            "manifestVersion": "2.0",
+            "videoFile": (video_files[0].name if len(video_files) == 1 else None),
+            "runMeta": {
+                "createdAt": _utc_now_iso8601(),
+                "toolVersion": _resolve_tool_version(payload),
+                "gitCommit": _detect_git_commit(),
+                "frameStride": int(FRAME_STRIDE),
+                "fps": fps_run,
+                "videoCount": int(len(video_files)),
+            },
+            "calibration": {
+                "ok": bool(first_cal.get("ok")),
+                "failureReason": first_cal.get("failure_reason"),
+                "frameIndex": first_cal.get("calibration_frame_index"),
+                "maeMm": first_cal.get("mean_abs_error_center_distance_mm"),
+                "homographyImageToWorld": first_cal.get("homography_image_to_world")
+                if first_cal.get("ok")
+                else None,
+                "floorPlane": floor_plane,
+                "roi": {
+                    "x0": first_roi.get("x0"),
+                    "x1": first_roi.get("x1"),
+                    "y0": first_roi.get("y0"),
+                    "y1": first_roi.get("y1"),
+                },
+            },
+            "events": manifest_frames,
+        }
+        validate_manifest_v2_or_raise(manifest_v2)
         with open("analysis_manifest.json", "w", encoding="utf-8") as mf:
             json.dump(
-                {"frames": manifest_frames, "debugScanVideos": debug_scan_videos},
+                manifest_v2,
                 mf,
                 ensure_ascii=False,
                 indent=2,

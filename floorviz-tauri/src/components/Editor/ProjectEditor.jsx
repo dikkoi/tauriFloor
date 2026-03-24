@@ -1,7 +1,7 @@
 /**
  * Module: Editor - project data and parameters UI
  */
-import React, { useRef, useState, useMemo } from 'react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
@@ -47,63 +47,6 @@ const mockInboxItems = [
   },
 ];
 
-const mockReviewRows = [
-  {
-    id: 'row-01',
-    file: 'VID_20260308_101245.mp4',
-    kind: 'Ряд',
-    suggestion: 'Row 01',
-    points: 14,
-    summary: '2.1, 2.3, 2.4, 2.5, 2.6',
-    quality: 'Нормально',
-    diff: '-',
-    start: 'x=0 y=0',
-    state: 'Черновик',
-  },
-  {
-    id: 'row-07-rescan',
-    file: 'VID_20260308_101801.mp4',
-    kind: 'Пересъёмка ряда',
-    suggestion: 'Row 07 rescan',
-    points: 13,
-    summary: '1.7, 1.8, MISS, 2.0, 2.1',
-    quality: 'Сомнительно',
-    diff: '+1.4 мм max',
-    start: 'x=0 y=120',
-    state: 'Нужно решить',
-  },
-  {
-    id: 'point-a',
-    file: 'IMG_20260308_102144.jpg',
-    kind: 'Точка',
-    suggestion: 'Point x=60 y=40',
-    points: 1,
-    summary: 'z=2.8',
-    quality: 'Нормально',
-    diff: '+0.2 мм',
-    start: 'x=60 y=40',
-    state: 'Черновик',
-  },
-  {
-    id: 'row-03-bad',
-    file: 'VID_20260308_103006.mp4',
-    kind: 'Ряд',
-    suggestion: 'Archive',
-    points: 9,
-    summary: 'MISS, MISS, 5.2, 0.4',
-    quality: 'Плохой файл',
-    diff: '-',
-    start: 'не задано',
-    state: 'Архив',
-  },
-];
-
-const mockDraftChanges = [
-  'Добавить 2 новых источника в проект поверхности',
-  'Обновить row-07 пересъёмкой после ручного подтверждения',
-  'Оставить 1 файл в архиве без применения',
-];
-
 function statusClass(value) {
   return `status status--${value}`;
 }
@@ -135,6 +78,7 @@ export function ProjectEditor({
   onSurfaceChange,
   onZUnitsChange,
   onImportCsv,
+  onImportCvManifestRows,
   importSummary,
   onUpdateImportDraft,
   onApplyImportDraft,
@@ -144,10 +88,24 @@ export function ProjectEditor({
   const openInputRef = useRef(null);
   const csvInputRef = useRef(null);
   const importDraftRef = useRef(null);
+  const manifestTableWrapRef = useRef(null);
+  const manifestTablePanelRef = useRef(null);
+  const manifestDragRef = useRef({ active: false, startIndex: -1 });
   const [autoScan, setAutoScan] = useState(false);
   const [scanState, setScanState] = useState('Ожидание проверки папки');
   const [mediaItems, setMediaItems] = useState(mockInboxItems);
   const [mediaBusy, setMediaBusy] = useState(false);
+  const [manifestRows, setManifestRows] = useState([]);
+  const [manifestBusy, setManifestBusy] = useState(false);
+  const [manifestState, setManifestState] = useState('Нажми «Обновить», чтобы прочитать .runs/cv');
+  const [manifestTableExpanded, setManifestTableExpanded] = useState(false);
+  const [manifestSort, setManifestSort] = useState({ key: 'createdMs', dir: 'desc' });
+  const [manifestMeasureType, setManifestMeasureType] = useState('lineCenter.floorMm');
+  const [selectedManifestRunIds, setSelectedManifestRunIds] = useState(() => new Set());
+  const [manifestAnchorIndex, setManifestAnchorIndex] = useState(null);
+  const [globalDraftStep, setGlobalDraftStep] = useState(5);
+  const [globalDraftStartCorner, setGlobalDraftStartCorner] = useState('TL');
+  const [globalDraftFillMode, setGlobalDraftFillMode] = useState('rows');
   const mediaFolder = project.mediaFolder || '';
   const measuredPointMap = useMemo(() => {
     const map = new Map();
@@ -266,6 +224,209 @@ export function ProjectEditor({
       setScanState(`Ошибка выбора папки: ${String(e?.message ?? e)}`);
     }
   };
+
+  const handleRefreshManifests = async () => {
+    setManifestBusy(true);
+    setManifestState('Сканирую openCV/.runs/cv...');
+    try {
+      const rows = await invoke('list_cv_run_manifests');
+      const normalized = Array.isArray(rows) ? rows : [];
+      setManifestRows(normalized);
+      setManifestState(
+        normalized.length
+          ? `Найдено прогонов: ${normalized.length}`
+          : 'Манифесты не найдены в openCV/.runs/cv'
+      );
+    } catch (e) {
+      setManifestRows([]);
+      setManifestState(`Ошибка чтения .runs/cv: ${String(e?.message ?? e)}`);
+    } finally {
+      setManifestBusy(false);
+    }
+  };
+
+  const sortedManifestRows = useMemo(() => {
+    const rows = [...manifestRows];
+    const { key, dir } = manifestSort;
+    const factor = dir === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      if (key === 'runId' || key === 'manifestVersion') {
+        const av = String(a?.[key] ?? '');
+        const bv = String(b?.[key] ?? '');
+        return av.localeCompare(bv) * factor;
+      }
+      const av = Number(a?.[key] ?? 0);
+      const bv = Number(b?.[key] ?? 0);
+      return (av - bv) * factor;
+    });
+    return rows;
+  }, [manifestRows, manifestSort]);
+
+  const updateManifestRangeSelection = (fromIndex, toIndex, mode = 'replace') => {
+    if (!sortedManifestRows.length) return;
+    const a = Math.max(0, Math.min(fromIndex, toIndex));
+    const b = Math.min(sortedManifestRows.length - 1, Math.max(fromIndex, toIndex));
+    const rangeIds = new Set(sortedManifestRows.slice(a, b + 1).map((r) => r.runId));
+    setSelectedManifestRunIds((prev) => {
+      if (mode === 'add') {
+        const next = new Set(prev);
+        rangeIds.forEach((id) => next.add(id));
+        return next;
+      }
+      return rangeIds;
+    });
+  };
+
+  const toggleManifestSort = (key) => {
+    setManifestSort((prev) => {
+      if (prev.key === key) {
+        return { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' };
+      }
+      return { key, dir: key === 'createdMs' ? 'desc' : 'asc' };
+    });
+  };
+
+  const sortMark = (key) => {
+    if (manifestSort.key !== key) return '';
+    return manifestSort.dir === 'asc' ? ' ▲' : ' ▼';
+  };
+
+  const handleToggleManifestTable = () => {
+    setManifestTableExpanded((prev) => {
+      const next = !prev;
+      if (!next) {
+        requestAnimationFrame(() => {
+          manifestTableWrapRef.current?.scrollTo?.({ top: 0, behavior: 'smooth' });
+          manifestTableWrapRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        });
+      }
+      return next;
+    });
+  };
+
+  const handleManifestRowPointerDown = (e, row, idx) => {
+    if (e.button !== 0) return;
+    const target = e.target;
+    if (target?.closest?.('button,select,input,a,label')) return;
+    if (e.shiftKey) {
+      const anchor = Number.isFinite(manifestAnchorIndex) ? manifestAnchorIndex : idx;
+      updateManifestRangeSelection(anchor, idx, e.ctrlKey || e.metaKey ? 'add' : 'replace');
+    } else if (e.ctrlKey || e.metaKey) {
+      setSelectedManifestRunIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(row.runId)) next.delete(row.runId);
+        else next.add(row.runId);
+        return next;
+      });
+      setManifestAnchorIndex(idx);
+    } else {
+      setSelectedManifestRunIds(new Set([row.runId]));
+      setManifestAnchorIndex(idx);
+      manifestDragRef.current = { active: true, startIndex: idx };
+    }
+  };
+
+  const allManifestRowsSelected = sortedManifestRows.length > 0 && selectedManifestRunIds.size === sortedManifestRows.length;
+  const someManifestRowsSelected = selectedManifestRunIds.size > 0 && !allManifestRowsSelected;
+
+  const handleToggleManifestRowCheckbox = (runId, checked) => {
+    setSelectedManifestRunIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(runId);
+      else next.delete(runId);
+      return next;
+    });
+  };
+
+  const handleToggleAllManifestRows = (checked) => {
+    if (!checked) {
+      setSelectedManifestRunIds(new Set());
+      return;
+    }
+    setSelectedManifestRunIds(new Set(sortedManifestRows.map((r) => r.runId)));
+  };
+
+  const importManifestPaths = (manifestPaths, contextLabel) => {
+    if (!Array.isArray(manifestPaths) || !manifestPaths.length) {
+      setManifestState('Не удалось определить пути манифестов для импорта.');
+      return;
+    }
+    setManifestBusy(true);
+    setManifestState(`Готовлю импорт: ${contextLabel}...`);
+    invoke('build_cv_manifest_import_rows', {
+      request: {
+        manifestPaths,
+        measureType: manifestMeasureType,
+      },
+    })
+      .then((rows) => {
+        const normalized = Array.isArray(rows) ? rows : [];
+        if (!normalized.length) {
+          setManifestState('Импорт не выполнен: в выбранных манифестах нет значений по этому типу замера.');
+          return;
+        }
+        onImportCvManifestRows?.(normalized, manifestMeasureType, {
+          step: globalDraftStep,
+          startCorner: globalDraftStartCorner,
+          fillMode: globalDraftFillMode,
+        });
+        setManifestState(`Импортировано источников: ${normalized.length} • тип: ${manifestMeasureType}`);
+      })
+      .catch((e) => {
+        setManifestState(`Ошибка импорта выделенных: ${String(e?.message ?? e)}`);
+      })
+      .finally(() => {
+        setManifestBusy(false);
+      });
+  };
+
+  const handleBulkImportSelectedManifests = () => {
+    const selectedCount = selectedManifestRunIds.size;
+    if (selectedCount <= 0) {
+      setManifestState('Сначала выдели строки для оптового импорта.');
+      return;
+    }
+    const selectedRows = sortedManifestRows.filter((row) => selectedManifestRunIds.has(row.runId));
+    const manifestPaths = selectedRows.map((row) => row.manifestPath).filter(Boolean);
+    importManifestPaths(manifestPaths, `${selectedCount} run`);
+  };
+
+  const handleManifestRowPointerEnter = (e, idx) => {
+    const drag = manifestDragRef.current;
+    if (!drag.active) return;
+    if ((e.buttons & 1) !== 1) return;
+    updateManifestRangeSelection(drag.startIndex, idx, 'replace');
+  };
+
+  useEffect(() => {
+    const stopDrag = () => {
+      manifestDragRef.current.active = false;
+    };
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+    return () => {
+      window.removeEventListener('pointerup', stopDrag);
+      window.removeEventListener('pointercancel', stopDrag);
+    };
+  }, []);
+
+  const applyGlobalDraftPatch = (patch) => {
+    importDraftRows.forEach((row) => {
+      onUpdateImportDraft(row.id, patch);
+    });
+  };
+
+  useEffect(() => {
+    const onPointerDown = (e) => {
+      const panel = manifestTablePanelRef.current;
+      if (!panel) return;
+      if (panel.contains(e.target)) return;
+      setSelectedManifestRunIds(new Set());
+      manifestDragRef.current.active = false;
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, []);
 
   return (
     <section className="reviewShell">
@@ -496,83 +657,128 @@ export function ProjectEditor({
           <div className="reviewHint" style={{ marginBottom: 8 }}>
             Пустышка для будущей интеграции анализа фото/видео: сначала файл попадает в очередь, потом анализируется, а результат можно будет перенести в источники проекта.
           </div>
-          <div className="mediaMockGrid">
-            <div className="mediaMockPanel">
-              <div className="mediaMockHeader">
-                <div>
-                  <div className="dataSourceName">Очередь файлов</div>
-                  <div className="reviewHint">Новые и уже просмотренные видео/фото из папки синхронизации.</div>
-                </div>
-                <div className="rowInline">
-                  <button type="button" className="actionBtn actionBtn--ghost" onClick={handleRefreshMediaFolder}>
-                    {mediaBusy ? 'Обновляю...' : 'Обновить папку'}
-                  </button>
-                  <button type="button" className="actionBtn actionBtn--primary">Проанализировать</button>
-                </div>
-              </div>
-              <div className="inboxList">
-                {mediaItems.length === 0 && (
-                  <div className="inboxItem">
-                    <div className="reviewHint">Файлы пока не найдены. Нажми "Обновить папку", чтобы загрузить список из выбранной директории.</div>
-                  </div>
-                )}
-                {mediaItems.map((item) => (
-                  <div key={item.id} className="inboxItem">
-                    <div className="inboxTop">
-                      <span className={statusClass(item.status)}>{item.status}</span>
-                      <div className="inboxTime">{item.time}</div>
-                    </div>
-                    <div className="inboxName">{item.name}</div>
-                    <div className="inboxHint">{item.hint}</div>
-                    <div className="mediaMockMeta">
-                      <span>{item.type === 'video' ? 'Видео' : 'Фото'}</span>
-                      {item.sizeLabel && <span>{item.sizeLabel}</span>}
-                      <span>ID: {item.id}</span>
-                    </div>
-                    <div className="inboxActions" style={{ marginTop: 8 }}>
-                      <button type="button">Открыть</button>
-                      <button type="button">В архив</button>
-                      <button type="button">В источники</button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="mediaMockPanel">
+          <div className="mediaMockGrid mediaMockGrid--single">
+            <div className="mediaMockPanel" ref={manifestTablePanelRef}>
               <div className="mediaMockHeader">
                 <div>
                   <div className="dataSourceName">Результаты анализа</div>
-                  <div className="reviewHint">Черновые результаты до применения в таблицу проекта.</div>
+                  <div className="reviewHint">Список прогонов из openCV/.runs/cv с analysis_manifest.json.</div>
                 </div>
-                <button type="button" className="actionBtn actionBtn--ghost">Повторить анализ</button>
+                <div className="rowInline">
+                  {manifestRows.length > 5 && (
+                    <button
+                      type="button"
+                      className="actionBtn actionBtn--ghost"
+                      onClick={handleToggleManifestTable}
+                    >
+                      {manifestTableExpanded ? 'Свернуть список' : 'Развернуть список'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleBulkImportSelectedManifests}
+                  >
+                    Импорт выделенных ({selectedManifestRunIds.size})
+                  </button>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleRefreshManifests}
+                    disabled={manifestBusy}
+                  >
+                    {manifestBusy ? 'Обновляю…' : 'Обновить'}
+                  </button>
+                </div>
               </div>
-              <div className="reviewTableWrap reviewTableWrap--compact">
-                <table className="reviewTable reviewTable--draft">
+              <div className="reviewHint" style={{ marginBottom: 6 }}>{manifestState}</div>
+              <div
+                ref={manifestTableWrapRef}
+                className={`reviewTableWrap reviewTableWrap--compact ${!manifestTableExpanded ? 'reviewTableWrap--manifestCollapsed' : ''}`}
+              >
+                <table className="reviewTable reviewTable--draft reviewTable--manifest">
                   <thead>
                     <tr>
-                      <th>Файл</th>
-                      <th>Тип</th>
-                      <th>Точек</th>
-                      <th>Качество</th>
-                      <th>Разница</th>
-                      <th>Предложение</th>
-                      <th>Состояние</th>
+                      <th>
+                        <input
+                          type="checkbox"
+                          checked={allManifestRowsSelected}
+                          ref={(el) => {
+                            if (el) el.indeterminate = someManifestRowsSelected;
+                          }}
+                          onChange={(e) => handleToggleAllManifestRows(e.target.checked)}
+                          onClick={(e) => e.stopPropagation()}
+                          title="Выделить/снять все"
+                        />
+                      </th>
+                      <th className="reviewTableSort" onClick={() => toggleManifestSort('runId')}>Run{sortMark('runId')}</th>
+                      <th className="reviewTableSort" onClick={() => toggleManifestSort('eventsCount')}>Events{sortMark('eventsCount')}</th>
+                      <th className="reviewTableSort" onClick={() => toggleManifestSort('manifestVersion')}>Version{sortMark('manifestVersion')}</th>
+                      <th className="reviewTableSort" onClick={() => toggleManifestSort('createdMs')}>Created{sortMark('createdMs')}</th>
+                      <th>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span>Тип замера</span>
+                          <select
+                            className="tableMiniInput tableMiniInput--select"
+                            value={manifestMeasureType}
+                            onChange={(e) => setManifestMeasureType(e.target.value)}
+                            title="Тип замера для всех строк"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <option value="lineCenter.floorMm">lineCenter.floorMm</option>
+                            <option value="maskMedian.floorMm">maskMedian.floorMm</option>
+                            <option value="weightedExg.floorMm">weightedExg.floorMm</option>
+                            <option value="lineCenter.worldMm.y">lineCenter.worldMm.y</option>
+                            <option value="maskMedian.worldMm.y">maskMedian.worldMm.y</option>
+                            <option value="weightedExg.worldMm.y">weightedExg.worldMm.y</option>
+                            <option value="lineCenter.pixel.y">lineCenter.pixel.y</option>
+                            <option value="maskMedian.pixel.y">maskMedian.pixel.y</option>
+                            <option value="weightedExg.pixel.y">weightedExg.pixel.y</option>
+                          </select>
+                        </div>
+                      </th>
+                      <th>Действие</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {mockReviewRows.map((row) => (
-                      <tr key={row.id}>
+                    {manifestRows.length === 0 && (
+                      <tr>
+                        <td colSpan={7}>Прогоны пока не загружены.</td>
+                      </tr>
+                    )}
+                    {sortedManifestRows.map((row, idx) => (
+                      <tr
+                        key={row.runId}
+                        className={selectedManifestRunIds.has(row.runId) ? 'reviewTableRow reviewTableRow--selected' : 'reviewTableRow'}
+                        onPointerDown={(e) => handleManifestRowPointerDown(e, row, idx)}
+                        onPointerEnter={(e) => handleManifestRowPointerEnter(e, idx)}
+                      >
                         <td>
-                          <div className="dataSourceName">{row.file}</div>
-                          <div className="reviewHint">{row.summary}</div>
+                          <input
+                            type="checkbox"
+                            checked={selectedManifestRunIds.has(row.runId)}
+                            onChange={(e) => handleToggleManifestRowCheckbox(row.runId, e.target.checked)}
+                            onClick={(e) => e.stopPropagation()}
+                            title={`Выделить ${row.runId}`}
+                          />
                         </td>
-                        <td>{row.kind}</td>
-                        <td>{row.points}</td>
-                        <td>{row.quality}</td>
-                        <td>{row.diff}</td>
-                        <td>{row.suggestion}</td>
-                        <td>{row.state}</td>
+                        <td>
+                          <div className="dataSourceName reviewManifestRunName" title={row.runId}>{row.runId}</div>
+                          <div className="reviewHint reviewManifestRunPath" title={row.manifestPath}>{row.manifestPath}</div>
+                        </td>
+                        <td>{row.eventsCount}</td>
+                        <td>{row.manifestVersion || '—'}</td>
+                        <td>{formatMediaTime(row.createdMs) || '—'}</td>
+                        <td>{manifestMeasureType}</td>
+                        <td>
+                          <button
+                            type="button"
+                            className="actionBtn actionBtn--ghost tableActionBtn"
+                            onClick={() => importManifestPaths([row.manifestPath], `run ${row.runId}`)}
+                          >
+                            Импорт
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -580,10 +786,6 @@ export function ProjectEditor({
               </div>
               <div className="mediaMockFooter">
                 <div className="reviewHint">Дальше из этого блока можно будет создавать источник, пересъёмку или точечное измерение.</div>
-                <div className="rowInline">
-                  <button type="button" className="actionBtn actionBtn--ghost">Создать источник</button>
-                  <button type="button" className="actionBtn actionBtn--ghost">Сравнить пересъёмку</button>
-                </div>
               </div>
             </div>
           </div>
@@ -594,8 +796,56 @@ export function ProjectEditor({
           <div className="reviewHint" style={{ marginBottom: 8 }}>
             Здесь задаются стартовая точка источника, шаг и способ чтения матрицы перед записью в проект.
           </div>
+          <div className="rowInline" style={{ marginBottom: 8 }}>
+            <label className="ctrl">
+              <div className="lbl">Общий шаг, см</div>
+              <input
+                className="tableMiniInput tableMiniInput--num"
+                type="number"
+                step={Math.max(0.1, Number(project.surface.gridStepCm) || 1)}
+                value={globalDraftStep}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setGlobalDraftStep(next);
+                  applyGlobalDraftPatch({ step: next });
+                }}
+              />
+            </label>
+            <label className="ctrl">
+              <div className="lbl">Общий угол</div>
+              <select
+                className="tableMiniInput tableMiniInput--select"
+                value={globalDraftStartCorner}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setGlobalDraftStartCorner(next);
+                  applyGlobalDraftPatch({ startCorner: next });
+                }}
+              >
+                <option value="TL">Top Left</option>
+                <option value="TR">Top Right</option>
+                <option value="BL">Bottom Left</option>
+                <option value="BR">Bottom Right</option>
+              </select>
+            </label>
+            <label className="ctrl">
+              <div className="lbl">Общее заполнение</div>
+              <select
+                className="tableMiniInput tableMiniInput--select"
+                value={globalDraftFillMode}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setGlobalDraftFillMode(next);
+                  applyGlobalDraftPatch({ fillMode: next });
+                }}
+              >
+                <option value="rows">Rows</option>
+                <option value="columns">Columns</option>
+              </select>
+            </label>
+          </div>
           <div className="reviewTableWrap reviewTableWrap--compact">
-            <table className="reviewTable reviewTable--draft">
+            <table className="reviewTable reviewTable--draft reviewTable--draftImport">
               <thead>
                 <tr>
                   <th>Источник</th>
@@ -622,15 +872,7 @@ export function ProjectEditor({
                       <div className="reviewHint">{row.id}</div>
                     </td>
                     <td>{row.points}</td>
-                    <td>
-                      <input
-                        className="tableMiniInput tableMiniInput--num"
-                        type="number"
-                        step={Math.max(0.1, Number(project.surface.gridStepCm) || 1)}
-                        value={row.step}
-                        onChange={(e) => onUpdateImportDraft(row.id, { step: Number(e.target.value) })}
-                      />
-                    </td>
+                    <td>{row.step}</td>
                     <td>
                       <input
                         className="tableMiniInput tableMiniInput--num"
@@ -649,28 +891,8 @@ export function ProjectEditor({
                         onChange={(e) => onUpdateImportDraft(row.id, { startY: Number(e.target.value) })}
                       />
                     </td>
-                    <td>
-                      <select
-                        className="tableMiniInput tableMiniInput--select"
-                        value={row.startCorner}
-                        onChange={(e) => onUpdateImportDraft(row.id, { startCorner: e.target.value })}
-                      >
-                        <option value="TL">Top Left</option>
-                        <option value="TR">Top Right</option>
-                        <option value="BL">Bottom Left</option>
-                        <option value="BR">Bottom Right</option>
-                      </select>
-                    </td>
-                    <td>
-                      <select
-                        className="tableMiniInput tableMiniInput--select"
-                        value={row.fillMode}
-                        onChange={(e) => onUpdateImportDraft(row.id, { fillMode: e.target.value })}
-                      >
-                        <option value="rows">Rows</option>
-                        <option value="columns">Columns</option>
-                      </select>
-                    </td>
+                    <td>{row.startCorner}</td>
+                    <td>{row.fillMode}</td>
                     <td>
                       <span className={row.status === 'Черновик' ? 'status status--review' : 'status status--new'}>
                         {row.status}

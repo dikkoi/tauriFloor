@@ -432,6 +432,65 @@ export function useProject() {
     }
   }, []);
 
+  const handleImportCvManifestRows = useCallback((rows, measureType, draftDefaults = {}) => {
+    const normalizedRows = Array.isArray(rows) ? rows : [];
+    if (!normalizedRows.length) {
+      setImportSummary("Импорт CV: нет данных для добавления.");
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    setProject((prev) => {
+      let next = { ...prev, updatedAt: nowIso };
+      normalizedRows.forEach((row, idx) => {
+        const values = Array.isArray(row?.values) ? row.values.filter((v) => Number.isFinite(Number(v))).map(Number) : [];
+        if (!values.length) return;
+        const xs = values.map((_, i) => i);
+        const ys = [0];
+        const grid = { xs, ys, z: [values] };
+        const sourceId = `cv-${Date.now()}-${idx}-${Math.floor(Math.random() * 100000)}`;
+        const defaultDraft = {
+          startX: 0,
+          startY: 0,
+          step: Number.isFinite(Number(draftDefaults?.step))
+            ? Math.max(0.1, Number(draftDefaults.step))
+            : Math.max(0.1, Number(prev.surface?.gridStepCm) || 5),
+          startCorner: normalizeStartCorner(draftDefaults?.startCorner),
+          fillMode: normalizeFillMode(draftDefaults?.fillMode),
+        };
+        next = addSourceToProject(
+          next,
+          makeProjectSource({
+            id: sourceId,
+            kind: "cv_run",
+            status: "draft",
+            name: row?.name || `CV ${row?.runId || idx}`,
+            origin: {
+              runId: row?.runId || "",
+              importedAt: nowIso,
+              measureType: measureType || "",
+            },
+            meta: {
+              points: values.length,
+              totalPoints: values.length,
+            },
+            data: { grid },
+            projectPoints: [],
+            importedAt: nowIso,
+            points: values.length,
+            totalPoints: values.length,
+            grid,
+            draft: defaultDraft,
+            draftDirty: true,
+          })
+        );
+      });
+      return rebuildProjectPointsFromSources(next);
+    });
+    setImportSummary(
+      `CV импорт: добавлено источников ${normalizedRows.length}, тип замера ${measureType || "—"}. Настрой координаты и нажми «Применить».`
+    );
+  }, []);
+
   return {
     project,
     setProject,
@@ -455,6 +514,7 @@ export function useProject() {
     handleDeleteSavedProject,
     handleSurfaceChange,
     handleImportCsv,
+    handleImportCvManifestRows,
     handleUpdateImportDraft,
     handleApplyImportDraft,
     handleRevokeImportDraft,

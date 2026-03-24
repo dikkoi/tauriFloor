@@ -24,6 +24,33 @@ struct MediaFileEntry {
     modified_ms: u64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvRunManifestEntry {
+    run_id: String,
+    manifest_path: String,
+    events_count: usize,
+    manifest_version: String,
+    created_ms: u64,
+    modified_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvManifestImportRequest {
+    manifest_paths: Vec<String>,
+    measure_type: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvManifestImportRow {
+    run_id: String,
+    name: String,
+    points: usize,
+    values: Vec<f64>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SupportingPlaneRequest {
@@ -378,6 +405,142 @@ fn list_cv_videos() -> Result<Vec<MediaFileEntry>, String> {
     Ok(files)
 }
 
+#[tauri::command]
+fn list_cv_run_manifests() -> Result<Vec<CvRunManifestEntry>, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    if !runs_dir.is_dir() {
+        return Ok(vec![]);
+    }
+
+    let mut out: Vec<CvRunManifestEntry> = Vec::new();
+    for entry in fs::read_dir(&runs_dir).map_err(|e| format!("Не удалось прочитать папку runs/cv: {}", e))? {
+        let entry = entry.map_err(|e| format!("Ошибка чтения элемента runs/cv: {}", e))?;
+        let run_dir = entry.path();
+        if !run_dir.is_dir() {
+            continue;
+        }
+
+        let manifest_path = run_dir.join("analysis_manifest.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+
+        let metadata = match fs::metadata(&manifest_path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let modified_ms = metadata
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let run_created_ms = fs::metadata(&run_dir)
+            .ok()
+            .and_then(|m| m.created().ok().or_else(|| m.modified().ok()))
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(modified_ms);
+
+        let mut events_count: usize = 0;
+        let mut manifest_version = String::new();
+        if let Ok(raw) = fs::read_to_string(&manifest_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                events_count = v
+                    .get("events")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.len())
+                    .unwrap_or(0);
+                manifest_version = v
+                    .get("manifestVersion")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+
+        let run_id = run_dir
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        out.push(CvRunManifestEntry {
+            run_id,
+            manifest_path: manifest_path.to_string_lossy().to_string(),
+            events_count,
+            manifest_version,
+            created_ms: run_created_ms,
+            modified_ms,
+        });
+    }
+
+    out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+    Ok(out)
+}
+
+fn get_nested_number(root: &serde_json::Value, path: &str) -> Option<f64> {
+    let mut cur = root;
+    for key in path.split('.') {
+        cur = cur.get(key)?;
+    }
+    cur.as_f64()
+}
+
+#[tauri::command]
+fn build_cv_manifest_import_rows(request: CvManifestImportRequest) -> Result<Vec<CvManifestImportRow>, String> {
+    if request.manifest_paths.is_empty() {
+        return Ok(vec![]);
+    }
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    let mut out: Vec<CvManifestImportRow> = Vec::new();
+    for p in &request.manifest_paths {
+        let manifest_path = PathBuf::from(p);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        if !is_path_inside_dir(&manifest_path, &runs_dir) {
+            continue;
+        }
+        let raw = match fs::read_to_string(&manifest_path) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let v: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(x) => x,
+            Err(_) => continue,
+        };
+        let events = v
+            .get("events")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut values: Vec<f64> = Vec::new();
+        for ev in &events {
+            if let Some(x) = get_nested_number(ev, &format!("result.{}", request.measure_type)) {
+                if x.is_finite() {
+                    values.push(x);
+                }
+            }
+        }
+        let run_id = manifest_path
+            .parent()
+            .and_then(|x| x.file_name())
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        let name = format!("CV {} ({})", run_id, request.measure_type);
+        out.push(CvManifestImportRow {
+            run_id,
+            name,
+            points: values.len(),
+            values,
+        });
+    }
+    Ok(out)
+}
+
 fn candidate_script_paths(script_filename: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let script_name = PathBuf::from("python").join(script_filename);
@@ -697,10 +860,116 @@ impl From<CvAnalyzeFrameRaw> for CvAnalyzeFrameDto {
     }
 }
 
-#[derive(Deserialize)]
-struct CvAnalyzeManifest {
-    #[serde(default)]
-    frames: Vec<CvAnalyzeFrameRaw>,
+fn as_i64_opt(v: Option<&serde_json::Value>) -> Option<i64> {
+    v.and_then(|x| x.as_i64())
+}
+
+fn as_f64_opt(v: Option<&serde_json::Value>) -> Option<f64> {
+    v.and_then(|x| x.as_f64())
+}
+
+fn as_str_opt(v: Option<&serde_json::Value>) -> Option<String> {
+    v.and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn as_bool_opt(v: Option<&serde_json::Value>) -> Option<bool> {
+    v.and_then(|x| x.as_bool())
+}
+
+fn as_mat_f64_opt(v: Option<&serde_json::Value>) -> Option<Vec<Vec<f64>>> {
+    let rows = v?.as_array()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let cols = r.as_array()?;
+        let mut row = Vec::with_capacity(cols.len());
+        for c in cols {
+            row.push(c.as_f64()?);
+        }
+        out.push(row);
+    }
+    Some(out)
+}
+
+fn parse_manifest_v2_frames(value: &serde_json::Value) -> Vec<CvAnalyzeFrameRaw> {
+    let Some(events) = value.get("events").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let calibration = value.get("calibration");
+    let cal_ok = as_bool_opt(calibration.and_then(|c| c.get("ok")));
+    let cal_frame_idx = as_i64_opt(calibration.and_then(|c| c.get("frameIndex")));
+    let cal_mae_mm = as_f64_opt(calibration.and_then(|c| c.get("maeMm")));
+    let cal_failure_reason = as_str_opt(calibration.and_then(|c| c.get("failureReason")));
+    let homography = as_mat_f64_opt(calibration.and_then(|c| c.get("homographyImageToWorld")));
+    let floor_plane = calibration.and_then(|c| c.get("floorPlane"));
+    let floor_a = as_f64_opt(floor_plane.and_then(|f| f.get("a")));
+    let floor_b = as_f64_opt(floor_plane.and_then(|f| f.get("b")));
+    let floor_c = as_f64_opt(floor_plane.and_then(|f| f.get("c")));
+
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        let event_id = as_str_opt(ev.get("eventId")).unwrap_or_default();
+        let status = as_str_opt(ev.get("status")).unwrap_or_else(|| "ok".to_string());
+        let label = if !event_id.is_empty() {
+            format!("{}_{}", event_id, status)
+        } else {
+            String::new()
+        };
+        let tech = ev.get("tech");
+        let result = ev.get("result");
+        let artifacts = tech.and_then(|t| t.get("artifacts"));
+        let roi = tech.and_then(|t| t.get("roi"));
+        let bbox = tech.and_then(|t| t.get("bbox"));
+        let line = tech.and_then(|t| t.get("line"));
+
+        let weighted = result.and_then(|r| r.get("weightedExg"));
+        let mask_median = result.and_then(|r| r.get("maskMedian"));
+        let line_center = result.and_then(|r| r.get("lineCenter"));
+
+        let line_center_pixel = line_center.and_then(|x| x.get("pixel"));
+        let line_center_world = line_center.and_then(|x| x.get("worldMm"));
+
+        out.push(CvAnalyzeFrameRaw {
+            raw_frame_path: as_str_opt(artifacts.and_then(|a| a.get("rawFrame"))).unwrap_or_default(),
+            debug_frame_path: as_str_opt(artifacts.and_then(|a| a.get("debugFrame"))).unwrap_or_default(),
+            debug_mask_path: as_str_opt(artifacts.and_then(|a| a.get("mask"))).unwrap_or_default(),
+            label,
+            video_file: as_str_opt(ev.get("videoFile")).or_else(|| as_str_opt(value.get("videoFile"))),
+            roi_x0: as_i64_opt(roi.and_then(|r| r.get("x0"))),
+            roi_x1: as_i64_opt(roi.and_then(|r| r.get("x1"))),
+            roi_y0: as_i64_opt(roi.and_then(|r| r.get("y0"))),
+            roi_y1: as_i64_opt(roi.and_then(|r| r.get("y1"))),
+            y_weighted_exg: as_f64_opt(weighted.and_then(|p| p.get("pixel")).and_then(|p| p.get("y"))),
+            y_ridge_mean: None,
+            y_mask_median: as_f64_opt(mask_median.and_then(|p| p.get("pixel")).and_then(|p| p.get("y"))),
+            y_gauss_subpixel: None,
+            line_k: as_f64_opt(line.and_then(|l| l.get("k"))),
+            line_b: as_f64_opt(line.and_then(|l| l.get("b"))),
+            line_center_x: as_f64_opt(line_center_pixel.and_then(|p| p.get("x"))),
+            line_center_y: as_f64_opt(line_center_pixel.and_then(|p| p.get("y"))),
+            line_center_x_mm: as_f64_opt(line_center_world.and_then(|p| p.get("x"))),
+            line_center_y_mm: as_f64_opt(line_center_world.and_then(|p| p.get("y"))),
+            floor_height_a: floor_a,
+            floor_height_b: floor_b,
+            floor_height_c: floor_c,
+            y_weighted_exg_floor_mm: as_f64_opt(weighted.and_then(|p| p.get("floorMm"))),
+            y_ridge_mean_floor_mm: None,
+            y_mask_median_floor_mm: as_f64_opt(mask_median.and_then(|p| p.get("floorMm"))),
+            y_gauss_subpixel_floor_mm: None,
+            line_center_floor_mm: as_f64_opt(line_center.and_then(|p| p.get("floorMm"))),
+            homography_ok: cal_ok,
+            calibration_frame_idx: cal_frame_idx,
+            calibration_mae_mm: cal_mae_mm,
+            calibration_method: Some("centers".to_string()),
+            calibration_failure_reason: cal_failure_reason.clone(),
+            homography_image_to_world: homography.clone(),
+            h_source: Some("centers".to_string()),
+            bbox_x0: as_f64_opt(bbox.and_then(|b| b.get("x0"))),
+            bbox_y0: as_f64_opt(bbox.and_then(|b| b.get("y0"))),
+            bbox_x1: as_f64_opt(bbox.and_then(|b| b.get("x1"))),
+            bbox_y1: as_f64_opt(bbox.and_then(|b| b.get("y1"))),
+        });
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -836,12 +1105,13 @@ fn lookup_frame_label_from_manifest(run_dir: &Path, raw_path: &Path) -> String {
     let Ok(text) = fs::read_to_string(&manifest_path) else {
         return String::new();
     };
-    let Ok(manifest): Result<CvAnalyzeManifest, _> = serde_json::from_str(&text) else {
+    let Ok(manifest_value): Result<serde_json::Value, _> = serde_json::from_str(&text) else {
         return String::new();
     };
+    let frames = parse_manifest_v2_frames(&manifest_value);
     let raw_str = raw_path.to_string_lossy().to_string();
     let raw_canon = raw_path.canonicalize().ok();
-    for frame in &manifest.frames {
+    for frame in &frames {
         if frame.raw_frame_path == raw_str {
             return frame.label.clone();
         }
@@ -1245,7 +1515,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
     if manifest_path.is_file() {
         let raw =
             fs::read_to_string(&manifest_path).map_err(|e| format!("Не удалось прочитать manifest: {}", e))?;
-        let parsed: CvAnalyzeManifest =
+        let parsed_value: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("Не удалось разобрать manifest: {}", e))?;
         let absolutize = |p: &str| -> String {
             if p.is_empty() {
@@ -1258,7 +1528,7 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
             out_dir.join(pb).to_string_lossy().to_string()
         };
 
-        let mut frames = parsed.frames;
+        let mut frames = parse_manifest_v2_frames(&parsed_value);
         for f in &mut frames {
             f.raw_frame_path = absolutize(&f.raw_frame_path);
             f.debug_frame_path = absolutize(&f.debug_frame_path);
@@ -1609,6 +1879,8 @@ pub fn run() {
             greet,
             list_media_files,
             list_cv_videos,
+            list_cv_run_manifests,
+            build_cv_manifest_import_rows,
             analyze_cv_videos,
             read_image_data_url,
             detect_aruco_on_frame,
