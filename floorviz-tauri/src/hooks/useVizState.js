@@ -1,25 +1,35 @@
 /**
- * Hook: visualization UI state (height exag, palette, view mode, etc.).
+ * Hook: visualization UI state (persisted prefs + transient hover/profile).
  */
 import { useState } from "react";
+import { useUserPrefsStore } from "@/stores/userPrefsStore";
 
 export function useVizState() {
-  const [heightExag, setHeightExag] = useState(5);
-  const [invertZ, setInvertZ] = useState(false);
-  const [invertDelta, setInvertDelta] = useState(false);
-  const [flipX, setFlipX] = useState(false);
-  const [flipY, setFlipY] = useState(false);
-  const [palette, setPalette] = useState({
-    neg: "#2563eb",
-    zero: "#f8fafc",
-    pos: "#ef4444",
-  });
-  const [colorScaleAbs, setColorScaleAbs] = useState(2.0);
-  const [toleranceMode, setToleranceMode] = useState("gradient-markers");
-  const [criticalThreshold, setCriticalThreshold] = useState(2.0);
-  const [showOnlyCritical, setShowOnlyCritical] = useState(false);
-  const [viewMode, setViewMode] = useState("free");
-  const [cameraPanSpeed, setCameraPanSpeed] = useState(2.2);
+  const heightExag = useUserPrefsStore((s) => s.heightExag);
+  const setHeightExag = useUserPrefsStore((s) => s.setHeightExag);
+  const invertZ = useUserPrefsStore((s) => s.invertZ);
+  const setInvertZ = useUserPrefsStore((s) => s.setInvertZ);
+  const invertDelta = useUserPrefsStore((s) => s.invertDelta);
+  const setInvertDelta = useUserPrefsStore((s) => s.setInvertDelta);
+  const flipX = useUserPrefsStore((s) => s.flipX);
+  const setFlipX = useUserPrefsStore((s) => s.setFlipX);
+  const flipY = useUserPrefsStore((s) => s.flipY);
+  const setFlipY = useUserPrefsStore((s) => s.setFlipY);
+  const palette = useUserPrefsStore((s) => s.palette);
+  const setPalette = useUserPrefsStore((s) => s.setPalette);
+  const colorScaleAbs = useUserPrefsStore((s) => s.colorScaleAbs);
+  const setColorScaleAbs = useUserPrefsStore((s) => s.setColorScaleAbs);
+  const toleranceMode = useUserPrefsStore((s) => s.toleranceMode);
+  const setToleranceMode = useUserPrefsStore((s) => s.setToleranceMode);
+  const criticalThreshold = useUserPrefsStore((s) => s.criticalThreshold);
+  const setCriticalThreshold = useUserPrefsStore((s) => s.setCriticalThreshold);
+  const showOnlyCritical = useUserPrefsStore((s) => s.showOnlyCritical);
+  const setShowOnlyCritical = useUserPrefsStore((s) => s.setShowOnlyCritical);
+  const viewMode = useUserPrefsStore((s) => s.viewMode);
+  const setViewMode = useUserPrefsStore((s) => s.setViewMode);
+  const cameraPanSpeed = useUserPrefsStore((s) => s.cameraPanSpeed);
+  const setCameraPanSpeed = useUserPrefsStore((s) => s.setCameraPanSpeed);
+
   const [profileOverlay, setProfileOverlay] = useState(null);
   const [hover, setHover] = useState(null);
 

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { useWorkspaceStore } from "@/stores/workspaceStore";
+import { useWorkspaceStore, emptyCvAnalysis } from "@/stores/workspaceStore";
+import { useUserPrefsStore } from "@/stores/userPrefsStore";
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -246,52 +247,55 @@ function getFrameVideoFile(frame) {
 }
 
 export function CVTab() {
-  const activeFrameIdx = useWorkspaceStore((state) => state.activeFrameIdx);
+  const lastCvAnalysis = useWorkspaceStore((state) => state.lastCvAnalysis);
+  const patchCvSession = useWorkspaceStore((state) => state.patchCvSession);
+  const setFrames = useWorkspaceStore((state) => state.setFrames);
+  const setStatus = useWorkspaceStore((state) => state.setStatus);
+  const setError = useWorkspaceStore((state) => state.setError);
+  const setVideoCatalog = useWorkspaceStore((state) => state.setVideoCatalog);
+  const setSelectedVideoPaths = useWorkspaceStore((state) => state.setSelectedVideoPaths);
+  const setThumbStripMode = useWorkspaceStore((state) => state.setThumbStripMode);
+  const setManualCenters = useWorkspaceStore((state) => state.setManualCenters);
+  const setArucoResultByFrame = useWorkspaceStore((state) => state.setArucoResultByFrame);
+  const setArucoVideoSampleResult = useWorkspaceStore((state) => state.setArucoVideoSampleResult);
+  const setCvAnalysisStatus = useWorkspaceStore((state) => state.setCvAnalysisStatus);
+  const setCvAnalysisError = useWorkspaceStore((state) => state.setCvAnalysisError);
+  const activeFrameIdx = useWorkspaceStore((state) => state.lastCvAnalysis?.ui?.activeFrameIdx ?? 0);
   const setActiveFrameIdx = useWorkspaceStore((state) => state.setActiveFrameIdx);
   const setActiveRunId = useWorkspaceStore((state) => state.setActiveRunId);
-  const setJobStatus = useWorkspaceStore((state) => state.setJobStatus);
-  const [items, setItems] = useState([]);
+
+  const cv = useMemo(
+    () => ({ ...emptyCvAnalysis(), ...(lastCvAnalysis || {}) }),
+    [lastCvAnalysis]
+  );
+  const frames = cv.data?.frames ?? [];
+  const items = cv.catalog?.videoCatalogItems ?? [];
+  const status = cv.ui?.statusLine ?? "Ожидание чтения папки…";
+  const lastAnalyzeVideoPaths = cv.data?.lastAnalyzeVideoPaths ?? [];
+  const lastAnalyzeOutDir = cv.data?.outDir ?? "";
+  const arucoResultByFrame = cv.data?.arucoResultByFrame ?? {};
+  const arucoVideoSampleResult = cv.data?.arucoVideoSampleResult;
+  const thumbStripMode = cv.ui?.thumbStripMode ?? "combined";
+  const selected = useMemo(() => new Set(cv.ui?.selectedVideoPaths ?? []), [cv.ui?.selectedVideoPaths]);
+  const manualCenters = cv.catalog?.manualCenters ?? {};
+
+  const setStatusLine = useCallback(
+    (msg) => setStatus(msg),
+    [setStatus]
+  );
+
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState("Ожидание чтения папки…");
-  const [selected, setSelected] = useState(() => new Set());
   const [bulkActive, setBulkActive] = useState(false);
   const [analyzeBusy, setAnalyzeBusy] = useState(false);
-  /** Параметры `cv_analyze_selected.py` (camelCase как в Rust / stdin JSON). */
-  const [analyzeSettings, setAnalyzeSettings] = useState(() => ({
-    roiCenterWidthPercent: 40,
-    roiYStartPercent: 0,
-    roiYEndPercent: 100,
-    minG: 60,
-    exgThreshold: 60,
-    minMaskPixels: 120,
-    maxGapFrames: 1,
-    minEventFrames: 2,
-    minGoodFrames: 3,
-    saveDebugPngOk: true,
-    saveDebugPngBad: true,
-    saveDebugMask: true,
-    saveDebugVideo: false,
-    markerSizeMm: 30,
-    gapMm: 60,
-    arucoDictName: "DICT_4X4_50",
-    expectedMarkers: 4,
-    initialCalibrationFrameCount: 20,
-    maxMeanAbsErrorCenterDistanceMm: 0.01,
-  }));
-  const [frames, setFrames] = useState([]);
+  /** Параметры `cv_analyze_selected.py` (camelCase); персистятся в userPrefsStore. */
+  const analyzeSettings = useUserPrefsStore((s) => s.cvAnalyzeSettings);
+  const setCvAnalyzeSettings = useUserPrefsStore((s) => s.setCvAnalyzeSettings);
   const [previewSrc, setPreviewSrc] = useState("");
   const [previewMode, setPreviewMode] = useState("raw"); // "raw" | "overlay" | "mask"
   /** null | «frame» — текущий кадр, «video» — обход видео */
   const [arucoBusyMode, setArucoBusyMode] = useState(null);
   const arucoBusy = arucoBusyMode !== null;
-  const [arucoResultByFrame, setArucoResultByFrame] = useState(() => ({}));
-  /** Пути к видео последнего успешного analyze_cv_videos — для ArUco по всему видео (каждый N-й кадр). */
-  const [lastAnalyzeVideoPaths, setLastAnalyzeVideoPaths] = useState(() => []);
-  const [lastAnalyzeOutDir, setLastAnalyzeOutDir] = useState("");
-  const [arucoVideoSampleResult, setArucoVideoSampleResult] = useState(null);
   const [thumbVersion, setThumbVersion] = useState(0); // force rerender when cache fills
-  /** «combined» — одна лента; «perVideo» — отдельная лента на каждый файл (при bulk-анализе). */
-  const [thumbStripMode, setThumbStripMode] = useState("combined");
   const [previewTransform, dispatchPreviewTransform] = useReducer(
     (state, action) => {
       if (action?.type === "reset") return { zoom: 1, pan: { x: 0, y: 0 } };
@@ -366,7 +370,6 @@ export function CVTab() {
     cornerVerts: true,
     cornerAngles: true,
   }));
-  const [manualCenters, setManualCenters] = useState(() => ({})); // key -> {x,y}
   const [ctrlHover, setCtrlHover] = useState(null); // {cx,cy,x,y}
 
   const shellRef = useRef(null);
@@ -388,15 +391,6 @@ export function CVTab() {
       setActiveFrameIdx(frames.length - 1);
     }
   }, [activeFrameIdx, frames.length, setActiveFrameIdx]);
-
-  useEffect(() => {
-    const phase = analyzeBusy ? "analyze" : arucoBusy ? "aruco" : busy ? "scan" : "idle";
-    setJobStatus({
-      phase,
-      message: status,
-      activeFrameIdx,
-    });
-  }, [activeFrameIdx, analyzeBusy, arucoBusy, busy, setJobStatus, status]);
 
   const selectedCount = selected.size;
   const activeFrame = frames?.[activeFrameIdx] ?? null;
@@ -710,15 +704,21 @@ export function CVTab() {
     try {
       const files = await invoke("list_cv_videos");
       const normalized = Array.isArray(files) ? files : [];
-      setItems(normalized);
-      setStatus(normalized.length ? `Файлов: ${normalized.length}` : "Папка пустая.");
+      setVideoCatalog(normalized);
+      patchCvSession((base) => {
+        const keepLine = Array.isArray(base.data?.frames) && base.data.frames.length > 0;
+        if (!keepLine) {
+          return { ui: { statusLine: normalized.length ? `Файлов: ${normalized.length}` : "Папка пустая." } };
+        }
+        return {};
+      });
     } catch (e) {
-      setItems([]);
+      setVideoCatalog([]);
       setStatus(`Ошибка: ${String(e?.message ?? e)}`);
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [patchCvSession, setStatus, setVideoCatalog]);
 
   useEffect(() => {
     load();
@@ -745,12 +745,12 @@ export function CVTab() {
       const root = shellRef.current;
       if (!root) return;
       if (root.contains(e.target)) return;
-      setSelected(new Set());
+      setSelectedVideoPaths([]);
       setBulkActive(false);
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     return () => window.removeEventListener("pointerdown", onPointerDown, true);
-  }, []);
+  }, [setSelectedVideoPaths]);
 
   const sortedItems = useMemo(() => {
     return [...items].sort((a, b) => String(a?.name ?? "").localeCompare(String(b?.name ?? "")));
@@ -829,15 +829,24 @@ export function CVTab() {
   const handleAnalyze = useCallback(async () => {
     const selectedPaths = Array.from(selected);
     if (!selectedPaths.length) {
-      setStatus("Нужно выбрать хотя бы один файл для анализа.");
+      setStatusLine("Нужно выбрать хотя бы один файл для анализа.");
       return;
     }
 
     setAnalyzeBusy(true);
-    setStatus("Запускаю анализ выбранных видео…");
-    setThumbStripMode("combined");
-    setFrames([]);
-    setArucoResultByFrame({});
+    setCvAnalysisStatus("loading");
+    setCvAnalysisError(null);
+    patchCvSession({
+      ui: {
+        statusLine: "Запускаю анализ выбранных видео…",
+        thumbStripMode: "combined",
+      },
+      data: {
+        frames: [],
+        arucoResultByFrame: {},
+        arucoVideoSampleResult: null,
+      },
+    });
     setPreviewSrc("");
     setActiveFrameIdx(0);
     setPreviewMode("raw");
@@ -851,30 +860,53 @@ export function CVTab() {
       };
       const result = await invoke("analyze_cv_videos", { request });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
-      setFrames(normalized);
-      setActiveRunId(typeof result?.runId === "string" ? result.runId : "");
       const outDir = result?.outDir ?? "";
-      setLastAnalyzeVideoPaths(selectedPaths);
-      setLastAnalyzeOutDir(typeof outDir === "string" ? outDir : "");
-      setArucoVideoSampleResult(null);
-      setStatus(
-        normalized.length
-          ? `Анализ завершён • кадров: ${normalized.length}`
-          : "Анализ завершён, но кадры не были созданы."
-      );
+      setFrames(normalized);
+      patchCvSession({
+        data: {
+          lastAnalyzeVideoPaths: selectedPaths,
+          outDir: typeof outDir === "string" ? outDir : "",
+          arucoVideoSampleResult: null,
+        },
+        ui: {
+          statusLine: normalized.length
+            ? `Анализ завершён • кадров: ${normalized.length}`
+            : "Анализ завершён, но кадры не были созданы.",
+        },
+      });
+      setActiveRunId(typeof result?.runId === "string" ? result.runId : null);
+      setCvAnalysisStatus("ready");
       setActiveFrameIdx(0);
       dispatchPreviewTransform({ type: "reset" });
     } catch (e) {
+      const msg = String(e?.message ?? e);
       setFrames([]);
-      setActiveRunId("");
-      setLastAnalyzeVideoPaths([]);
-      setLastAnalyzeOutDir("");
+      patchCvSession({
+        data: {
+          lastAnalyzeVideoPaths: [],
+          outDir: "",
+        },
+        ui: {
+          statusLine: `Ошибка анализа: ${msg}`,
+        },
+      });
+      setActiveRunId(null);
       setPreviewSrc("");
-      setStatus(`Ошибка анализа: ${String(e?.message ?? e)}`);
+      setCvAnalysisStatus("error");
+      setError(msg);
     } finally {
       setAnalyzeBusy(false);
     }
-  }, [selected, analyzeSettings, setActiveRunId, setActiveFrameIdx]);
+  }, [
+    selected,
+    analyzeSettings,
+    patchCvSession,
+    setActiveRunId,
+    setActiveFrameIdx,
+    setCvAnalysisError,
+    setCvAnalysisStatus,
+    setStatusLine,
+  ]);
 
   const arucoParamsBase = useMemo(
     () => ({
@@ -895,11 +927,11 @@ export function CVTab() {
   const handleArucoDetect = useCallback(async () => {
     const imagePath = activeFrame?.rawFramePath;
     if (!imagePath) {
-      setStatus("Для Aruco нужен оригинальный кадр (raw): сначала запустите анализ видео.");
+      setStatusLine("Для Aruco нужен оригинальный кадр (raw): сначала запустите анализ видео.");
       return;
     }
     setArucoBusyMode("frame");
-    setStatus("Aruco: детекция маркеров на текущем кадре…");
+    setStatusLine("Aruco: детекция маркеров на текущем кадре…");
     try {
       const result = await invoke("detect_aruco_on_frame", {
         request: {
@@ -907,27 +939,30 @@ export function CVTab() {
           ...arucoParamsBase,
         },
       });
-      setArucoResultByFrame((prev) => ({ ...prev, [activeFrameKey]: result }));
+      setArucoResultByFrame({
+        ...(cv.data?.arucoResultByFrame || {}),
+        [activeFrameKey]: result,
+      });
       const ok = !!result?.ok;
       const msg = typeof result?.message === "string" ? result.message : "";
       if (ok) {
         setPreviewMode("raw");
         setSvgArucoOverlayOn(true);
       }
-      setStatus(ok ? `Aruco: OK • ${msg}` : `Aruco: ошибка • ${msg || "детекция не выполнена"}`);
+      setStatusLine(ok ? `Aruco: OK • ${msg}` : `Aruco: ошибка • ${msg || "детекция не выполнена"}`);
     } catch (e) {
-      setStatus(`Aruco: ошибка вызова • ${String(e?.message ?? e)}`);
+      setStatusLine(`Aruco: ошибка вызова • ${String(e?.message ?? e)}`);
     } finally {
       setArucoBusyMode(null);
     }
-  }, [activeFrame?.rawFramePath, activeFrameKey, arucoParamsBase]);
+  }, [activeFrame?.rawFramePath, activeFrameKey, arucoParamsBase, cv.data?.arucoResultByFrame, setArucoResultByFrame, setStatusLine]);
 
   /** Обход всех видео последнего анализа (каждый N-й кадр) — отдельная кнопка. */
   const handleArucoVideoSampled = useCallback(async () => {
     if (lastAnalyzeVideoPaths.length === 0) return;
     setArucoBusyMode("video");
     setArucoVideoSampleResult(null);
-    setStatus(`Aruco: обход видео (каждый 10-й кадр), файлов: ${lastAnalyzeVideoPaths.length}…`);
+    setStatusLine(`Aruco: обход видео (каждый 10-й кадр), файлов: ${lastAnalyzeVideoPaths.length}…`);
     try {
       const outJson =
         lastAnalyzeOutDir && typeof lastAnalyzeOutDir === "string"
@@ -948,17 +983,17 @@ export function CVTab() {
       const aggAll = pickAruco(result, "aggregateAllVideos", "aggregate_all_videos");
       const bk = aggAll?.by_key ?? aggAll?.byKey;
       const nKeys = bk && typeof bk === "object" ? Object.keys(bk).length : 0;
-      setStatus(
+      setStatusLine(
         ok
           ? `Aruco (видео): OK • ${msg} • видео: ${nv} • метрик в сводке: ${nKeys}${outJson ? ` • JSON: aruco_video_sample.json` : ""}`
           : `Aruco (видео): ${msg || "ошибка"}`
       );
     } catch (e) {
-      setStatus(`Aruco (видео): ошибка • ${String(e?.message ?? e)}`);
+      setStatusLine(`Aruco (видео): ошибка • ${String(e?.message ?? e)}`);
     } finally {
       setArucoBusyMode(null);
     }
-  }, [arucoParamsBase, lastAnalyzeVideoPaths, lastAnalyzeOutDir]);
+  }, [arucoParamsBase, lastAnalyzeOutDir, lastAnalyzeVideoPaths, setArucoVideoSampleResult, setStatusLine]);
 
   useEffect(() => {
     const active = frames?.[activeFrameIdx];
@@ -1046,10 +1081,10 @@ export function CVTab() {
         const coords = getImageCoordsFromPointer(e);
         if (!coords) return;
         e.preventDefault();
-        setManualCenters((prev) => ({
-          ...prev,
+        setManualCenters({
+          ...(cv.catalog?.manualCenters || {}),
           [activeFrameKey]: { x: coords.x, y: coords.y },
-        }));
+        });
         return;
       }
 
@@ -1067,7 +1102,7 @@ export function CVTab() {
       };
       setPreviewPanning(true);
     },
-    [activeFrameKey, getImageCoordsFromPointer, previewSrc, previewTransform.pan.x, previewTransform.pan.y, previewTransform.zoom]
+    [activeFrameKey, cv.catalog?.manualCenters, getImageCoordsFromPointer, previewSrc, previewTransform.pan.x, previewTransform.pan.y, previewTransform.zoom, setManualCenters]
   );
 
   const handlePreviewPointerMove = useCallback(
@@ -1101,15 +1136,17 @@ export function CVTab() {
     setPreviewPanning(false);
   }, []);
 
-  const applySelection = useCallback((path) => {
-    if (!path) return;
-    setSelected((prev) => {
+  const applySelection = useCallback(
+    (path) => {
+      if (!path) return;
+      const prev = new Set(cv.ui?.selectedVideoPaths ?? []);
       const next = new Set(prev);
       if (dragModeRef.current === "remove") next.delete(path);
       else next.add(path);
-      return next;
-    });
-  }, []);
+      setSelectedVideoPaths([...next]);
+    },
+    [cv.ui?.selectedVideoPaths, setSelectedVideoPaths]
+  );
 
   const handleItemPointerDown = useCallback(
     (e, item) => {
@@ -1154,16 +1191,15 @@ export function CVTab() {
         if (session.didDrag) return;
 
         if (bulkActiveRef.current) {
-          setSelected((prev) => {
-            const next = new Set(prev);
-            if (next.has(session.path)) next.delete(session.path);
-            else next.add(session.path);
-            return next;
-          });
+          const prev = new Set(cv.ui?.selectedVideoPaths ?? []);
+          const next = new Set(prev);
+          if (next.has(session.path)) next.delete(session.path);
+          else next.add(session.path);
+          setSelectedVideoPaths([...next]);
           return;
         }
 
-        setSelected(new Set([session.path]));
+        setSelectedVideoPaths([session.path]);
         setBulkActive(false);
       };
 
@@ -1171,7 +1207,7 @@ export function CVTab() {
       window.addEventListener("pointerup", onUp, true);
       window.addEventListener("pointercancel", onUp, true);
     },
-    [applySelection, selected]
+    [applySelection, cv.ui?.selectedVideoPaths, selected, setSelectedVideoPaths]
   );
 
   const handleItemPointerEnter = useCallback(
@@ -1229,7 +1265,7 @@ export function CVTab() {
                   step={1}
                   value={analyzeSettings.roiCenterWidthPercent}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, roiCenterWidthPercent: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, roiCenterWidthPercent: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1242,7 +1278,7 @@ export function CVTab() {
                   step={1}
                   value={analyzeSettings.roiYStartPercent}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, roiYStartPercent: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, roiYStartPercent: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1255,7 +1291,7 @@ export function CVTab() {
                   step={1}
                   value={analyzeSettings.roiYEndPercent}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, roiYEndPercent: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, roiYEndPercent: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1266,7 +1302,7 @@ export function CVTab() {
                   min={0}
                   max={255}
                   value={analyzeSettings.minG}
-                  onChange={(e) => setAnalyzeSettings((p) => ({ ...p, minG: Number(e.target.value) }))}
+                  onChange={(e) => setCvAnalyzeSettings((p) => ({ ...p, minG: Number(e.target.value) }))}
                 />
               </label>
               <label className="cvField">
@@ -1277,7 +1313,7 @@ export function CVTab() {
                   max={500}
                   value={analyzeSettings.exgThreshold}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, exgThreshold: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, exgThreshold: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1289,7 +1325,7 @@ export function CVTab() {
                   max={1000000}
                   value={analyzeSettings.minMaskPixels}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, minMaskPixels: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, minMaskPixels: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1301,7 +1337,7 @@ export function CVTab() {
                   max={120}
                   value={analyzeSettings.maxGapFrames}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, maxGapFrames: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, maxGapFrames: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1313,7 +1349,7 @@ export function CVTab() {
                   max={1000}
                   value={analyzeSettings.minEventFrames}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, minEventFrames: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, minEventFrames: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1325,7 +1361,7 @@ export function CVTab() {
                   max={1000}
                   value={analyzeSettings.minGoodFrames}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, minGoodFrames: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, minGoodFrames: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1334,7 +1370,7 @@ export function CVTab() {
                   type="checkbox"
                   checked={analyzeSettings.saveDebugPngOk}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, saveDebugPngOk: e.target.checked }))
+                    setCvAnalyzeSettings((p) => ({ ...p, saveDebugPngOk: e.target.checked }))
                   }
                 />
                 <span>Сохранять PNG при OK</span>
@@ -1344,7 +1380,7 @@ export function CVTab() {
                   type="checkbox"
                   checked={analyzeSettings.saveDebugPngBad}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, saveDebugPngBad: e.target.checked }))
+                    setCvAnalyzeSettings((p) => ({ ...p, saveDebugPngBad: e.target.checked }))
                   }
                 />
                 <span>Сохранять PNG при BAD</span>
@@ -1354,7 +1390,7 @@ export function CVTab() {
                   type="checkbox"
                   checked={analyzeSettings.saveDebugMask}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, saveDebugMask: e.target.checked }))
+                    setCvAnalyzeSettings((p) => ({ ...p, saveDebugMask: e.target.checked }))
                   }
                 />
                 <span>Сохранять MASK</span>
@@ -1364,7 +1400,7 @@ export function CVTab() {
                   type="checkbox"
                   checked={analyzeSettings.saveDebugVideo}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, saveDebugVideo: e.target.checked }))
+                    setCvAnalyzeSettings((p) => ({ ...p, saveDebugVideo: e.target.checked }))
                   }
                 />
                 <span>Отладочное видео (overlay по кадрам)</span>
@@ -1378,7 +1414,7 @@ export function CVTab() {
                   step={0.1}
                   value={analyzeSettings.markerSizeMm}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, markerSizeMm: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, markerSizeMm: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1391,7 +1427,7 @@ export function CVTab() {
                   step={1}
                   value={analyzeSettings.gapMm}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, gapMm: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, gapMm: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1403,7 +1439,7 @@ export function CVTab() {
                   max={50}
                   value={analyzeSettings.expectedMarkers}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, expectedMarkers: Number(e.target.value) }))
+                    setCvAnalyzeSettings((p) => ({ ...p, expectedMarkers: Number(e.target.value) }))
                   }
                 />
               </label>
@@ -1415,7 +1451,7 @@ export function CVTab() {
                   max={200}
                   value={analyzeSettings.initialCalibrationFrameCount}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({
+                    setCvAnalyzeSettings((p) => ({
                       ...p,
                       initialCalibrationFrameCount: Number(e.target.value),
                     }))
@@ -1431,7 +1467,7 @@ export function CVTab() {
                   step={0.001}
                   value={analyzeSettings.maxMeanAbsErrorCenterDistanceMm}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({
+                    setCvAnalyzeSettings((p) => ({
                       ...p,
                       maxMeanAbsErrorCenterDistanceMm: Number(e.target.value),
                     }))
@@ -1444,7 +1480,7 @@ export function CVTab() {
                   type="text"
                   value={analyzeSettings.arucoDictName}
                   onChange={(e) =>
-                    setAnalyzeSettings((p) => ({ ...p, arucoDictName: e.target.value.trim() || "DICT_4X4_50" }))
+                    setCvAnalyzeSettings((p) => ({ ...p, arucoDictName: e.target.value.trim() || "DICT_4X4_50" }))
                   }
                 />
               </label>

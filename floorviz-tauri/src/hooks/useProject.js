@@ -123,12 +123,14 @@ export function useProject() {
       setError("");
       if (setHover) setHover(null);
       setImportSummary("CSV еще не импортировался.");
+      useWorkspaceStore.getState().resetWorkspace();
+      setCurrentProjectPath("");
       const fresh = makeProject("Новый проект");
       setProject(fresh);
       setSavedProjectId(fresh.id);
       if (setWorkspaceTab) setWorkspaceTab("data");
     },
-    []
+    [setCurrentProjectPath]
   );
 
   const handleSaveProject = useCallback(() => {
@@ -179,6 +181,7 @@ export function useProject() {
         if (!selectedPath) return;
         const raw = await invoke("load_project_file", { path: selectedPath });
         const opened = normalizeProjectSchema(raw);
+        useWorkspaceStore.getState().resetWorkspace();
         setProject(opened);
         const current = readRecentProjectPaths();
         const next = writeRecentProjectPaths([selectedPath, ...current]);
@@ -200,6 +203,7 @@ export function useProject() {
       try {
         const raw = await invoke("load_project_file", { path: savedProjectIdVal });
         const opened = normalizeProjectSchema(raw);
+        useWorkspaceStore.getState().resetWorkspace();
         setProject(opened);
         const current = readRecentProjectPaths();
         const next = writeRecentProjectPaths([savedProjectIdVal, ...current]);
@@ -221,6 +225,7 @@ export function useProject() {
       try {
         const raw = await invoke("load_project_file", { path: id });
         const opened = normalizeProjectSchema(raw);
+        useWorkspaceStore.getState().resetWorkspace();
         setProject(opened);
         const current = readRecentProjectPaths();
         const next = writeRecentProjectPaths([id, ...current]);

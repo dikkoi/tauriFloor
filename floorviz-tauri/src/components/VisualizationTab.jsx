@@ -1,7 +1,7 @@
 /**
  * Visualization tab: sidebar controls + 3D/2D views and profile.
  */
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   getLevelingToleranceMm,
   getLevelingCutCost,
@@ -10,6 +10,8 @@ import {
 import { SurfaceView, ViewControls, ProfileSliceView } from "@/components/ThreeView";
 import { Heatmap2DDiscrete } from "@/components/Heatmap";
 import { getTooltipStyle } from "@/components/Heatmap/heatmapUtils.js";
+
+const SLIDER_DEBOUNCE_MS = 300;
 
 export function VisualizationTab({
   project,
@@ -80,6 +82,62 @@ export function VisualizationTab({
     hover,
     setHover,
   } = viz;
+
+  /** Range-слайдеры: мгновенный превью в 3D, запись в persist/store после паузы. */
+  const [liveColorScaleAbs, setLiveColorScaleAbs] = useState(colorScaleAbs);
+  const colorScaleTimerRef = useRef(null);
+  useEffect(() => {
+    setLiveColorScaleAbs(colorScaleAbs);
+  }, [colorScaleAbs]);
+  useEffect(
+    () => () => {
+      if (colorScaleTimerRef.current != null) clearTimeout(colorScaleTimerRef.current);
+    },
+    []
+  );
+
+  const onColorScaleRangeChange = (next) => {
+    const v = Number(next);
+    setLiveColorScaleAbs(v);
+    if (colorScaleTimerRef.current != null) clearTimeout(colorScaleTimerRef.current);
+    colorScaleTimerRef.current = setTimeout(() => {
+      colorScaleTimerRef.current = null;
+      setColorScaleAbs(v);
+    }, SLIDER_DEBOUNCE_MS);
+  };
+
+  const [liveCameraPanSpeed, setLiveCameraPanSpeed] = useState(cameraPanSpeed);
+  const panTimerRef = useRef(null);
+  useEffect(() => {
+    setLiveCameraPanSpeed(cameraPanSpeed);
+  }, [cameraPanSpeed]);
+  useEffect(
+    () => () => {
+      if (panTimerRef.current != null) clearTimeout(panTimerRef.current);
+    },
+    []
+  );
+
+  const onCameraPanRangeChange = (next) => {
+    const v = Number(next);
+    setLiveCameraPanSpeed(v);
+    if (panTimerRef.current != null) clearTimeout(panTimerRef.current);
+    panTimerRef.current = setTimeout(() => {
+      panTimerRef.current = null;
+      setCameraPanSpeed(v);
+    }, SLIDER_DEBOUNCE_MS);
+  };
+
+  const onCameraPanNumberChange = (next) => {
+    const v = Number(next);
+    if (panTimerRef.current != null) {
+      clearTimeout(panTimerRef.current);
+      panTimerRef.current = null;
+    }
+    setLiveCameraPanSpeed(v);
+    setCameraPanSpeed(v);
+  };
+
   return (
     <div className="vizLayout">
       <aside className="vizSidebar">
@@ -224,16 +282,16 @@ export function VisualizationTab({
                   min="0.2"
                   max="6"
                   step="0.2"
-                  value={cameraPanSpeed}
-                  onChange={(e) => setCameraPanSpeed(Number(e.target.value))}
+                  value={liveCameraPanSpeed}
+                  onChange={(e) => onCameraPanRangeChange(e.target.value)}
                 />
                 <input
                   type="number"
                   min="0.2"
                   max="6"
                   step="0.2"
-                  value={cameraPanSpeed}
-                  onChange={(e) => setCameraPanSpeed(Number(e.target.value))}
+                  value={liveCameraPanSpeed}
+                  onChange={(e) => onCameraPanNumberChange(e.target.value)}
                 />
               </div>
             </div>
@@ -294,7 +352,7 @@ export function VisualizationTab({
                   <span className="miniLbl">Масштаб цвета Δ (мм)</span>
                   <div className="rangeReadout">
                     <span>0 = белый</span>
-                    <span>±{colorScaleAbs.toFixed(1)} = крайний цвет</span>
+                    <span>±{liveColorScaleAbs.toFixed(1)} = крайний цвет</span>
                   </div>
                   <div className="rangeSingle">
                     <input
@@ -303,8 +361,8 @@ export function VisualizationTab({
                       min={0.1}
                       max={colorScaleLimit}
                       step="0.1"
-                      value={colorScaleAbs}
-                      onChange={(e) => setColorScaleAbs(Number(e.target.value))}
+                      value={liveColorScaleAbs}
+                      onChange={(e) => onColorScaleRangeChange(e.target.value)}
                     />
                   </div>
                 </div>
@@ -422,7 +480,7 @@ export function VisualizationTab({
               flipX={flipX}
               flipY={flipY}
               palette={palette}
-              colorScaleAbs={colorScaleAbs}
+              colorScaleAbs={liveColorScaleAbs}
               legendLabel={legendLabel}
               toleranceMode={toleranceMode}
               criticalThreshold={criticalThreshold}
@@ -431,7 +489,7 @@ export function VisualizationTab({
               viewMode={viewMode}
               onHover={(h) => setHover(h ? { ...h, kind: "real3d" } : null)}
               showLegend={false}
-              panSpeed={cameraPanSpeed}
+              panSpeed={liveCameraPanSpeed}
             />
 
             <SurfaceView
@@ -459,7 +517,7 @@ export function VisualizationTab({
                     ? { ...palette, pos: palette.neg, neg: palette.pos }
                     : palette
                 }
-                colorScaleAbs={colorScaleAbs}
+                colorScaleAbs={liveColorScaleAbs}
                 legendLabel={legendLabel}
                 toleranceMode={toleranceMode}
                 criticalThreshold={criticalThreshold}
@@ -469,7 +527,7 @@ export function VisualizationTab({
                 viewMode={viewMode}
                 onHover={(h) => setHover(h ? { ...h, kind: "diff3d" } : null)}
                 showLegend={true}
-                panSpeed={cameraPanSpeed}
+                panSpeed={liveCameraPanSpeed}
             />
           </div>
         )}
@@ -483,7 +541,7 @@ export function VisualizationTab({
               refGrid={refGrid}
               residualGrid={displayResidualGrid}
               palette={palette}
-              colorScaleAbs={colorScaleAbs}
+              colorScaleAbs={liveColorScaleAbs}
               toleranceMode={toleranceMode}
               criticalThreshold={criticalThreshold}
               showOnlyCritical={showOnlyCritical}

@@ -1,7 +1,7 @@
 /**
  * Module: Editor - project data and parameters UI
  */
-import React, { useEffect, useRef, useState, useMemo } from 'react';
+import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
@@ -12,6 +12,9 @@ import {
   normalizeFillMode,
 } from '@/logic';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
+
+/** Стабильная ссылка для Zustand-селектора: `?? []` внутри селектора даёт новый массив на каждый getSnapshot → infinite loop в React 19. */
+const EMPTY_IMPORT_SELECTED_RUN_IDS = Object.freeze([]);
 
 const mockInboxItems = [
   {
@@ -86,8 +89,20 @@ export function ProjectEditor({
   onRevokeImportDraft,
   onDeleteImportSource,
 }) {
-  const setActiveRunId = useWorkspaceStore((state) => state.setActiveRunId);
-  const setActiveDraftSourceId = useWorkspaceStore((state) => state.setActiveDraftSourceId);
+  const cvRunList = useWorkspaceStore((s) => s.cvRunList);
+  const cvRunListStatus = useWorkspaceStore((s) => s.cvRunListStatus);
+  const setCvRunList = useWorkspaceStore((s) => s.setCvRunList);
+  const setCvRunListStatus = useWorkspaceStore((s) => s.setCvRunListStatus);
+  const setCvRunListError = useWorkspaceStore((s) => s.setCvRunListError);
+  const setActiveRunId = useWorkspaceStore((s) => s.setActiveRunId);
+  const patchImportDraft = useWorkspaceStore((s) => s.patchImportDraft);
+  const importDraftRaw = useWorkspaceStore((s) => s.importDraft);
+  const importStatus = useWorkspaceStore((s) => s.importStatus);
+  const setImportStatus = useWorkspaceStore((s) => s.setImportStatus);
+  const selectedRunIdsArr = useWorkspaceStore((s) => {
+    const ids = s.importDraft?.selectedRunIds;
+    return Array.isArray(ids) ? ids : EMPTY_IMPORT_SELECTED_RUN_IDS;
+  });
   const csvInputRef = useRef(null);
   const importDraftRef = useRef(null);
   const manifestTableWrapRef = useRef(null);
@@ -97,17 +112,29 @@ export function ProjectEditor({
   const [scanState, setScanState] = useState('Ожидание проверки папки');
   const [mediaItems, setMediaItems] = useState(mockInboxItems);
   const [mediaBusy, setMediaBusy] = useState(false);
-  const [manifestRows, setManifestRows] = useState([]);
-  const [manifestBusy, setManifestBusy] = useState(false);
-  const [manifestState, setManifestState] = useState('Нажми «Обновить», чтобы прочитать .runs/cv');
   const [manifestTableExpanded, setManifestTableExpanded] = useState(false);
   const [manifestSort, setManifestSort] = useState({ key: 'createdMs', dir: 'desc' });
-  const [manifestMeasureType, setManifestMeasureType] = useState('lineCenter.floorMm');
-  const [selectedManifestRunIds, setSelectedManifestRunIds] = useState(() => new Set());
   const [manifestAnchorIndex, setManifestAnchorIndex] = useState(null);
+  const [manifestPanelMessage, setManifestPanelMessage] = useState('Нажми «Обновить», чтобы прочитать .runs/cv');
   const [globalDraftStep, setGlobalDraftStep] = useState(5);
   const [globalDraftStartCorner, setGlobalDraftStartCorner] = useState('TL');
   const [globalDraftFillMode, setGlobalDraftFillMode] = useState('rows');
+
+  const imp = useMemo(() => ({ measureType: 'lineCenter.floorMm', selectedRunIds: [], activeSourceId: null, ...(importDraftRaw || {}) }), [importDraftRaw]);
+
+  const selectedManifestRunIds = useMemo(() => new Set(selectedRunIdsArr), [selectedRunIdsArr]);
+
+  const setSelectedRunIds = useCallback(
+    (updater) => {
+      patchImportDraft((base) => {
+        const prev = new Set(base.selectedRunIds);
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        const arr = next instanceof Set ? [...next] : Array.from(next);
+        return { selectedRunIds: arr };
+      });
+    },
+    [patchImportDraft]
+  );
   const mediaFolder = project.mediaFolder || '';
   const measuredPointMap = useMemo(() => {
     const map = new Map();
@@ -228,27 +255,30 @@ export function ProjectEditor({
   };
 
   const handleRefreshManifests = async () => {
-    setManifestBusy(true);
-    setManifestState('Сканирую openCV/.runs/cv...');
+    setCvRunListStatus('loading');
+    setCvRunListError(null);
+    setManifestPanelMessage('Сканирую openCV/.runs/cv...');
     try {
       const rows = await invoke('list_cv_run_manifests');
       const normalized = Array.isArray(rows) ? rows : [];
-      setManifestRows(normalized);
-      setManifestState(
+      setCvRunList(normalized);
+      setCvRunListStatus('ready');
+      setManifestPanelMessage(
         normalized.length
           ? `Найдено прогонов: ${normalized.length}`
           : 'Манифесты не найдены в openCV/.runs/cv'
       );
     } catch (e) {
-      setManifestRows([]);
-      setManifestState(`Ошибка чтения .runs/cv: ${String(e?.message ?? e)}`);
-    } finally {
-      setManifestBusy(false);
+      setCvRunList([]);
+      setCvRunListStatus('error');
+      const msg = String(e?.message ?? e);
+      setCvRunListError(msg);
+      setManifestPanelMessage(`Ошибка чтения .runs/cv: ${msg}`);
     }
   };
 
   const sortedManifestRows = useMemo(() => {
-    const rows = [...manifestRows];
+    const rows = [...cvRunList];
     const { key, dir } = manifestSort;
     const factor = dir === 'asc' ? 1 : -1;
     rows.sort((a, b) => {
@@ -262,14 +292,14 @@ export function ProjectEditor({
       return (av - bv) * factor;
     });
     return rows;
-  }, [manifestRows, manifestSort]);
+  }, [cvRunList, manifestSort]);
 
   const updateManifestRangeSelection = (fromIndex, toIndex, mode = 'replace') => {
     if (!sortedManifestRows.length) return;
     const a = Math.max(0, Math.min(fromIndex, toIndex));
     const b = Math.min(sortedManifestRows.length - 1, Math.max(fromIndex, toIndex));
     const rangeIds = new Set(sortedManifestRows.slice(a, b + 1).map((r) => r.runId));
-    setSelectedManifestRunIds((prev) => {
+    setSelectedRunIds((prev) => {
       if (mode === 'add') {
         const next = new Set(prev);
         rangeIds.forEach((id) => next.add(id));
@@ -314,7 +344,7 @@ export function ProjectEditor({
       const anchor = Number.isFinite(manifestAnchorIndex) ? manifestAnchorIndex : idx;
       updateManifestRangeSelection(anchor, idx, e.ctrlKey || e.metaKey ? 'add' : 'replace');
     } else if (e.ctrlKey || e.metaKey) {
-      setSelectedManifestRunIds((prev) => {
+      setSelectedRunIds((prev) => {
         const next = new Set(prev);
         if (next.has(row.runId)) next.delete(row.runId);
         else next.add(row.runId);
@@ -322,7 +352,7 @@ export function ProjectEditor({
       });
       setManifestAnchorIndex(idx);
     } else {
-      setSelectedManifestRunIds(new Set([row.runId]));
+      setSelectedRunIds(new Set([row.runId]));
       setManifestAnchorIndex(idx);
       manifestDragRef.current = { active: true, startIndex: idx };
     }
@@ -332,7 +362,7 @@ export function ProjectEditor({
   const someManifestRowsSelected = selectedManifestRunIds.size > 0 && !allManifestRowsSelected;
 
   const handleToggleManifestRowCheckbox = (runId, checked) => {
-    setSelectedManifestRunIds((prev) => {
+    setSelectedRunIds((prev) => {
       const next = new Set(prev);
       if (checked) next.add(runId);
       else next.delete(runId);
@@ -345,54 +375,54 @@ export function ProjectEditor({
 
   const handleToggleAllManifestRows = (checked) => {
     if (!checked) {
-      setSelectedManifestRunIds(new Set());
-      setActiveRunId('');
+      setSelectedRunIds(new Set());
+      setActiveRunId(null);
       return;
     }
     const ids = sortedManifestRows.map((r) => r.runId);
-    setSelectedManifestRunIds(new Set(ids));
-    setActiveRunId(ids[0] || '');
+    setSelectedRunIds(new Set(ids));
+    setActiveRunId(ids[0] || null);
   };
 
   const importManifestPaths = (manifestPaths, contextLabel) => {
     if (!Array.isArray(manifestPaths) || !manifestPaths.length) {
-      setManifestState('Не удалось определить пути манифестов для импорта.');
+      setManifestPanelMessage('Не удалось определить пути манифестов для импорта.');
       return;
     }
-    setManifestBusy(true);
-    setManifestState(`Готовлю импорт: ${contextLabel}...`);
+    setImportStatus('importing');
+    setManifestPanelMessage(`Готовлю импорт: ${contextLabel}...`);
     invoke('build_cv_manifest_import_rows', {
       request: {
         manifestPaths,
-        measureType: manifestMeasureType,
+        measureType: imp.measureType,
       },
     })
       .then((rows) => {
         const normalized = Array.isArray(rows) ? rows : [];
         if (!normalized.length) {
-          setManifestState('Импорт не выполнен: в выбранных манифестах нет значений по этому типу замера.');
+          setManifestPanelMessage('Импорт не выполнен: в выбранных манифестах нет значений по этому типу замера.');
+          setImportStatus('error');
           return;
         }
-        onImportCvManifestRows?.(normalized, manifestMeasureType, {
+        onImportCvManifestRows?.(normalized, imp.measureType, {
           step: globalDraftStep,
           startCorner: globalDraftStartCorner,
           fillMode: globalDraftFillMode,
         });
-        setManifestState(`Импортировано источников: ${normalized.length} • тип: ${manifestMeasureType}`);
-        setActiveRunId(normalized[0]?.runId || '');
+        setManifestPanelMessage(`Импортировано источников: ${normalized.length} • тип: ${imp.measureType}`);
+        setActiveRunId(normalized[0]?.runId || null);
+        setImportStatus('done');
       })
       .catch((e) => {
-        setManifestState(`Ошибка импорта выделенных: ${String(e?.message ?? e)}`);
-      })
-      .finally(() => {
-        setManifestBusy(false);
+        setManifestPanelMessage(`Ошибка импорта выделенных: ${String(e?.message ?? e)}`);
+        setImportStatus('error');
       });
   };
 
   const handleBulkImportSelectedManifests = () => {
     const selectedCount = selectedManifestRunIds.size;
     if (selectedCount <= 0) {
-      setManifestState('Сначала выдели строки для оптового импорта.');
+      setManifestPanelMessage('Сначала выдели строки для оптового импорта.');
       return;
     }
     const selectedRows = sortedManifestRows.filter((row) => selectedManifestRunIds.has(row.runId));
@@ -430,13 +460,13 @@ export function ProjectEditor({
       const panel = manifestTablePanelRef.current;
       if (!panel) return;
       if (panel.contains(e.target)) return;
-      setSelectedManifestRunIds(new Set());
-      setActiveRunId('');
+      setSelectedRunIds(new Set());
+      setActiveRunId(null);
       manifestDragRef.current.active = false;
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [setActiveRunId]);
+  }, [setActiveRunId, setSelectedRunIds]);
 
   useEffect(() => {
     if (selectedManifestRunIds.size !== 1) return;
@@ -670,7 +700,7 @@ export function ProjectEditor({
                   <div className="reviewHint">Список прогонов из openCV/.runs/cv с analysis_manifest.json.</div>
                 </div>
                 <div className="rowInline">
-                  {manifestRows.length > 5 && (
+                  {cvRunList.length > 5 && (
                     <button
                       type="button"
                       className="actionBtn actionBtn--ghost"
@@ -683,6 +713,7 @@ export function ProjectEditor({
                     type="button"
                     className="actionBtn actionBtn--ghost"
                     onClick={handleBulkImportSelectedManifests}
+                    disabled={importStatus === 'importing'}
                   >
                     Импорт выделенных ({selectedManifestRunIds.size})
                   </button>
@@ -690,13 +721,13 @@ export function ProjectEditor({
                     type="button"
                     className="actionBtn actionBtn--ghost"
                     onClick={handleRefreshManifests}
-                    disabled={manifestBusy}
+                    disabled={cvRunListStatus === 'loading'}
                   >
-                    {manifestBusy ? 'Обновляю…' : 'Обновить'}
+                    {cvRunListStatus === 'loading' ? 'Обновляю…' : 'Обновить'}
                   </button>
                 </div>
               </div>
-              <div className="reviewHint" style={{ marginBottom: 6 }}>{manifestState}</div>
+              <div className="reviewHint" style={{ marginBottom: 6 }}>{manifestPanelMessage}</div>
               <div
                 ref={manifestTableWrapRef}
                 className={`reviewTableWrap reviewTableWrap--compact ${!manifestTableExpanded ? 'reviewTableWrap--manifestCollapsed' : ''}`}
@@ -725,8 +756,8 @@ export function ProjectEditor({
                           <span>Тип замера</span>
                           <select
                             className="tableMiniInput tableMiniInput--select"
-                            value={manifestMeasureType}
-                            onChange={(e) => setManifestMeasureType(e.target.value)}
+                            value={imp.measureType}
+                            onChange={(e) => patchImportDraft({ measureType: e.target.value })}
                             title="Тип замера для всех строк"
                             onClick={(e) => e.stopPropagation()}
                           >
@@ -746,7 +777,7 @@ export function ProjectEditor({
                     </tr>
                   </thead>
                   <tbody>
-                    {manifestRows.length === 0 && (
+                    {cvRunList.length === 0 && (
                       <tr>
                         <td colSpan={7}>Прогоны пока не загружены.</td>
                       </tr>
@@ -774,12 +805,13 @@ export function ProjectEditor({
                         <td>{row.eventsCount}</td>
                         <td>{row.manifestVersion || '—'}</td>
                         <td>{formatMediaTime(row.createdMs) || '—'}</td>
-                        <td>{manifestMeasureType}</td>
+                        <td>{imp.measureType}</td>
                         <td>
                           <button
                             type="button"
                             className="actionBtn actionBtn--ghost tableActionBtn"
                             onClick={() => importManifestPaths([row.manifestPath], `run ${row.runId}`)}
+                            disabled={importStatus === 'importing'}
                           >
                             Импорт
                           </button>
@@ -909,7 +941,7 @@ export function ProjectEditor({
                           type="button"
                           className="actionBtn actionBtn--ghost tableActionBtn"
                           onClick={() => {
-                            setActiveDraftSourceId(row.id);
+                            patchImportDraft({ activeSourceId: row.id });
                             onApplyImportDraft(row.id);
                           }}
                         >
@@ -919,7 +951,7 @@ export function ProjectEditor({
                           type="button"
                           className="actionBtn actionBtn--ghost tableActionBtn"
                           onClick={() => {
-                            setActiveDraftSourceId(row.id);
+                            patchImportDraft({ activeSourceId: row.id });
                             onRevokeImportDraft(row.id);
                           }}
                           disabled={row.appliedPoints === 0}
@@ -931,7 +963,7 @@ export function ProjectEditor({
                           type="button"
                           className="actionBtn actionBtn--ghost tableActionBtn"
                           onClick={() => {
-                            setActiveDraftSourceId(row.id);
+                            patchImportDraft({ activeSourceId: row.id });
                             onDeleteImportSource(row.id);
                           }}
                         >
