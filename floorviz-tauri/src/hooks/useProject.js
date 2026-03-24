@@ -2,10 +2,13 @@
  * Hook: project state, persistence, import, grid.
  *
  * Owns: project, error, importSummary, savedProjects, savedProjectId.
- * Returns: project, patchProject, grid, and all project/source handlers.
+ * Returns: project, patchProject (safe fields only), grid, and all project/source handlers.
  */
 
 import { useState, useMemo, useEffect, useCallback } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 import {
   makeProject,
   makeProjectSource,
@@ -23,10 +26,15 @@ import {
   parseGridFromCsv,
 } from "@/logic";
 
-const PROJECT_STORE_KEY = "floorviz_projects_v1";
 const PROJECT_SNAPSHOT_KEY = "floorviz_project_v1";
+const PROJECT_RECENTS_KEY = "floorviz_project_recent_paths_v1";
+
+function normalizeProjectPath(pathLike) {
+  return typeof pathLike === "string" && pathLike.trim() ? pathLike.trim() : "";
+}
 
 export function useProject() {
+  const setCurrentProjectPath = useWorkspaceStore((state) => state.setCurrentProjectPath);
   const [project, setProject] = useState(() => makeProject());
   const [error, setError] = useState("");
   const [importSummary, setImportSummary] = useState("CSV еще не импортировался.");
@@ -59,28 +67,36 @@ export function useProject() {
     }
   }, [project]);
 
-  const readProjectStore = useCallback(() => {
+  const readRecentProjectPaths = useCallback(() => {
     try {
-      const raw = localStorage.getItem(PROJECT_STORE_KEY);
-      if (!raw) return {};
+      const raw = localStorage.getItem(PROJECT_RECENTS_KEY);
+      if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : {};
+      if (!Array.isArray(parsed)) return [];
+      return parsed.map((value) => normalizeProjectPath(value)).filter(Boolean);
     } catch {
-      return {};
+      return [];
     }
   }, []);
 
+  const writeRecentProjectPaths = useCallback((paths) => {
+    const normalized = Array.from(
+      new Set((Array.isArray(paths) ? paths : []).map((value) => normalizeProjectPath(value)).filter(Boolean))
+    ).slice(0, 20);
+    localStorage.setItem(PROJECT_RECENTS_KEY, JSON.stringify(normalized));
+    return normalized;
+  }, []);
+
   const refreshSavedProjects = useCallback(() => {
-    const store = readProjectStore();
-    const items = Object.values(store)
-      .filter((item) => item && item.id)
-      .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
-      .map((item) => ({ id: item.id, name: item.name || item.id }));
+    const items = readRecentProjectPaths().map((path) => {
+      const base = path.split(/[/\\]/).pop() || path;
+      return { id: path, name: base, path };
+    });
     setSavedProjects(items);
     setSavedProjectId((prev) =>
       items.some((item) => item.id === prev) ? prev : items[0]?.id || ""
     );
-  }, [readProjectStore]);
+  }, [readRecentProjectPaths]);
 
   useEffect(() => {
     refreshSavedProjects();
@@ -91,7 +107,14 @@ export function useProject() {
   const patchProject = useCallback((recipe) => {
     setProject((prev) => {
       const next = recipe(prev);
-      return { ...next, updatedAt: new Date().toISOString() };
+      // sources/points are canonicalized by dedicated source handlers only.
+      // Guard against accidental direct writes through generic patchProject.
+      return {
+        ...next,
+        sources: prev.sources,
+        points: prev.points,
+        updatedAt: new Date().toISOString(),
+      };
     });
   }, []);
 
@@ -109,92 +132,123 @@ export function useProject() {
   );
 
   const handleSaveProject = useCallback(() => {
-    setProject((prev) => {
-      const rebuilt = rebuildProjectPointsFromSources(
-        { ...prev, updatedAt: new Date().toISOString() },
-        { preserveOrphanLegacyPoints: true }
-      );
-      const payload = normalizeProjectSchema(rebuilt);
-      const store = readProjectStore();
-      store[payload.id] = payload;
-      localStorage.setItem(PROJECT_STORE_KEY, JSON.stringify(store));
-      setSavedProjectId(payload.id);
-      setSavedProjects((old) => {
-        const items = Object.values(store)
-          .filter((item) => item && item.id)
-          .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))
-          .map((item) => ({ id: item.id, name: item.name || item.id }));
-        return items;
-      });
-      return payload;
-    });
-  }, [readProjectStore]);
-
-  const handleOpenProject = useCallback(
-    async (file, setWorkspaceTab, setHover) => {
+    return (async () => {
       setError("");
       try {
-        const openText = await file.text();
-        const raw = JSON.parse(openText);
+        const targetPath = await saveDialog({
+          title: "Сохранить проект",
+          filters: [{ name: "Floorviz Project", extensions: ["json"] }],
+          defaultPath: `${project.name || "project"}.json`,
+        });
+        if (!targetPath || typeof targetPath !== "string") return;
+
+        let payload;
+        setProject((prev) => {
+          const rebuilt = rebuildProjectPointsFromSources(
+            { ...prev, updatedAt: new Date().toISOString() },
+            { preserveOrphanLegacyPoints: true }
+          );
+          payload = normalizeProjectSchema(rebuilt);
+          return payload;
+        });
+
+        await invoke("save_project_file", { path: targetPath, project: payload });
+
+        const current = readRecentProjectPaths();
+        const next = writeRecentProjectPaths([targetPath, ...current]);
+        setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
+        setSavedProjectId(targetPath);
+        setCurrentProjectPath(targetPath);
+        setImportSummary(`Проект сохранен: ${targetPath}`);
+      } catch (e) {
+        setError(`Не удалось сохранить проект: ${String(e?.message ?? e)}`);
+      }
+    })();
+  }, [project.name, readRecentProjectPaths, setCurrentProjectPath, writeRecentProjectPaths]);
+
+  const handleOpenProject = useCallback(
+    async (setWorkspaceTab, setHover) => {
+      setError("");
+      try {
+        const selected = await openDialog({
+          title: "Открыть проект",
+          multiple: false,
+          filters: [{ name: "Floorviz Project", extensions: ["json"] }],
+        });
+        const selectedPath = typeof selected === "string" ? selected : "";
+        if (!selectedPath) return;
+        const raw = await invoke("load_project_file", { path: selectedPath });
         const opened = normalizeProjectSchema(raw);
         setProject(opened);
-        setSavedProjectId(opened.id);
+        const current = readRecentProjectPaths();
+        const next = writeRecentProjectPaths([selectedPath, ...current]);
+        setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
+        setSavedProjectId(selectedPath);
+        setCurrentProjectPath(selectedPath);
         if (setWorkspaceTab) setWorkspaceTab("data");
         if (setHover) setHover(null);
       } catch (e) {
         setError(`Не удалось открыть проект: ${String(e?.message ?? e)}`);
       }
     },
-    []
+    [readRecentProjectPaths, setCurrentProjectPath, writeRecentProjectPaths]
   );
 
   const handleLoadSavedProject = useCallback(
-    (savedProjectIdVal, setWorkspaceTab, setHover) => {
+    async (savedProjectIdVal, setWorkspaceTab, setHover) => {
       if (!savedProjectIdVal) return;
-      const store = readProjectStore();
-      const raw = store[savedProjectIdVal];
-      if (!raw) return;
       try {
+        const raw = await invoke("load_project_file", { path: savedProjectIdVal });
         const opened = normalizeProjectSchema(raw);
         setProject(opened);
+        const current = readRecentProjectPaths();
+        const next = writeRecentProjectPaths([savedProjectIdVal, ...current]);
+        setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
+        setCurrentProjectPath(savedProjectIdVal);
         if (setWorkspaceTab) setWorkspaceTab("data");
         if (setHover) setHover(null);
       } catch (e) {
         setError(`Не удалось загрузить проект: ${String(e?.message ?? e)}`);
       }
     },
-    [readProjectStore]
+    [readRecentProjectPaths, setCurrentProjectPath, writeRecentProjectPaths]
   );
 
   const handleSelectSavedProject = useCallback(
-    (id, setWorkspaceTab, setHover) => {
+    async (id, setWorkspaceTab, setHover) => {
       setSavedProjectId(id);
       if (!id) return;
-      const store = readProjectStore();
-      const raw = store[id];
-      if (!raw) return;
       try {
+        const raw = await invoke("load_project_file", { path: id });
         const opened = normalizeProjectSchema(raw);
         setProject(opened);
+        const current = readRecentProjectPaths();
+        const next = writeRecentProjectPaths([id, ...current]);
+        setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
+        setCurrentProjectPath(id);
         if (setWorkspaceTab) setWorkspaceTab("data");
         if (setHover) setHover(null);
       } catch (e) {
         setError(`Не удалось загрузить проект: ${String(e?.message ?? e)}`);
       }
     },
-    [readProjectStore]
+    [readRecentProjectPaths, setCurrentProjectPath, writeRecentProjectPaths]
   );
 
   const handleDeleteSavedProject = useCallback(
     (savedProjectIdVal) => {
       if (!savedProjectIdVal) return;
-      const store = readProjectStore();
-      if (!store[savedProjectIdVal]) return;
-      delete store[savedProjectIdVal];
-      localStorage.setItem(PROJECT_STORE_KEY, JSON.stringify(store));
-      refreshSavedProjects();
+      const next = readRecentProjectPaths().filter((path) => path !== savedProjectIdVal);
+      writeRecentProjectPaths(next);
+      setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
+      setSavedProjectId((prev) => {
+        if (prev !== savedProjectIdVal) return prev;
+        const fallbackPath = next[0] || "";
+        setCurrentProjectPath(fallbackPath);
+        return fallbackPath;
+      });
     },
-    [readProjectStore, refreshSavedProjects]
+    [readRecentProjectPaths, setCurrentProjectPath, writeRecentProjectPaths]
   );
 
   const handleSurfaceChange = useCallback((field, value) => {
@@ -493,7 +547,6 @@ export function useProject() {
 
   return {
     project,
-    setProject,
     patchProject,
     grid,
     error,
@@ -504,8 +557,6 @@ export function useProject() {
     savedProjectId,
     setSavedProjectId,
     refreshSavedProjects,
-    readProjectStore,
-    PROJECT_STORE_KEY,
     handleNewProject,
     handleSaveProject,
     handleOpenProject,

@@ -42,8 +42,8 @@ export default function App() {
   }, []);
 
   const onNewProject = () => projectState.handleNewProject(setWorkspaceTab, viz.setHover);
-  const onOpenProject = (file) =>
-    projectState.handleOpenProject(file, setWorkspaceTab, viz.setHover);
+  const onOpenProject = () =>
+    projectState.handleOpenProject(setWorkspaceTab, viz.setHover);
   const onLoadSavedProject = () =>
     projectState.handleLoadSavedProject(savedProjectId, setWorkspaceTab, viz.setHover);
   const onSelectSavedProject = (id) =>

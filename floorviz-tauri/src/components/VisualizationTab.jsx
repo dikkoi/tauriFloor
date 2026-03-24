@@ -389,7 +389,7 @@ export function VisualizationTab({
         {grid && (
           <div className="infoStrip">
             <div>Сетка: {grid.xs.length}×{grid.ys.length}</div>
-            <div>Точек проекта: {project.points.length}</div>
+            <div>Точек проекта (project points): {project.points.length}</div>
             <div>Ref: {refPack.refInfo}</div>
             {refMode === "optimal-leveling-plane" && optimalLevelingPlane && (
               <div>

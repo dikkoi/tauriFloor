@@ -1870,6 +1870,49 @@ fn compute_optimal_leveling_plane(
     Ok(parsed)
 }
 
+#[tauri::command]
+fn load_project_file(path: String) -> Result<serde_json::Value, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Пустой путь проекта.".to_string());
+    }
+    let project_path = PathBuf::from(trimmed);
+    if !project_path.is_file() {
+        return Err(format!("Файл проекта не найден: {}", project_path.to_string_lossy()));
+    }
+    let raw = fs::read_to_string(&project_path)
+        .map_err(|e| format!("Не удалось прочитать файл проекта: {}", e))?;
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .map_err(|e| format!("Некорректный JSON проекта: {}", e))
+}
+
+#[tauri::command]
+fn save_project_file(path: String, project: serde_json::Value) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Пустой путь проекта.".to_string());
+    }
+    let project_path = PathBuf::from(trimmed);
+    if let Some(parent) = project_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку проекта: {}", e))?;
+    }
+
+    let serialized = serde_json::to_string_pretty(&project)
+        .map_err(|e| format!("Не удалось сериализовать проект: {}", e))?;
+    let tmp_path = project_path.with_extension("tmp");
+    fs::write(&tmp_path, serialized).map_err(|e| format!("Не удалось записать временный файл: {}", e))?;
+    if project_path.exists() {
+        fs::remove_file(&project_path)
+            .map_err(|e| format!("Не удалось обновить существующий файл проекта: {}", e))?;
+    }
+    fs::rename(&tmp_path, &project_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Не удалось завершить сохранение проекта: {}", e)
+    })?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1886,7 +1929,9 @@ pub fn run() {
             detect_aruco_on_frame,
             detect_aruco_video_sampled,
             compute_supporting_plane,
-            compute_optimal_leveling_plane
+            compute_optimal_leveling_plane,
+            load_project_file,
+            save_project_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

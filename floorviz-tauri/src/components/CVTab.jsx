@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useWorkspaceStore } from "@/stores/workspaceStore";
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -245,6 +246,10 @@ function getFrameVideoFile(frame) {
 }
 
 export function CVTab() {
+  const activeFrameIdx = useWorkspaceStore((state) => state.activeFrameIdx);
+  const setActiveFrameIdx = useWorkspaceStore((state) => state.setActiveFrameIdx);
+  const setActiveRunId = useWorkspaceStore((state) => state.setActiveRunId);
+  const setJobStatus = useWorkspaceStore((state) => state.setJobStatus);
   const [items, setItems] = useState([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Ожидание чтения папки…");
@@ -274,7 +279,6 @@ export function CVTab() {
     maxMeanAbsErrorCenterDistanceMm: 0.01,
   }));
   const [frames, setFrames] = useState([]);
-  const [activeFrameIdx, setActiveFrameIdx] = useState(0);
   const [previewSrc, setPreviewSrc] = useState("");
   const [previewMode, setPreviewMode] = useState("raw"); // "raw" | "overlay" | "mask"
   /** null | «frame» — текущий кадр, «video» — обход видео */
@@ -374,6 +378,25 @@ export function CVTab() {
   const bulkActiveRef = useRef(false);
   const pointerSessionRef = useRef(null); // { pointerId, path, startX, startY, didDrag, startWasSelected }
   const imageCacheRef = useRef(new Map()); // path -> dataUrl
+
+  useEffect(() => {
+    if (!frames.length) {
+      if (activeFrameIdx !== 0) setActiveFrameIdx(0);
+      return;
+    }
+    if (activeFrameIdx > frames.length - 1) {
+      setActiveFrameIdx(frames.length - 1);
+    }
+  }, [activeFrameIdx, frames.length, setActiveFrameIdx]);
+
+  useEffect(() => {
+    const phase = analyzeBusy ? "analyze" : arucoBusy ? "aruco" : busy ? "scan" : "idle";
+    setJobStatus({
+      phase,
+      message: status,
+      activeFrameIdx,
+    });
+  }, [activeFrameIdx, analyzeBusy, arucoBusy, busy, setJobStatus, status]);
 
   const selectedCount = selected.size;
   const activeFrame = frames?.[activeFrameIdx] ?? null;
@@ -829,6 +852,7 @@ export function CVTab() {
       const result = await invoke("analyze_cv_videos", { request });
       const normalized = Array.isArray(result?.frames) ? result.frames : [];
       setFrames(normalized);
+      setActiveRunId(typeof result?.runId === "string" ? result.runId : "");
       const outDir = result?.outDir ?? "";
       setLastAnalyzeVideoPaths(selectedPaths);
       setLastAnalyzeOutDir(typeof outDir === "string" ? outDir : "");
@@ -842,6 +866,7 @@ export function CVTab() {
       dispatchPreviewTransform({ type: "reset" });
     } catch (e) {
       setFrames([]);
+      setActiveRunId("");
       setLastAnalyzeVideoPaths([]);
       setLastAnalyzeOutDir("");
       setPreviewSrc("");
@@ -849,7 +874,7 @@ export function CVTab() {
     } finally {
       setAnalyzeBusy(false);
     }
-  }, [selected, analyzeSettings]);
+  }, [selected, analyzeSettings, setActiveRunId, setActiveFrameIdx]);
 
   const arucoParamsBase = useMemo(
     () => ({

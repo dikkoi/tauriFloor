@@ -11,6 +11,7 @@ import {
   normalizeStartCorner,
   normalizeFillMode,
 } from '@/logic';
+import { useWorkspaceStore } from '@/stores/workspaceStore';
 
 const mockInboxItems = [
   {
@@ -85,7 +86,8 @@ export function ProjectEditor({
   onRevokeImportDraft,
   onDeleteImportSource,
 }) {
-  const openInputRef = useRef(null);
+  const setActiveRunId = useWorkspaceStore((state) => state.setActiveRunId);
+  const setActiveDraftSourceId = useWorkspaceStore((state) => state.setActiveDraftSourceId);
   const csvInputRef = useRef(null);
   const importDraftRef = useRef(null);
   const manifestTableWrapRef = useRef(null);
@@ -336,14 +338,20 @@ export function ProjectEditor({
       else next.delete(runId);
       return next;
     });
+    if (checked) {
+      setActiveRunId(runId);
+    }
   };
 
   const handleToggleAllManifestRows = (checked) => {
     if (!checked) {
       setSelectedManifestRunIds(new Set());
+      setActiveRunId('');
       return;
     }
-    setSelectedManifestRunIds(new Set(sortedManifestRows.map((r) => r.runId)));
+    const ids = sortedManifestRows.map((r) => r.runId);
+    setSelectedManifestRunIds(new Set(ids));
+    setActiveRunId(ids[0] || '');
   };
 
   const importManifestPaths = (manifestPaths, contextLabel) => {
@@ -371,6 +379,7 @@ export function ProjectEditor({
           fillMode: globalDraftFillMode,
         });
         setManifestState(`Импортировано источников: ${normalized.length} • тип: ${manifestMeasureType}`);
+        setActiveRunId(normalized[0]?.runId || '');
       })
       .catch((e) => {
         setManifestState(`Ошибка импорта выделенных: ${String(e?.message ?? e)}`);
@@ -422,11 +431,18 @@ export function ProjectEditor({
       if (!panel) return;
       if (panel.contains(e.target)) return;
       setSelectedManifestRunIds(new Set());
+      setActiveRunId('');
       manifestDragRef.current.active = false;
     };
     window.addEventListener('pointerdown', onPointerDown, true);
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, []);
+  }, [setActiveRunId]);
+
+  useEffect(() => {
+    if (selectedManifestRunIds.size !== 1) return;
+    const [onlyRunId] = Array.from(selectedManifestRunIds);
+    if (onlyRunId) setActiveRunId(onlyRunId);
+  }, [selectedManifestRunIds, setActiveRunId]);
 
   return (
     <section className="reviewShell">
@@ -440,19 +456,8 @@ export function ProjectEditor({
         </div>
         <div className="reviewActions">
           <button className="actionBtn actionBtn--primary" onClick={onNewProject}>Новый проект</button>
-          <button className="actionBtn" onClick={() => openInputRef.current?.click()}>Открыть проект</button>
+          <button className="actionBtn" onClick={onOpenProject}>Открыть проект</button>
           <button className="actionBtn" onClick={onSaveProject}>Сохранить проект</button>
-          <input
-            ref={openInputRef}
-            type="file"
-            accept=".json,application/json"
-            style={{ display: 'none' }}
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) onOpenProject(file);
-              e.target.value = '';
-            }}
-          />
         </div>
       </div>
 
@@ -586,7 +591,7 @@ export function ProjectEditor({
               <input
                 type="text"
                 readOnly
-                value={`Источников: ${project.sources.length} • Точек: ${project.points.length}`}
+                value={`Источников: ${project.sources.length} • Точек (project points): ${project.points.length}`}
               />
             </div>
             <div className="ctrlRow">
@@ -903,14 +908,20 @@ export function ProjectEditor({
                         <button
                           type="button"
                           className="actionBtn actionBtn--ghost tableActionBtn"
-                          onClick={() => onApplyImportDraft(row.id)}
+                          onClick={() => {
+                            setActiveDraftSourceId(row.id);
+                            onApplyImportDraft(row.id);
+                          }}
                         >
                           Применить
                         </button>
                         <button
                           type="button"
                           className="actionBtn actionBtn--ghost tableActionBtn"
-                          onClick={() => onRevokeImportDraft(row.id)}
+                          onClick={() => {
+                            setActiveDraftSourceId(row.id);
+                            onRevokeImportDraft(row.id);
+                          }}
                           disabled={row.appliedPoints === 0}
                           title={row.appliedPoints === 0 ? 'Для источника уже нет примененных точек.' : ''}
                         >
@@ -919,7 +930,10 @@ export function ProjectEditor({
                         <button
                           type="button"
                           className="actionBtn actionBtn--ghost tableActionBtn"
-                          onClick={() => onDeleteImportSource(row.id)}
+                          onClick={() => {
+                            setActiveDraftSourceId(row.id);
+                            onDeleteImportSource(row.id);
+                          }}
                         >
                           Удалить
                         </button>
@@ -936,7 +950,7 @@ export function ProjectEditor({
         </div>
 
         <div className="panel reviewSetupCard">
-          <div className="panelTitle">Таблица реальных точек проекта</div>
+          <div className="panelTitle">Таблица реальных точек проекта (project points)</div>
           <div className="reviewHint" style={{ marginBottom: 8 }}>
             Верхняя строка: X. Левый столбец: Y. В ячейках только реально измеренные Z.
           </div>
@@ -982,7 +996,7 @@ export function ProjectEditor({
         </div>
 
         <div className="panel reviewSetupCard">
-          <div className="panelTitle">Расчетная таблица представления</div>
+          <div className="panelTitle">Расчетная таблица представления (derived from project points)</div>
           <div className="reviewHint" style={{ marginBottom: 8 }}>
             Черные значения будут реальными, синие будут расчетными. Сейчас это предпросмотр логики представления.
           </div>
