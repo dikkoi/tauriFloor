@@ -259,6 +259,11 @@ class AnalyzeConfig:
     log_resid_std_verbose: bool = False
     # Округление float в текстовом логе и в JSON resid_trace (2–8).
     log_pipeline_float_decimals: int = 4
+    # Отрыв G от R/B для cond_core маски (0 = старое поведение g>=r; настраивается из UI).
+    core_g_margin: int = 0
+    # Shape-фильтр: минимальный aspect ratio (w/h) и площадь компоненты-кандидата.
+    min_laser_aspect_ratio: float = 3.0
+    min_laser_area: int = 80
 
 
 _cfg = AnalyzeConfig()
@@ -313,6 +318,9 @@ def apply_config_from_payload(payload: dict) -> None:
         log_resid_std_per_frame=_b("logResidStdPerFrame", True),
         log_resid_std_verbose=_b("logResidStdVerbose", False),
         log_pipeline_float_decimals=max(2, min(8, _i("logPipelineFloatDecimals", 4))),
+        core_g_margin=max(0, _i("coreGMargin", 0)),
+        min_laser_aspect_ratio=max(0.0, float(payload.get("minLaserAspectRatio", 3.0))),
+        min_laser_area=max(0, _i("minLaserArea", 80)),
     )
 
 
@@ -584,8 +592,9 @@ def build_mask_and_channels(roi_bgr):
 
     mg = _cfg.min_g
     et = _cfg.exg_threshold
+    gm = _cfg.core_g_margin
     cond_exg = (g >= mg) & (exg >= et)
-    cond_core = (intensity >= 600) & (g >= 230) & (g >= r) & (g >= b)
+    cond_core = (intensity >= 600) & (g >= 230) & (g >= r + gm) & (g >= b + gm)
 
     mask = (cond_exg | cond_core).astype(np.uint8) * 255
     mask = cv2.medianBlur(mask, 5)
@@ -1279,7 +1288,38 @@ def select_measurement_frames(event_frames):
 # АНАЛИЗ КАДРА
 # -----------------------------------------------------------------------------
 
+_early_reject_count = 0
+_shape_reject_count = 0
+
+
+def _empty_geom():
+    return robust_line_from_points(
+        np.array([], dtype=np.float32),
+        np.array([], dtype=np.float32),
+        None,
+    )
+
+
+def _make_empty_analysis(h, w, x0, x1, roi_y0, roi_y1, roi_w, roi, mask):
+    empty = np.zeros_like(mask)
+    analysis = {
+        "frame_h": h, "frame_w": w,
+        "roi_x0": x0, "roi_x1": x1, "roi_y0": roi_y0, "roi_y1": roi_y1,
+        "roi_w": roi_w, "roi": roi,
+        "mask": empty, "full_mask": mask,
+        "components": [], "laser_component": None,
+        "laser_detected": False, "mask_pixels": 0,
+        "y_weighted_exg": np.nan, "y_mask_median": np.nan,
+        "band_px": np.nan, "slope_dy_dx": np.nan,
+        "bbox": (np.nan, np.nan, np.nan, np.nan),
+        "geom": _empty_geom(),
+    }
+    analysis["plateau_candidate"] = False
+    return analysis
+
+
 def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
+    global _early_reject_count, _shape_reject_count
     h, w = frame_bgr.shape[:2]
     roi_w = max(1, int(w * _cfg.center_roi_frac))
     x0 = (w - roi_w) // 2
@@ -1290,6 +1330,16 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
     roi = frame_bgr[roi_y0:roi_y1, x0:x1]
     with time_scope(timing, "af.mask_channels"):
         mask, r, g, b, exg, intensity = build_mask_and_channels(roi)
+
+    mask_nz = int(np.count_nonzero(mask))
+    if mask_nz < _cfg.min_mask_pixels:
+        _early_reject_count += 1
+        if _early_reject_count <= 5 or _early_reject_count % 500 == 0:
+            pipeline_log(
+                f"[early_reject] mask_nonzero={mask_nz} < min_mask_pixels={_cfg.min_mask_pixels}"
+                f" (total: {_early_reject_count})"
+            )
+        return _make_empty_analysis(h, w, x0, x1, roi_y0, roi_y1, roi_w, roi, mask)
 
     with time_scope(timing, "af.connected_components"):
         num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -1323,6 +1373,19 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
             comp["score"] = component_score(comp, roi_w)
 
         laser_component = max(components, key=lambda c: c["score"]) if components else None
+        if laser_component is not None:
+            lc_aspect = laser_component["w"] / max(1, laser_component["h"])
+            lc_area = laser_component["area"]
+            if lc_aspect < _cfg.min_laser_aspect_ratio or lc_area < _cfg.min_laser_area:
+                _shape_reject_count += 1
+                if _shape_reject_count <= 10 or _shape_reject_count % 500 == 0:
+                    pipeline_log(
+                        f"[shape_reject] area={lc_area} w={laser_component['w']} "
+                        f"h={laser_component['h']} aspect={lc_aspect:.1f}"
+                        f" (need aspect>={_cfg.min_laser_aspect_ratio} area>={_cfg.min_laser_area})"
+                        f" (total: {_shape_reject_count})"
+                    )
+                laser_component = None
 
         selected_mask = np.zeros_like(mask)
         if laser_component is not None:
@@ -1554,6 +1617,9 @@ def process_video(
     debug_scan_manifest_rows: Optional[list] = None,
     cv_ui_run_id: str = "",
 ):
+    global _early_reject_count, _shape_reject_count
+    _early_reject_count = 0
+    _shape_reject_count = 0
     timing = TimingStats()
     is_image_input = video_path.suffix.lower() in IMAGE_EXTS
     tmp_video_path = None
@@ -1599,6 +1665,13 @@ def process_video(
     pipeline_log(
         f"[{video_path.name}] открыто видео: image_input={is_image_input}, "
         f"CAP_PROP_FRAME_COUNT≈{n_frames_hint}, size≈{int(w_hint)}x{int(h_hint)}"
+    )
+    pipeline_log(
+        f"[{video_path.name}] filter config: core_g_margin={_cfg.core_g_margin}, "
+        f"min_laser_aspect={_cfg.min_laser_aspect_ratio}, "
+        f"min_laser_area={_cfg.min_laser_area}, "
+        f"min_mask_pixels={_cfg.min_mask_pixels}, "
+        f"exg_threshold={_cfg.exg_threshold}, min_g={_cfg.min_g}"
     )
     pipeline_event(
         {
@@ -2101,6 +2174,10 @@ def process_video(
                 {"videoFile": video_path.name, "path": str(rel).replace("\\", "/")}
             )
 
+    pipeline_log(
+        f"[{video_path.name}] filter stats: early_mask_rejects={_early_reject_count}, "
+        f"shape_rejects={_shape_reject_count}"
+    )
     cap.release()
 
 
