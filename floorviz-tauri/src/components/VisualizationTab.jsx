@@ -16,7 +16,6 @@ const SLIDER_DEBOUNCE_MS = 300;
 export function VisualizationTab({
   project,
   grid,
-  error,
   patchProject,
   solver,
   viz,
@@ -437,7 +436,6 @@ export function VisualizationTab({
       </aside>
 
       <div className="vizMain">
-        {error && <div className="error">{error}</div>}
         {supportPlaneError && <div className="error">{supportPlaneError}</div>}
         {refMode !== "optimal-leveling-plane" && optimalPlaneError && (
           <div className="error">{optimalPlaneError}</div>

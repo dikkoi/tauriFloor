@@ -3,7 +3,6 @@
  */
 import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import {
   buildGridFromProject,
   countFiniteGridPoints,
@@ -16,41 +15,6 @@ import { useWorkspaceStore } from '@/stores/workspaceStore';
 /** Стабильная ссылка для Zustand-селектора: `?? []` внутри селектора даёт новый массив на каждый getSnapshot → infinite loop в React 19. */
 const EMPTY_IMPORT_SELECTED_RUN_IDS = Object.freeze([]);
 
-const mockInboxItems = [
-  {
-    id: 'vid-01',
-    name: 'VID_20260308_101245.mp4',
-    type: 'video',
-    status: 'new',
-    hint: 'Предложение: следующий ряд',
-    time: '10:12',
-  },
-  {
-    id: 'vid-02',
-    name: 'VID_20260308_101801.mp4',
-    type: 'video',
-    status: 'review',
-    hint: 'Похоже на пересъёмку row-07',
-    time: '10:18',
-  },
-  {
-    id: 'img-01',
-    name: 'IMG_20260308_102144.jpg',
-    type: 'photo',
-    status: 'new',
-    hint: 'Точечное измерение',
-    time: '10:21',
-  },
-  {
-    id: 'vid-03',
-    name: 'VID_20260308_103006.mp4',
-    type: 'video',
-    status: 'archived',
-    hint: 'Неудачный проход',
-    time: '10:30',
-  },
-];
-
 function statusClass(value) {
   return `status status--${value}`;
 }
@@ -60,30 +24,12 @@ function formatMediaTime(timestamp) {
   return new Date(timestamp).toLocaleString();
 }
 
-function formatMediaSize(bytes) {
-  if (!Number.isFinite(bytes)) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 export function ProjectEditor({
   project,
-  onNewProject,
-  onSaveProject,
-  onOpenProject,
-  onLoadSavedProject,
-  onDeleteSavedProject,
-  savedProjects,
-  savedProjectId,
-  onSavedProjectSelect,
   onProjectNameChange,
-  onMediaFolderChange,
   onSurfaceChange,
   onZUnitsChange,
-  onImportCsv,
   onImportCvManifestRows,
-  importSummary,
   onUpdateImportDraft,
   onApplyImportDraft,
   onRevokeImportDraft,
@@ -103,15 +49,10 @@ export function ProjectEditor({
     const ids = s.importDraft?.selectedRunIds;
     return Array.isArray(ids) ? ids : EMPTY_IMPORT_SELECTED_RUN_IDS;
   });
-  const csvInputRef = useRef(null);
   const importDraftRef = useRef(null);
   const manifestTableWrapRef = useRef(null);
   const manifestTablePanelRef = useRef(null);
   const manifestDragRef = useRef({ active: false, startIndex: -1 });
-  const [autoScan, setAutoScan] = useState(false);
-  const [scanState, setScanState] = useState('Ожидание проверки папки');
-  const [mediaItems, setMediaItems] = useState(mockInboxItems);
-  const [mediaBusy, setMediaBusy] = useState(false);
   const [manifestTableExpanded, setManifestTableExpanded] = useState(false);
   const [manifestSort, setManifestSort] = useState({ key: 'createdMs', dir: 'desc' });
   const [manifestAnchorIndex, setManifestAnchorIndex] = useState(null);
@@ -135,7 +76,6 @@ export function ProjectEditor({
     },
     [patchImportDraft]
   );
-  const mediaFolder = project.mediaFolder || '';
   const measuredPointMap = useMemo(() => {
     const map = new Map();
     for (const pt of project.points) {
@@ -203,56 +143,6 @@ export function ProjectEditor({
       };
     });
   }, [project.points, project.sources, project.surface.gridStepCm]);
-
-  const handleRefreshMediaFolder = async () => {
-    const folder = mediaFolder.trim();
-    if (!folder) {
-      setScanState('Укажи папку с видео/фото.');
-      return;
-    }
-
-    setMediaBusy(true);
-    setScanState('Проверяю папку...');
-    try {
-      const files = await invoke('list_media_files', { folderPath: folder });
-      const nextItems = files.map((file, idx) => ({
-        id: file.id || `${file.path}-${idx}`,
-        name: file.name,
-        type: file.file_type,
-        status: 'new',
-        hint: file.file_type === 'video' ? 'Готово к анализу ряда' : 'Готово к точечному анализу',
-        time: formatMediaTime(file.modified_ms),
-        sizeLabel: formatMediaSize(file.size),
-        path: file.path,
-      }));
-      setMediaItems(nextItems);
-      setScanState(
-        nextItems.length
-          ? `Найдено файлов: ${nextItems.length}`
-          : 'Папка прочитана. Подходящих видео/фото не найдено.'
-      );
-    } catch (e) {
-      setScanState(`Ошибка проверки папки: ${String(e?.message ?? e)}`);
-    } finally {
-      setMediaBusy(false);
-    }
-  };
-
-  const handleChooseMediaFolder = async () => {
-    try {
-      const selected = await openDialog({
-        directory: true,
-        multiple: false,
-        title: 'Выбери папку с видео/фото',
-      });
-      if (typeof selected === 'string' && selected.trim()) {
-        onMediaFolderChange(selected);
-        setScanState(`Выбрана папка: ${selected}`);
-      }
-    } catch (e) {
-      setScanState(`Ошибка выбора папки: ${String(e?.message ?? e)}`);
-    }
-  };
 
   const handleRefreshManifests = async () => {
     setCvRunListStatus('loading');
@@ -484,18 +374,13 @@ export function ProjectEditor({
             Здесь создается проект, задаются параметры поверхности и добавляются измерения. Визуализация строится уже из проекта.
           </div>
         </div>
-        <div className="reviewActions">
-          <button className="actionBtn actionBtn--primary" onClick={onNewProject}>Новый проект</button>
-          <button className="actionBtn" onClick={onOpenProject}>Открыть проект</button>
-          <button className="actionBtn" onClick={onSaveProject}>Сохранить проект</button>
-        </div>
       </div>
 
       <div className="reviewSetup">
-        <div className="panel reviewSetupCard">
-          <div className="panelTitle">Проект</div>
+        <div className="panel reviewSetupCard reviewSetupSurface">
+          <div className="panelTitle">Параметры поверхности</div>
           <div className="setupGrid">
-            <div className="ctrl">
+            <div className="ctrl ctrl--full">
               <div className="lbl">Название проекта</div>
               <input
                 type="text"
@@ -504,40 +389,13 @@ export function ProjectEditor({
               />
             </div>
             <div className="ctrl">
-              <div className="lbl">Единицы Z</div>
+              <div className="lbl">Единицы высоты Z</div>
               <select value={project.zUnits} onChange={(e) => onZUnitsChange(e.target.value)}>
-                <option value="cm">см</option>
                 <option value="mm">мм</option>
+                <option value="cm">см</option>
+                <option value="px">пиксели</option>
               </select>
             </div>
-            <div className="ctrl">
-              <div className="lbl">Сохраненные проекты</div>
-              <select value={savedProjectId} onChange={(e) => onSavedProjectSelect(e.target.value)}>
-                <option value="">— выбрать —</option>
-                {savedProjects.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="ctrl">
-              <div className="lbl">Действия</div>
-              <div className="rowInline">
-                <button type="button" className="actionBtn actionBtn--ghost" onClick={onLoadSavedProject}>
-                  Загрузить из списка
-                </button>
-                <button type="button" className="actionBtn actionBtn--ghost" onClick={onDeleteSavedProject}>
-                  Удалить из списка
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="panel reviewSetupCard">
-          <div className="panelTitle">Параметры поверхности</div>
-          <div className="setupGrid">
             <div className="ctrl">
               <div className="lbl">Размер X, см</div>
               <input
@@ -583,104 +441,13 @@ export function ProjectEditor({
                 onChange={(e) => onSurfaceChange('alphaRadiusCm', Number(e.target.value))}
               />
             </div>
-          </div>
-        </div>
-
-        <div className="panel reviewSetupCard">
-          <div className="panelTitle">Импорт CSV в проект</div>
-          <div className="setupGrid">
-            <div className="ctrl">
-              <div className="lbl">CSV файл измерений</div>
-              <div className="rowInline">
-                <button
-                  type="button"
-                  className="actionBtn actionBtn--primary"
-                  onClick={() => csvInputRef.current?.click()}
-                >
-                  Выбрать CSV
-                </button>
-                <div className="reviewHint">После выбора файл сразу попадет в черновик рядов ниже.</div>
-              </div>
-              <input
-                ref={csvInputRef}
-                type="file"
-                accept=".csv,text/csv"
-                style={{ display: 'none' }}
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    await onImportCsv(file);
-                    importDraftRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                  }
-                  e.target.value = '';
-                }}
-              />
-            </div>
-            <div className="ctrl">
+            <div className="ctrl ctrl--full">
               <div className="lbl">Состояние данных</div>
               <input
                 type="text"
                 readOnly
                 value={`Источников: ${project.sources.length} • Точек (project points): ${project.points.length}`}
               />
-            </div>
-            <div className="ctrlRow">
-              <div className="reviewHint">{importSummary}</div>
-            </div>
-          </div>
-        </div>
-
-        <div className="panel reviewSetupCard">
-          <div className="panelTitle">Мониторинг папки медиа</div>
-          <div className="setupGrid">
-            <div className="ctrl">
-              <div className="lbl">Папка видео/фото</div>
-              <input
-                type="text"
-                value={mediaFolder}
-                onChange={(e) => onMediaFolderChange(e.target.value)}
-              />
-            </div>
-            <div className="ctrl">
-              <div className="lbl">Режим</div>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={autoScan}
-                  onChange={(e) => setAutoScan(e.target.checked)}
-                />
-                Автопроверка папки (пока UI-режим)
-              </label>
-            </div>
-            <div className="ctrl">
-              <div className="lbl">Статус</div>
-              <input type="text" readOnly value={scanState} />
-            </div>
-            <div className="ctrl">
-              <div className="lbl">Действия</div>
-              <div className="rowInline">
-                <button
-                  type="button"
-                  className="actionBtn actionBtn--ghost"
-                  onClick={handleChooseMediaFolder}
-                >
-                  Выбрать папку
-                </button>
-                <button
-                  type="button"
-                  className="actionBtn actionBtn--ghost"
-                  onClick={handleRefreshMediaFolder}
-                >
-                  Проверить папку
-                </button>
-                <button
-                  type="button"
-                  className="actionBtn actionBtn--ghost"
-                  onClick={handleRefreshMediaFolder}
-                >
-                  Обновить очередь
-                </button>
-              </div>
             </div>
           </div>
         </div>

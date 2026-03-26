@@ -23,6 +23,11 @@ function normalizeCoverageMode(value) {
   return value === "bbox" ? "bbox" : "alpha-shape";
 }
 
+function normalizeZUnits(value) {
+  if (value === "cm" || value === "mm" || value === "px") return value;
+  return "mm";
+}
+
 function getAlphaRadiusCm(surface) {
   const step = Math.max(0.1, Number(surface?.gridStepCm) || 5);
   const configured = Number(surface?.alphaRadiusCm);
@@ -347,6 +352,7 @@ function projectFromObject(raw) {
     ...base,
     ...raw,
     id: raw?.id || base.id,
+    zUnits: normalizeZUnits(raw?.zUnits ?? base.zUnits),
     mediaFolder: typeof raw?.mediaFolder === "string" ? raw.mediaFolder : base.mediaFolder,
     surface: { ...base.surface, ...surface },
     sources: normalizeProjectSources(raw?.sources).map((source) => ({

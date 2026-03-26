@@ -17,8 +17,7 @@ export default function App() {
   const [workspaceTab, setWorkspaceTab] = useState("cv");
 
   const projectState = useProject();
-  const { project, grid, patchProject, error, importSummary, savedProjects, savedProjectId } =
-    projectState;
+  const { project, grid, patchProject, error, savedProjects, savedProjectId } = projectState;
 
   const viz = useVizState();
   const solver = useSolver(
@@ -87,14 +86,8 @@ export default function App() {
   const onNewProject = () => projectState.handleNewProject(setWorkspaceTab, viz.setHover);
   const onOpenProject = () =>
     projectState.handleOpenProject(setWorkspaceTab, viz.setHover);
-  const onLoadSavedProject = () =>
-    projectState.handleLoadSavedProject(savedProjectId, setWorkspaceTab, viz.setHover);
   const onSelectSavedProject = (id) =>
     projectState.handleSelectSavedProject(id, setWorkspaceTab, viz.setHover);
-  const onImportCsv = async (file) => {
-    await projectState.handleImportCsv(file);
-    viz.setHeightExag(project.zUnits === "cm" ? 5 : 1);
-  };
   const onComputeSupportingPlane = () =>
     solver.handleComputeSupportingPlane(
       solver.gridWithOffset ?? grid,
@@ -104,29 +97,77 @@ export default function App() {
   return (
     <div className="app">
       <div className="workspaceTabs">
-        <button
-          type="button"
-          className={workspaceTab === "cv" ? "workspaceTab workspaceTab--active" : "workspaceTab"}
-          onClick={() => setWorkspaceTab("cv")}
-        >
-          CV
-        </button>
-        <button
-          type="button"
-          className={workspaceTab === "data" ? "workspaceTab workspaceTab--active" : "workspaceTab"}
-          onClick={() => setWorkspaceTab("data")}
-        >
-          Данные
-        </button>
-        <button
-          type="button"
-          className={
-            workspaceTab === "visualization" ? "workspaceTab workspaceTab--active" : "workspaceTab"
-          }
-          onClick={() => setWorkspaceTab("visualization")}
-        >
-          Визуализация
-        </button>
+        <div className="workspaceTabGroup">
+          <button
+            type="button"
+            className={workspaceTab === "cv" ? "workspaceTab workspaceTab--active" : "workspaceTab"}
+            onClick={() => setWorkspaceTab("cv")}
+          >
+            CV
+          </button>
+          <button
+            type="button"
+            className={workspaceTab === "data" ? "workspaceTab workspaceTab--active" : "workspaceTab"}
+            onClick={() => setWorkspaceTab("data")}
+          >
+            Данные
+          </button>
+          <button
+            type="button"
+            className={
+              workspaceTab === "visualization" ? "workspaceTab workspaceTab--active" : "workspaceTab"
+            }
+            onClick={() => setWorkspaceTab("visualization")}
+          >
+            Визуализация
+          </button>
+        </div>
+
+        <div className="workspaceProjectBar">
+          <label className="workspaceProjectBarLabel">
+            <span className="workspaceProjectBarLabelText">Проекты</span>
+            <select
+              className="workspaceProjectSelect"
+              value={savedProjectId}
+              onChange={(e) => onSelectSavedProject(e.target.value)}
+              title="Недавние пути к файлам .json"
+            >
+              <option value="">— файл не выбран —</option>
+              {savedProjects.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="workspaceProjectActions">
+            <button type="button" className="actionBtn actionBtn--ghost workspaceProjBtn" onClick={onNewProject}>
+              Новый
+            </button>
+            <button type="button" className="actionBtn actionBtn--ghost workspaceProjBtn" onClick={onOpenProject}>
+              Открыть
+            </button>
+            <button
+              type="button"
+              className="actionBtn actionBtn--ghost workspaceProjBtn"
+              onClick={() => {
+                void projectState.handleSaveProject();
+              }}
+            >
+              Сохранить
+            </button>
+            <button
+              type="button"
+              className="actionBtn actionBtn--ghost workspaceProjBtn"
+              disabled={!savedProjectId}
+              title="Убрать выбранный путь из списка (файл на диске не удаляется)"
+              onClick={() => projectState.handleDeleteSavedProject(savedProjectId)}
+            >
+              Убрать из списка
+            </button>
+          </div>
+        </div>
+
         <button
           type="button"
           className="workspaceReloadBtn"
@@ -137,6 +178,8 @@ export default function App() {
         </button>
       </div>
 
+      {error ? <div className="error workspaceGlobalError">{error}</div> : null}
+
       {workspaceTab === "cv" && (
         <CVTab />
       )}
@@ -144,21 +187,10 @@ export default function App() {
       {workspaceTab === "data" && (
         <ProjectEditor
           project={project}
-          onNewProject={onNewProject}
-          onSaveProject={projectState.handleSaveProject}
-          onOpenProject={onOpenProject}
-          onLoadSavedProject={onLoadSavedProject}
-          onDeleteSavedProject={() => projectState.handleDeleteSavedProject(savedProjectId)}
-          savedProjects={savedProjects}
-          savedProjectId={savedProjectId}
-          onSavedProjectSelect={onSelectSavedProject}
           onProjectNameChange={(name) => patchProject((prev) => ({ ...prev, name }))}
-          onMediaFolderChange={(mediaFolder) => patchProject((prev) => ({ ...prev, mediaFolder }))}
           onSurfaceChange={projectState.handleSurfaceChange}
           onZUnitsChange={(zUnits) => patchProject((prev) => ({ ...prev, zUnits }))}
-          onImportCsv={onImportCsv}
           onImportCvManifestRows={projectState.handleImportCvManifestRows}
-          importSummary={importSummary}
           onUpdateImportDraft={projectState.handleUpdateImportDraft}
           onApplyImportDraft={projectState.handleApplyImportDraft}
           onRevokeImportDraft={projectState.handleRevokeImportDraft}
@@ -170,7 +202,6 @@ export default function App() {
         <VisualizationTab
           project={project}
           grid={grid}
-          error={error}
           patchProject={patchProject}
           solver={solver}
           viz={viz}

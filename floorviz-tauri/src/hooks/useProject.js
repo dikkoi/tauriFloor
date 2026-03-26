@@ -133,39 +133,46 @@ export function useProject() {
     [setCurrentProjectPath]
   );
 
-  const handleSaveProject = useCallback(() => {
-    return (async () => {
-      setError("");
-      try {
-        const targetPath = await saveDialog({
-          title: "Сохранить проект",
-          filters: [{ name: "Floorviz Project", extensions: ["json"] }],
-          defaultPath: `${project.name || "project"}.json`,
-        });
-        if (!targetPath || typeof targetPath !== "string") return;
-
-        let payload;
-        setProject((prev) => {
-          const rebuilt = rebuildProjectPointsFromSources(
-            { ...prev, updatedAt: new Date().toISOString() },
-            { preserveOrphanLegacyPoints: true }
-          );
-          payload = normalizeProjectSchema(rebuilt);
-          return payload;
-        });
-
-        await invoke("save_project_file", { path: targetPath, project: payload });
-
-        const current = readRecentProjectPaths();
-        const next = writeRecentProjectPaths([targetPath, ...current]);
-        setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
-        setSavedProjectId(targetPath);
-        setCurrentProjectPath(targetPath);
-        setImportSummary(`Проект сохранен: ${targetPath}`);
-      } catch (e) {
-        setError(`Не удалось сохранить проект: ${String(e?.message ?? e)}`);
+  const handleSaveProject = useCallback(async () => {
+    setError("");
+    try {
+      const picked = await saveDialog({
+        title: "Сохранить проект",
+        filters: [{ name: "Floorviz Project", extensions: ["json"] }],
+        defaultPath: `${project.name || "project"}.json`,
+      });
+      const targetPath = typeof picked === "string" ? picked.trim() : "";
+      if (!targetPath) {
+        setImportSummary("Сохранение отменено.");
+        return;
       }
-    })();
+
+      let payload;
+      setProject((prev) => {
+        const rebuilt = rebuildProjectPointsFromSources(
+          { ...prev, updatedAt: new Date().toISOString() },
+          { preserveOrphanLegacyPoints: true }
+        );
+        payload = normalizeProjectSchema(rebuilt);
+        return payload;
+      });
+
+      if (payload == null) {
+        setError("Не удалось подготовить данные проекта для сохранения.");
+        return;
+      }
+
+      await invoke("save_project_file", { path: targetPath, project: payload });
+
+      const current = readRecentProjectPaths();
+      const next = writeRecentProjectPaths([targetPath, ...current]);
+      setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
+      setSavedProjectId(targetPath);
+      setCurrentProjectPath(targetPath);
+      setImportSummary(`Проект сохранен: ${targetPath}`);
+    } catch (e) {
+      setError(`Не удалось сохранить проект: ${String(e?.message ?? e)}`);
+    }
   }, [project.name, readRecentProjectPaths, setCurrentProjectPath, writeRecentProjectPaths]);
 
   const handleOpenProject = useCallback(
