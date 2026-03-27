@@ -1334,7 +1334,7 @@ export function CVTab() {
     setHistLoading(true);
     setHistError("");
     try {
-      setStatusLine("Гистограмма ExG: читаю Parquet и считаю бины…");
+      setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: читаю Parquet и считаю бины…`);
       const result = await invoke("build_cv_exg_histogram", {
         request: {
           runDir: lastAnalyzeOutDir,
@@ -1344,19 +1344,29 @@ export function CVTab() {
         },
       });
       setHistResult(result);
+      if (result?.histogramAvailable === false) {
+        setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: n/a • ${String(result?.reason || "метрика не поддерживает гистограмму")}`);
+        return;
+      }
       const laserN = Number(result?.laserN ?? 0);
       const bgN = Number(result?.bgN ?? 0);
       const binsOut = Number(result?.bins ?? histBins);
-      setStatusLine(`Гистограмма ExG: готово • bins=${binsOut} • laser=${laserN} • bg=${bgN}`);
+      setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: готово • bins=${binsOut} • laser=${laserN} • bg=${bgN}`);
     } catch (e) {
       const msg = String(e?.message ?? e);
       setHistResult(null);
       setHistError(msg);
-      setStatusLine(`Гистограмма ExG: ошибка • ${msg}`);
+      setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: ошибка • ${msg}`);
     } finally {
       setHistLoading(false);
     }
   }, [histBins, histMetric, lastAnalyzeOutDir, setStatusLine]);
+
+  useEffect(() => {
+    if (Boolean(histResult?.singleSeries)) {
+      setHistShowBg(false);
+    }
+  }, [histResult]);
 
   useEffect(() => {
     setHistResult(null);
@@ -1395,6 +1405,7 @@ export function CVTab() {
 
   const histSeriesKeyLaser = histNormalize ? "laserNorm" : "laser";
   const histSeriesKeyBg = histNormalize ? "bgNorm" : "bg";
+  const histSingleSeries = Boolean(histResult?.singleSeries);
 
   const handleOpenRun = useCallback(async () => {
     const rid = (runPickerId || "").trim();
@@ -3052,6 +3063,13 @@ export function CVTab() {
                     <option value="g">G (raw)</option>
                     <option value="local_contrast_g">Локальный контраст G</option>
                     <option value="local_contrast_exg">Локальный контраст ExG</option>
+                    <option value="hue">HSV Hue</option>
+                    <option value="g_norm">Нормализованный G</option>
+                    <option value="lab_a">LAB a*</option>
+                    <option value="intensity">Intensity (R+G+B)</option>
+                    <option value="grad_mag">Gradient magnitude (Sobel)</option>
+                    <option value="component_aspect_ratio">Соотношение сторон компоненты (n/a)</option>
+                    <option value="fwhm_vertical_profile_g">FWHM вертикального профиля (n/a)</option>
                     <option value="vertical_profile_g">Вертикальный профиль G</option>
                   </select>
                 </label>
@@ -3067,9 +3085,10 @@ export function CVTab() {
                   <input
                     type="checkbox"
                     checked={histShowBg}
+                    disabled={histSingleSeries}
                     onChange={(e) => setHistShowBg(e.target.checked)}
                   />
-                  <span>Фон</span>
+                  <span>{histSingleSeries ? "Фон (n/a)" : "Фон"}</span>
                 </label>
                 <label className="cvToggle">
                   <input
@@ -3108,6 +3127,8 @@ export function CVTab() {
                 <div className="cvThumbsPlaceholder">
                   {histLoading
                     ? "Обработка Parquet…"
+                    : histResult?.histogramAvailable === false
+                      ? `N/A: ${String(histResult?.reason || "Для этой метрики гистограмма не поддерживается.")}`
                     : histError
                       ? `Ошибка: ${histError}`
                       : "Нажми «Гистограмма», чтобы построить распределение выбранной метрики."}
@@ -3162,7 +3183,7 @@ export function CVTab() {
                       }}
                     />
                     <Legend />
-                    {histShowBg && (
+                    {histShowBg && !histSingleSeries && (
                       <Bar
                         dataKey={histSeriesKeyBg}
                         name="Фон"
@@ -3186,7 +3207,7 @@ export function CVTab() {
             </div>
             <div className="cvHistogramFoot">
               laserN={Number(histResult?.laserN ?? 0).toLocaleString("ru-RU")} • bgN={Number(histResult?.bgN ?? 0).toLocaleString("ru-RU")} •
-              режим: {histNormalize ? "нормализованный (% от своей выборки)" : "абсолютные counts"} • диапазон ExG: {Number.isFinite(Number(histResult?.minExg)) ? Number(histResult?.minExg).toFixed(2) : "—"}..{Number.isFinite(Number(histResult?.maxExg)) ? Number(histResult?.maxExg).toFixed(2) : "—"}
+              режим: {histNormalize ? "нормализованный (% от своей выборки)" : "абсолютные counts"} • диапазон: {Number.isFinite(Number(histResult?.minValue ?? histResult?.minExg)) ? Number(histResult?.minValue ?? histResult?.minExg).toFixed(2) : "—"}..{Number.isFinite(Number(histResult?.maxValue ?? histResult?.maxExg)) ? Number(histResult?.maxValue ?? histResult?.maxExg).toFixed(2) : "—"}
             </div>
           </div>
         </div>

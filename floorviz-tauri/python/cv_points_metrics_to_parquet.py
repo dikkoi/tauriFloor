@@ -103,6 +103,73 @@ def compute_local_contrast_map(metric_2d: np.ndarray, ksize: int = LOCAL_CONTRAS
     return metric_2d - mean_local
 
 
+def compute_hue_map(bgr: np.ndarray) -> np.ndarray:
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    return hsv[:, :, 0].astype(np.float32)
+
+
+def compute_g_norm_map(bgr: np.ndarray) -> np.ndarray:
+    b = bgr[:, :, 0].astype(np.float32)
+    g = bgr[:, :, 1].astype(np.float32)
+    r = bgr[:, :, 2].astype(np.float32)
+    return g / (r + g + b + 1.0)
+
+
+def compute_lab_a_map(bgr: np.ndarray) -> np.ndarray:
+    # OpenCV stores LAB in 8-bit by default: a* is shifted by +128.
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    return lab[:, :, 1] - 128.0
+
+
+def compute_intensity_map(bgr: np.ndarray) -> np.ndarray:
+    b = bgr[:, :, 0].astype(np.float32)
+    g = bgr[:, :, 1].astype(np.float32)
+    r = bgr[:, :, 2].astype(np.float32)
+    return r + g + b
+
+
+def compute_gradient_magnitude_map(metric_2d: np.ndarray) -> np.ndarray:
+    sx = cv2.Sobel(metric_2d, cv2.CV_32F, 1, 0, ksize=3)
+    sy = cv2.Sobel(metric_2d, cv2.CV_32F, 0, 1, ksize=3)
+    return np.sqrt(sx * sx + sy * sy)
+
+
+def compute_component_aspect_ratio_max(mask_bool: np.ndarray) -> float | None:
+    if mask_bool.size == 0:
+        return None
+    bin_mask = (mask_bool.astype(np.uint8) * 255)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(bin_mask, connectivity=8)
+    if n <= 1:
+        return None
+    max_ratio = 0.0
+    for label in range(1, n):
+        w = int(stats[label, cv2.CC_STAT_WIDTH])
+        h = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if w <= 0 or h <= 0:
+            continue
+        max_ratio = max(max_ratio, float(w) / float(h))
+    if max_ratio <= 0:
+        return None
+    return max_ratio
+
+
+def compute_fwhm_vertical_profile(profile: np.ndarray) -> float | None:
+    if profile.size == 0:
+        return None
+    prof = np.asarray(profile, dtype=np.float32).ravel()
+    if prof.size == 0:
+        return None
+    vmax = float(np.max(prof))
+    vmin = float(np.min(prof))
+    if not np.isfinite(vmax) or not np.isfinite(vmin) or vmax <= vmin:
+        return None
+    half = vmin + 0.5 * (vmax - vmin)
+    idx = np.flatnonzero(prof >= half)
+    if idx.size == 0:
+        return None
+    return float(int(idx[-1]) - int(idx[0]) + 1)
+
+
 def to_py_list(arr: np.ndarray) -> list[float]:
     if arr.size == 0:
         return []
@@ -114,6 +181,13 @@ def sample_indices(size: int, limit: int) -> np.ndarray:
         return np.arange(size, dtype=np.int32)
     # Deterministic uniform sub-sampling preserves histogram shape while bounding memory.
     return np.linspace(0, size - 1, num=limit, dtype=np.int32)
+
+
+def resolve_frame_path(raw_path: str, run_dir: Path) -> Path:
+    p = Path(str(raw_path).strip())
+    if p.is_absolute():
+        return p
+    return (run_dir / p).resolve()
 
 
 def extract_frame_metric_sets(
@@ -135,7 +209,23 @@ def extract_frame_metric_sets(
             "bg_local_contrast_g_values": [],
             "laser_local_contrast_exg_values": [],
             "bg_local_contrast_exg_values": [],
+            "laser_hue_values": [],
+            "bg_hue_values": [],
+            "laser_gnorm_values": [],
+            "bg_gnorm_values": [],
+            "laser_laba_values": [],
+            "bg_laba_values": [],
+            "laser_intensity_values": [],
+            "bg_intensity_values": [],
+            "laser_gradmag_values": [],
+            "bg_gradmag_values": [],
             "roi_profile_g_mean_by_y": [],
+            "component_aspect_ratio_max": None,
+            "fwhm_vertical_profile_g_value": None,
+            "laser_count_raw": 0,
+            "bg_count_raw": 0,
+            "laser_count_sampled": 0,
+            "bg_count_sampled": 0,
             "laser_count": 0,
             "bg_count": 0,
             "roi_count": 0,
@@ -146,8 +236,14 @@ def extract_frame_metric_sets(
     gmaxrb_map = compute_g_minus_max_rb(crop)
     lc_g_map = compute_local_contrast_map(g_map)
     lc_exg_map = compute_local_contrast_map(exg_map)
+    hue_map = compute_hue_map(crop)
+    gnorm_map = compute_g_norm_map(crop)
+    laba_map = compute_lab_a_map(crop)
+    intensity_map = compute_intensity_map(crop)
+    gradmag_map = compute_gradient_magnitude_map(g_map)
     roi_profile_g = np.mean(g_map, axis=1)
     roi_count = int(g_map.size)
+    fwhm_vertical_profile_g_value = compute_fwhm_vertical_profile(roi_profile_g)
 
     if polygon_mask is None:
         bg_exg = exg_map.reshape(-1)
@@ -155,12 +251,24 @@ def extract_frame_metric_sets(
         bg_g = g_map.reshape(-1)
         bg_lc_g = lc_g_map.reshape(-1)
         bg_lc_exg = lc_exg_map.reshape(-1)
+        bg_hue = hue_map.reshape(-1)
+        bg_gnorm = gnorm_map.reshape(-1)
+        bg_laba = laba_map.reshape(-1)
+        bg_intensity = intensity_map.reshape(-1)
+        bg_gradmag = gradmag_map.reshape(-1)
+        bg_count_raw = int(bg_g.size)
         bg_idx = sample_indices(int(bg_g.size), MAX_BG_SAMPLES_PER_FRAME)
         bg_exg = bg_exg[bg_idx]
         bg_gmaxrb = bg_gmaxrb[bg_idx]
         bg_g = bg_g[bg_idx]
         bg_lc_g = bg_lc_g[bg_idx]
         bg_lc_exg = bg_lc_exg[bg_idx]
+        bg_hue = bg_hue[bg_idx]
+        bg_gnorm = bg_gnorm[bg_idx]
+        bg_laba = bg_laba[bg_idx]
+        bg_intensity = bg_intensity[bg_idx]
+        bg_gradmag = bg_gradmag[bg_idx]
+        bg_count_sampled = int(bg_g.size)
         return {
             "laser_exg_values": [],
             "bg_exg_values": to_py_list(bg_exg),
@@ -172,9 +280,25 @@ def extract_frame_metric_sets(
             "bg_local_contrast_g_values": to_py_list(bg_lc_g),
             "laser_local_contrast_exg_values": [],
             "bg_local_contrast_exg_values": to_py_list(bg_lc_exg),
+            "laser_hue_values": [],
+            "bg_hue_values": to_py_list(bg_hue),
+            "laser_gnorm_values": [],
+            "bg_gnorm_values": to_py_list(bg_gnorm),
+            "laser_laba_values": [],
+            "bg_laba_values": to_py_list(bg_laba),
+            "laser_intensity_values": [],
+            "bg_intensity_values": to_py_list(bg_intensity),
+            "laser_gradmag_values": [],
+            "bg_gradmag_values": to_py_list(bg_gradmag),
             "roi_profile_g_mean_by_y": to_py_list(roi_profile_g),
+            "component_aspect_ratio_max": None,
+            "fwhm_vertical_profile_g_value": fwhm_vertical_profile_g_value,
+            "laser_count_raw": 0,
+            "bg_count_raw": bg_count_raw,
+            "laser_count_sampled": 0,
+            "bg_count_sampled": bg_count_sampled,
             "laser_count": 0,
-            "bg_count": int(bg_g.size),
+            "bg_count": bg_count_sampled,
             "roi_count": roi_count,
         }
 
@@ -194,6 +318,19 @@ def extract_frame_metric_sets(
     bg_lc_g = lc_g_map[bg_bool]
     laser_lc_exg = lc_exg_map[laser_bool]
     bg_lc_exg = lc_exg_map[bg_bool]
+    laser_hue = hue_map[laser_bool]
+    bg_hue = hue_map[bg_bool]
+    laser_gnorm = gnorm_map[laser_bool]
+    bg_gnorm = gnorm_map[bg_bool]
+    laser_laba = laba_map[laser_bool]
+    bg_laba = laba_map[bg_bool]
+    laser_intensity = intensity_map[laser_bool]
+    bg_intensity = intensity_map[bg_bool]
+    laser_gradmag = gradmag_map[laser_bool]
+    bg_gradmag = gradmag_map[bg_bool]
+    laser_count_raw = int(laser_g.size)
+    bg_count_raw = int(bg_g.size)
+    component_aspect_ratio_max = compute_component_aspect_ratio_max(laser_bool)
     laser_idx = sample_indices(int(laser_g.size), MAX_LASER_SAMPLES_PER_FRAME)
     bg_idx = sample_indices(int(bg_g.size), MAX_BG_SAMPLES_PER_FRAME)
     laser_exg = laser_exg[laser_idx]
@@ -206,6 +343,18 @@ def extract_frame_metric_sets(
     bg_lc_g = bg_lc_g[bg_idx]
     laser_lc_exg = laser_lc_exg[laser_idx]
     bg_lc_exg = bg_lc_exg[bg_idx]
+    laser_hue = laser_hue[laser_idx]
+    bg_hue = bg_hue[bg_idx]
+    laser_gnorm = laser_gnorm[laser_idx]
+    bg_gnorm = bg_gnorm[bg_idx]
+    laser_laba = laser_laba[laser_idx]
+    bg_laba = bg_laba[bg_idx]
+    laser_intensity = laser_intensity[laser_idx]
+    bg_intensity = bg_intensity[bg_idx]
+    laser_gradmag = laser_gradmag[laser_idx]
+    bg_gradmag = bg_gradmag[bg_idx]
+    laser_count_sampled = int(laser_g.size)
+    bg_count_sampled = int(bg_g.size)
     return {
         "laser_exg_values": to_py_list(laser_exg),
         "bg_exg_values": to_py_list(bg_exg),
@@ -217,9 +366,25 @@ def extract_frame_metric_sets(
         "bg_local_contrast_g_values": to_py_list(bg_lc_g),
         "laser_local_contrast_exg_values": to_py_list(laser_lc_exg),
         "bg_local_contrast_exg_values": to_py_list(bg_lc_exg),
+        "laser_hue_values": to_py_list(laser_hue),
+        "bg_hue_values": to_py_list(bg_hue),
+        "laser_gnorm_values": to_py_list(laser_gnorm),
+        "bg_gnorm_values": to_py_list(bg_gnorm),
+        "laser_laba_values": to_py_list(laser_laba),
+        "bg_laba_values": to_py_list(bg_laba),
+        "laser_intensity_values": to_py_list(laser_intensity),
+        "bg_intensity_values": to_py_list(bg_intensity),
+        "laser_gradmag_values": to_py_list(laser_gradmag),
+        "bg_gradmag_values": to_py_list(bg_gradmag),
         "roi_profile_g_mean_by_y": to_py_list(roi_profile_g),
-        "laser_count": int(laser_g.size),
-        "bg_count": int(bg_g.size),
+        "component_aspect_ratio_max": component_aspect_ratio_max,
+        "fwhm_vertical_profile_g_value": fwhm_vertical_profile_g_value,
+        "laser_count_raw": laser_count_raw,
+        "bg_count_raw": bg_count_raw,
+        "laser_count_sampled": laser_count_sampled,
+        "bg_count_sampled": bg_count_sampled,
+        "laser_count": laser_count_sampled,
+        "bg_count": bg_count_sampled,
         "roi_count": roi_count,
     }
 
@@ -247,6 +412,10 @@ def build_row(
         "roi_width": int(max(0, x1 - x0)),
         "roi_height": int(max(0, y1 - y0)),
         "roi_count": int(metric_sets.get("roi_count", 0)),
+        "laser_count_raw": int(metric_sets.get("laser_count_raw", 0)),
+        "bg_count_raw": int(metric_sets.get("bg_count_raw", 0)),
+        "laser_count_sampled": int(metric_sets.get("laser_count_sampled", 0)),
+        "bg_count_sampled": int(metric_sets.get("bg_count_sampled", 0)),
         "laser_count": int(metric_sets.get("laser_count", 0)),
         "bg_count": int(metric_sets.get("bg_count", 0)),
         "laser_exg_values": metric_sets.get("laser_exg_values", []),
@@ -259,7 +428,19 @@ def build_row(
         "bg_local_contrast_g_values": metric_sets.get("bg_local_contrast_g_values", []),
         "laser_local_contrast_exg_values": metric_sets.get("laser_local_contrast_exg_values", []),
         "bg_local_contrast_exg_values": metric_sets.get("bg_local_contrast_exg_values", []),
+        "laser_hue_values": metric_sets.get("laser_hue_values", []),
+        "bg_hue_values": metric_sets.get("bg_hue_values", []),
+        "laser_gnorm_values": metric_sets.get("laser_gnorm_values", []),
+        "bg_gnorm_values": metric_sets.get("bg_gnorm_values", []),
+        "laser_laba_values": metric_sets.get("laser_laba_values", []),
+        "bg_laba_values": metric_sets.get("bg_laba_values", []),
+        "laser_intensity_values": metric_sets.get("laser_intensity_values", []),
+        "bg_intensity_values": metric_sets.get("bg_intensity_values", []),
+        "laser_gradmag_values": metric_sets.get("laser_gradmag_values", []),
+        "bg_gradmag_values": metric_sets.get("bg_gradmag_values", []),
         "roi_profile_g_mean_by_y": metric_sets.get("roi_profile_g_mean_by_y", []),
+        "component_aspect_ratio_max": metric_sets.get("component_aspect_ratio_max"),
+        "fwhm_vertical_profile_g_value": metric_sets.get("fwhm_vertical_profile_g_value"),
     }
 
 
@@ -300,15 +481,22 @@ def main() -> int:
                 continue
             fid = int(fid)
             frame_key = frame_info.get("frameKey") or frame_info.get("label") or ""
-            raw_path = frame_info.get("rawFramePath") or ""
-
-            if not raw_path or not Path(raw_path).is_file():
-                errors.append(f"frame {fid}: файл не найден: {raw_path}")
+            raw_path = str(frame_info.get("rawFramePath") or "")
+            if not raw_path.strip():
+                errors.append(f"frame {fid}: пустой rawFramePath")
+                continue
+            resolved_raw_path = resolve_frame_path(raw_path, run_dir)
+            if not resolved_raw_path.is_file():
+                errors.append(
+                    f"frame {fid}: файл не найден: raw='{raw_path}' resolved='{resolved_raw_path}'"
+                )
                 continue
 
-            img = cv2.imread(raw_path, cv2.IMREAD_COLOR)
+            img = cv2.imread(str(resolved_raw_path), cv2.IMREAD_COLOR)
             if img is None:
-                errors.append(f"frame {fid}: не удалось прочитать: {raw_path}")
+                errors.append(
+                    f"frame {fid}: не удалось прочитать: raw='{raw_path}' resolved='{resolved_raw_path}'"
+                )
                 continue
 
             h, w = img.shape[:2]
@@ -330,7 +518,7 @@ def main() -> int:
                 run_id=run_id,
                 frame_id=fid,
                 frame_key=frame_key,
-                raw_path=raw_path,
+                raw_path=str(resolved_raw_path),
                 roi=roi,
                 has_laser=has_laser,
                 metric_sets=metric_sets,
