@@ -418,6 +418,37 @@ struct CvDistributionPlotResponse {
     bg_n_sampled: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvScatter2dRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    x_metric: String,
+    y_metric: String,
+    #[serde(default)]
+    max_points_per_class: Option<u32>,
+    #[serde(default)]
+    seed: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvScatter2dResponse {
+    parquet_path: String,
+    plot_available: bool,
+    reason_code: Option<String>,
+    reason_message: String,
+    x_metric: String,
+    y_metric: String,
+    laser_points: Vec<Vec<f64>>,
+    bg_points: Vec<Vec<f64>>,
+    laser_n_raw: usize,
+    bg_n_raw: usize,
+    laser_n_sampled: usize,
+    bg_n_sampled: usize,
+}
+
 #[tauri::command]
 fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
     let path = Path::new(folder_path);
@@ -3199,6 +3230,148 @@ fn build_cv_distribution_plot(request: CvDistributionPlotRequest) -> Result<CvDi
 }
 
 #[tauri::command]
+fn build_cv_scatter2d(request: CvScatter2dRequest) -> Result<CvScatter2dResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+    if request.x_metric.trim().is_empty() || request.y_metric.trim().is_empty() {
+        return Err("xMetric/yMetric обязательны.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let max_points_per_class = request
+        .max_points_per_class
+        .unwrap_or(100_000)
+        .clamp(1_000, 150_000);
+    let seed = request.seed.unwrap_or(42);
+
+    let script_path = resolve_python_script("cv_parquet_scatter2d.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "xMetric": request.x_metric,
+        "yMetric": request.y_metric,
+        "maxPointsPerClass": max_points_per_class,
+        "seed": seed,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка построения scatter2d.");
+        return Err(err.to_string());
+    }
+
+    let parquet_path = parsed
+        .get("parquetPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let plot_available = parsed
+        .get("plotAvailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason_code = parsed
+        .get("reasonCode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let reason_message = parsed
+        .get("reasonMessage")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let x_metric = parsed
+        .get("xMetric")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let y_metric = parsed
+        .get("yMetric")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let laser_points = parsed
+        .get("laserPoints")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| row.as_array())
+                .map(|row| row.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+                .filter(|row| row.len() >= 2)
+                .map(|row| vec![row[0], row[1]])
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let bg_points = parsed
+        .get("bgPoints")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|row| row.as_array())
+                .map(|row| row.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+                .filter(|row| row.len() >= 2)
+                .map(|row| vec![row[0], row[1]])
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let laser_n_raw = parsed
+        .get("laserNRaw")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let bg_n_raw = parsed
+        .get("bgNRaw")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let laser_n_sampled = parsed
+        .get("laserNSampled")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let bg_n_sampled = parsed
+        .get("bgNSampled")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+
+    Ok(CvScatter2dResponse {
+        parquet_path,
+        plot_available,
+        reason_code,
+        reason_message,
+        x_metric,
+        y_metric,
+        laser_points,
+        bg_points,
+        laser_n_raw,
+        bg_n_raw,
+        laser_n_sampled,
+        bg_n_sampled,
+    })
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -3309,6 +3482,7 @@ pub fn run() {
             export_cv_points_analysis_parquet,
             build_cv_exg_histogram,
             build_cv_distribution_plot,
+            build_cv_scatter2d,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

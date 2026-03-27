@@ -14,6 +14,7 @@ import { useWorkspaceStore, emptyCvAnalysis } from "@/stores/workspaceStore";
 import { useUserPrefsStore } from "@/stores/userPrefsStore";
 
 const Plot = React.lazy(() => import("./PlotlyLazy"));
+const ReactECharts = React.lazy(() => import("./EChartsLazy"));
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -420,6 +421,15 @@ export function CVTab() {
   const [distMaxPoints, setDistMaxPoints] = useState(120000);
   const [distResult, setDistResult] = useState(null);
   const [distError, setDistError] = useState("");
+  const [scatterExpanded, setScatterExpanded] = useState(false);
+  const [scatterLoading, setScatterLoading] = useState(false);
+  const [scatterXMetric, setScatterXMetric] = useState("exg");
+  const [scatterYMetric, setScatterYMetric] = useState("g_norm");
+  const [scatterMaxPoints, setScatterMaxPoints] = useState(100000);
+  const [scatterShowLaser, setScatterShowLaser] = useState(true);
+  const [scatterShowBg, setScatterShowBg] = useState(true);
+  const [scatterResult, setScatterResult] = useState(null);
+  const [scatterError, setScatterError] = useState("");
 
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
@@ -1416,6 +1426,50 @@ export function CVTab() {
     }
   }, [distMaxPoints, distMetric, distPlotType, lastAnalyzeOutDir, setStatusLine]);
 
+  const handleBuildScatter = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+      return;
+    }
+    if (!scatterXMetric || !scatterYMetric) {
+      setStatusLine("Выбери X и Y метрики для scatter.");
+      return;
+    }
+    setScatterLoading(true);
+    setScatterError("");
+    try {
+      setStatusLine(`SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: читаю Parquet…`);
+      const result = await invoke("build_cv_scatter2d", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          parquetFileName: "points_analysis.parquet",
+          xMetric: scatterXMetric,
+          yMetric: scatterYMetric,
+          maxPointsPerClass: Math.max(1000, Math.min(150000, Number(scatterMaxPoints) || 100000)),
+        },
+      });
+      setScatterResult(result);
+      if (result?.plotAvailable === false) {
+        setStatusLine(
+          `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: n/a • ${String(result?.reasonMessage || result?.reasonCode || "not available")}`
+        );
+      } else {
+        const laserN = Number(result?.laserNSampled ?? 0);
+        const bgN = Number(result?.bgNSampled ?? 0);
+        setStatusLine(
+          `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: готово • laser=${laserN} • bg=${bgN}`
+        );
+      }
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      setScatterResult(null);
+      setScatterError(msg);
+      setStatusLine(`SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: ошибка • ${msg}`);
+    } finally {
+      setScatterLoading(false);
+    }
+  }, [lastAnalyzeOutDir, scatterMaxPoints, scatterXMetric, scatterYMetric, setStatusLine]);
+
   useEffect(() => {
     if (Boolean(histResult?.singleSeries)) {
       setHistShowBg(false);
@@ -1430,6 +1484,11 @@ export function CVTab() {
   useEffect(() => {
     setDistResult(null);
     setDistError("");
+  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
+
+  useEffect(() => {
+    setScatterResult(null);
+    setScatterError("");
   }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
 
   const histChartData = useMemo(() => {
@@ -1522,6 +1581,69 @@ export function CVTab() {
     }
     return out;
   }, [distPlotType, distResult, distShowBg, distShowLaser, distSingleSeries]);
+
+  const scatterOption = useMemo(() => {
+    if (!scatterResult?.plotAvailable) return null;
+    const laserRaw = Array.isArray(scatterResult?.laserPoints) ? scatterResult.laserPoints : [];
+    const bgRaw = Array.isArray(scatterResult?.bgPoints) ? scatterResult.bgPoints : [];
+    const laserPoints = scatterShowLaser ? laserRaw : [];
+    const bgPoints = scatterShowBg ? bgRaw : [];
+    return {
+      animation: false,
+      backgroundColor: "#f8fbff",
+      legend: {
+        top: 4,
+        data: ["Лазер", "Фон"],
+      },
+      grid: {
+        left: 52,
+        right: 20,
+        top: 36,
+        bottom: 42,
+      },
+      xAxis: {
+        type: "value",
+        name: String(scatterResult?.xMetric || scatterXMetric).toUpperCase(),
+        nameLocation: "middle",
+        nameGap: 30,
+      },
+      yAxis: {
+        type: "value",
+        name: String(scatterResult?.yMetric || scatterYMetric).toUpperCase(),
+        nameLocation: "middle",
+        nameGap: 38,
+      },
+      tooltip: {
+        show: false,
+      },
+      series: [
+        {
+          name: "Фон",
+          type: "scatter",
+          data: bgPoints,
+          symbolSize: 3,
+          large: true,
+          largeThreshold: 2000,
+          progressive: 8000,
+          progressiveThreshold: 3000,
+          itemStyle: { color: "rgba(37,99,235,0.38)" },
+          emphasis: { disabled: true },
+        },
+        {
+          name: "Лазер",
+          type: "scatter",
+          data: laserPoints,
+          symbolSize: 3,
+          large: true,
+          largeThreshold: 2000,
+          progressive: 8000,
+          progressiveThreshold: 3000,
+          itemStyle: { color: "rgba(239,68,68,0.50)" },
+          emphasis: { disabled: true },
+        },
+      ],
+    };
+  }, [scatterResult, scatterShowLaser, scatterShowBg, scatterXMetric, scatterYMetric]);
 
   const handleOpenRun = useCallback(async () => {
     const rid = (runPickerId || "").trim();
@@ -3447,6 +3569,129 @@ export function CVTab() {
                 <div className="cvHistogramFoot">
                   raw: laser={Number(distResult?.laserNRaw ?? 0).toLocaleString("ru-RU")} • bg={Number(distResult?.bgNRaw ?? 0).toLocaleString("ru-RU")} •
                   sampled: laser={Number(distResult?.laserNSampled ?? 0).toLocaleString("ru-RU")} • bg={Number(distResult?.bgNSampled ?? 0).toLocaleString("ru-RU")}
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="cvHistogramPanel">
+            <div className="cvHistogramHeader">
+              <div className="cvThumbsTitle">Scatter 2D (ECharts, heavy)</div>
+              <div className="cvHistogramControls">
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={() => setScatterExpanded((v) => !v)}
+                >
+                  {scatterExpanded ? "Свернуть" : "Развернуть"}
+                </button>
+              </div>
+            </div>
+            {scatterExpanded && (
+              <>
+                <div className="cvHistogramControls" style={{ marginTop: 8 }}>
+                  <label className="cvField cvHistogramMetric">
+                    <span>X</span>
+                    <select value={scatterXMetric} onChange={(e) => setScatterXMetric(e.target.value)}>
+                      <option value="exg">ExG</option>
+                      <option value="gmaxrb">G - max(R,B)</option>
+                      <option value="g">G (raw)</option>
+                      <option value="local_contrast_g">Локальный контраст G</option>
+                      <option value="local_contrast_exg">Локальный контраст ExG</option>
+                      <option value="hue">HSV Hue</option>
+                      <option value="g_norm">Нормализованный G</option>
+                      <option value="lab_a">LAB a*</option>
+                      <option value="intensity">Intensity (R+G+B)</option>
+                      <option value="grad_mag">Gradient magnitude (Sobel)</option>
+                      <option value="vertical_profile_g">Вертикальный профиль G (n/a)</option>
+                      <option value="component_aspect_ratio">Соотношение сторон компоненты (n/a)</option>
+                      <option value="fwhm_vertical_profile_g">FWHM вертикального профиля (n/a)</option>
+                    </select>
+                  </label>
+                  <label className="cvField cvHistogramMetric">
+                    <span>Y</span>
+                    <select value={scatterYMetric} onChange={(e) => setScatterYMetric(e.target.value)}>
+                      <option value="exg">ExG</option>
+                      <option value="gmaxrb">G - max(R,B)</option>
+                      <option value="g">G (raw)</option>
+                      <option value="local_contrast_g">Локальный контраст G</option>
+                      <option value="local_contrast_exg">Локальный контраст ExG</option>
+                      <option value="hue">HSV Hue</option>
+                      <option value="g_norm">Нормализованный G</option>
+                      <option value="lab_a">LAB a*</option>
+                      <option value="intensity">Intensity (R+G+B)</option>
+                      <option value="grad_mag">Gradient magnitude (Sobel)</option>
+                      <option value="vertical_profile_g">Вертикальный профиль G (n/a)</option>
+                      <option value="component_aspect_ratio">Соотношение сторон компоненты (n/a)</option>
+                      <option value="fwhm_vertical_profile_g">FWHM вертикального профиля (n/a)</option>
+                    </select>
+                  </label>
+                  <label className="cvField cvHistogramBins">
+                    <span>max points</span>
+                    <input
+                      type="number"
+                      min={1000}
+                      max={150000}
+                      step={1000}
+                      value={scatterMaxPoints}
+                      onChange={(e) => setScatterMaxPoints(Math.max(1000, Math.min(150000, Number(e.target.value) || 100000)))}
+                    />
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={scatterShowLaser}
+                      onChange={(e) => setScatterShowLaser(e.target.checked)}
+                    />
+                    <span>Лазер</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={scatterShowBg}
+                      onChange={(e) => setScatterShowBg(e.target.checked)}
+                    />
+                    <span>Фон</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleBuildScatter}
+                    disabled={scatterLoading || !lastAnalyzeOutDir}
+                  >
+                    {scatterLoading ? "Строю…" : "Построить Scatter"}
+                  </button>
+                </div>
+
+                <div className="cvHistogramStatus">
+                  Источник: <span className="cvMono">{lastAnalyzeOutDir ? `${lastAnalyzeOutDir}/points_analysis.parquet` : "—"}</span>
+                </div>
+
+                <div className="cvHistogramChart">
+                  {!scatterResult?.plotAvailable || !scatterOption ? (
+                    <div className="cvThumbsPlaceholder">
+                      {scatterLoading
+                        ? "Обработка Parquet…"
+                        : scatterError
+                          ? `Ошибка: ${scatterError}`
+                          : scatterResult?.plotAvailable === false
+                            ? `N/A: ${String(scatterResult?.reasonMessage || scatterResult?.reasonCode || "Для этой пары метрик scatter недоступен.")}`
+                            : "Нажми «Построить Scatter» для выбранной пары метрик."}
+                    </div>
+                  ) : (
+                    <Suspense fallback={<div className="cvThumbsPlaceholder">Загрузка ECharts…</div>}>
+                      <ReactECharts
+                        option={scatterOption}
+                        notMerge
+                        lazyUpdate
+                        style={{ width: "100%", height: "360px" }}
+                      />
+                    </Suspense>
+                  )}
+                </div>
+                <div className="cvHistogramFoot">
+                  raw: laser={Number(scatterResult?.laserNRaw ?? 0).toLocaleString("ru-RU")} • bg={Number(scatterResult?.bgNRaw ?? 0).toLocaleString("ru-RU")} •
+                  sampled: laser={Number(scatterResult?.laserNSampled ?? 0).toLocaleString("ru-RU")} • bg={Number(scatterResult?.bgNSampled ?? 0).toLocaleString("ru-RU")}
                 </div>
               </>
             )}
