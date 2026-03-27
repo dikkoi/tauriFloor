@@ -375,6 +375,47 @@ struct CvHistogramResponse {
     bg_n: usize,
     min_exg: f64,
     max_exg: f64,
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+    histogram_available: bool,
+    single_series: bool,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDistributionPlotRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    metric: Option<String>,
+    #[serde(default)]
+    plot_type: Option<String>,
+    #[serde(default)]
+    max_points_per_class: Option<u32>,
+    #[serde(default)]
+    seed: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDistributionPlotResponse {
+    parquet_path: String,
+    metric: String,
+    plot_type: String,
+    plot_available: bool,
+    supported_plot_types: Vec<String>,
+    single_series: bool,
+    scalar_only: bool,
+    reason_code: Option<String>,
+    reason_message: String,
+    laser_values: Vec<f64>,
+    bg_values: Vec<f64>,
+    laser_n_raw: usize,
+    bg_n_raw: usize,
+    laser_n_sampled: usize,
+    bg_n_sampled: usize,
 }
 
 #[tauri::command]
@@ -2974,6 +3015,21 @@ fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResp
         .get("maxExg")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
+    let min_value = parsed.get("minValue").and_then(|v| v.as_f64());
+    let max_value = parsed.get("maxValue").and_then(|v| v.as_f64());
+    let histogram_available = parsed
+        .get("histogramAvailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let single_series = parsed
+        .get("singleSeries")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason = parsed
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
     let response = CvHistogramResponse {
         parquet_path,
@@ -2985,8 +3041,161 @@ fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResp
         bg_n,
         min_exg,
         max_exg,
+        min_value,
+        max_value,
+        histogram_available,
+        single_series,
+        reason,
     };
     Ok(response)
+}
+
+#[tauri::command]
+fn build_cv_distribution_plot(request: CvDistributionPlotRequest) -> Result<CvDistributionPlotResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let metric = request.metric.unwrap_or_else(|| "exg".to_string());
+    let plot_type = request.plot_type.unwrap_or_else(|| "box".to_string());
+    let default_max_points = if plot_type.eq_ignore_ascii_case("violin") {
+        100_000
+    } else {
+        120_000
+    };
+    let max_points_per_class = request
+        .max_points_per_class
+        .unwrap_or(default_max_points)
+        .clamp(1_000, 200_000);
+    let seed = request.seed.unwrap_or(42);
+
+    let script_path = resolve_python_script("cv_parquet_distribution_plot.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "metric": metric,
+        "plotType": plot_type,
+        "maxPointsPerClass": max_points_per_class,
+        "seed": seed,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка построения распределения.");
+        return Err(err.to_string());
+    }
+
+    let parquet_path = parsed
+        .get("parquetPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let metric = parsed
+        .get("metric")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let plot_type = parsed
+        .get("plotType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let plot_available = parsed
+        .get("plotAvailable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let supported_plot_types = parsed
+        .get("supportedPlotTypes")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let single_series = parsed
+        .get("singleSeries")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let scalar_only = parsed
+        .get("scalarOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reason_code = parsed
+        .get("reasonCode")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let reason_message = parsed
+        .get("reasonMessage")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let laser_values = parsed
+        .get("laserValues")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let bg_values = parsed
+        .get("bgValues")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let laser_n_raw = parsed
+        .get("laserNRaw")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let bg_n_raw = parsed
+        .get("bgNRaw")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let laser_n_sampled = parsed
+        .get("laserNSampled")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let bg_n_sampled = parsed
+        .get("bgNSampled")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+
+    Ok(CvDistributionPlotResponse {
+        parquet_path,
+        metric,
+        plot_type,
+        plot_available,
+        supported_plot_types,
+        single_series,
+        scalar_only,
+        reason_code,
+        reason_message,
+        laser_values,
+        bg_values,
+        laser_n_raw,
+        bg_n_raw,
+        laser_n_sampled,
+        bg_n_sampled,
+    })
 }
 
 #[tauri::command]
@@ -3099,6 +3308,7 @@ pub fn run() {
             save_cv_tuner_points_json,
             export_cv_points_analysis_parquet,
             build_cv_exg_histogram,
+            build_cv_distribution_plot,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

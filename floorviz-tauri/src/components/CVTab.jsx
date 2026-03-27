@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ResponsiveContainer,
@@ -12,6 +12,8 @@ import {
 } from "recharts";
 import { useWorkspaceStore, emptyCvAnalysis } from "@/stores/workspaceStore";
 import { useUserPrefsStore } from "@/stores/userPrefsStore";
+
+const Plot = React.lazy(() => import("./PlotlyLazy"));
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return "";
@@ -409,6 +411,15 @@ export function CVTab() {
   const [histNormalize, setHistNormalize] = useState(true);
   const [histResult, setHistResult] = useState(null);
   const [histError, setHistError] = useState("");
+  const [distExpanded, setDistExpanded] = useState(false);
+  const [distLoading, setDistLoading] = useState(false);
+  const [distMetric, setDistMetric] = useState("exg");
+  const [distPlotType, setDistPlotType] = useState("box");
+  const [distShowLaser, setDistShowLaser] = useState(true);
+  const [distShowBg, setDistShowBg] = useState(true);
+  const [distMaxPoints, setDistMaxPoints] = useState(120000);
+  const [distResult, setDistResult] = useState(null);
+  const [distError, setDistError] = useState("");
 
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
@@ -1362,6 +1373,49 @@ export function CVTab() {
     }
   }, [histBins, histMetric, lastAnalyzeOutDir, setStatusLine]);
 
+  const handleBuildDistribution = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+      return;
+    }
+    setDistLoading(true);
+    setDistError("");
+    try {
+      setStatusLine(`${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: читаю Parquet…`);
+      const result = await invoke("build_cv_distribution_plot", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          parquetFileName: "points_analysis.parquet",
+          metric: distMetric,
+          plotType: distPlotType,
+          maxPointsPerClass: Math.max(
+            1000,
+            Math.min(200000, Number(distMaxPoints) || (distPlotType === "violin" ? 100000 : 120000))
+          ),
+        },
+      });
+      setDistResult(result);
+      if (result?.plotAvailable === false) {
+        setStatusLine(
+          `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: n/a • ${String(result?.reasonMessage || result?.reasonCode || "not available")}`
+        );
+      } else {
+        const laserN = Number(result?.laserNSampled ?? 0);
+        const bgN = Number(result?.bgNSampled ?? 0);
+        setStatusLine(
+          `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: готово • laser=${laserN} • bg=${bgN}`
+        );
+      }
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      setDistResult(null);
+      setDistError(msg);
+      setStatusLine(`${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: ошибка • ${msg}`);
+    } finally {
+      setDistLoading(false);
+    }
+  }, [distMaxPoints, distMetric, distPlotType, lastAnalyzeOutDir, setStatusLine]);
+
   useEffect(() => {
     if (Boolean(histResult?.singleSeries)) {
       setHistShowBg(false);
@@ -1371,6 +1425,11 @@ export function CVTab() {
   useEffect(() => {
     setHistResult(null);
     setHistError("");
+  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
+
+  useEffect(() => {
+    setDistResult(null);
+    setDistError("");
   }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
 
   const histChartData = useMemo(() => {
@@ -1406,6 +1465,63 @@ export function CVTab() {
   const histSeriesKeyLaser = histNormalize ? "laserNorm" : "laser";
   const histSeriesKeyBg = histNormalize ? "bgNorm" : "bg";
   const histSingleSeries = Boolean(histResult?.singleSeries);
+
+  const distSingleSeries = Boolean(distResult?.singleSeries);
+  const distSupportedPlotTypes = Array.isArray(distResult?.supportedPlotTypes) ? distResult.supportedPlotTypes : ["box", "violin"];
+
+  useEffect(() => {
+    if (!distSupportedPlotTypes.includes(distPlotType)) {
+      setDistPlotType(distSupportedPlotTypes[0] || "box");
+    }
+  }, [distPlotType, distSupportedPlotTypes]);
+
+  useEffect(() => {
+    if (distSingleSeries) {
+      setDistShowBg(false);
+    }
+  }, [distSingleSeries]);
+
+  useEffect(() => {
+    if (distPlotType === "violin" && distMaxPoints === 120000) {
+      setDistMaxPoints(100000);
+    } else if (distPlotType === "box" && distMaxPoints === 100000) {
+      setDistMaxPoints(120000);
+    }
+  }, [distMaxPoints, distPlotType]);
+
+  const distPlotData = useMemo(() => {
+    if (!distResult?.plotAvailable) return [];
+    const out = [];
+    if (distShowLaser) {
+      const y = Array.isArray(distResult?.laserValues) ? distResult.laserValues : [];
+      out.push({
+        type: distPlotType === "violin" ? "violin" : "box",
+        name: "Лазер",
+        y,
+        boxpoints: false,
+        points: false,
+        meanline: { visible: true },
+        box: { visible: true },
+        marker: { color: "rgba(239,68,68,0.75)" },
+        line: { color: "rgba(239,68,68,0.95)" },
+      });
+    }
+    if (distShowBg && !distSingleSeries) {
+      const y = Array.isArray(distResult?.bgValues) ? distResult.bgValues : [];
+      out.push({
+        type: distPlotType === "violin" ? "violin" : "box",
+        name: "Фон",
+        y,
+        boxpoints: false,
+        points: false,
+        meanline: { visible: true },
+        box: { visible: true },
+        marker: { color: "rgba(37,99,235,0.75)" },
+        line: { color: "rgba(37,99,235,0.95)" },
+      });
+    }
+    return out;
+  }, [distPlotType, distResult, distShowBg, distShowLaser, distSingleSeries]);
 
   const handleOpenRun = useCallback(async () => {
     const rid = (runPickerId || "").trim();
@@ -3209,6 +3325,131 @@ export function CVTab() {
               laserN={Number(histResult?.laserN ?? 0).toLocaleString("ru-RU")} • bgN={Number(histResult?.bgN ?? 0).toLocaleString("ru-RU")} •
               режим: {histNormalize ? "нормализованный (% от своей выборки)" : "абсолютные counts"} • диапазон: {Number.isFinite(Number(histResult?.minValue ?? histResult?.minExg)) ? Number(histResult?.minValue ?? histResult?.minExg).toFixed(2) : "—"}..{Number.isFinite(Number(histResult?.maxValue ?? histResult?.maxExg)) ? Number(histResult?.maxValue ?? histResult?.maxExg).toFixed(2) : "—"}
             </div>
+          </div>
+
+          <div className="cvHistogramPanel">
+            <div className="cvHistogramHeader">
+              <div className="cvThumbsTitle">Распределение (Plotly, Box MVP)</div>
+              <div className="cvHistogramControls">
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={() => setDistExpanded((v) => !v)}
+                >
+                  {distExpanded ? "Свернуть" : "Развернуть"}
+                </button>
+              </div>
+            </div>
+            {distExpanded && (
+              <>
+                <div className="cvHistogramControls" style={{ marginTop: 8 }}>
+                  <label className="cvField cvHistogramMetric">
+                    <span>Метрика</span>
+                    <select value={distMetric} onChange={(e) => setDistMetric(e.target.value)}>
+                      <option value="exg">ExG</option>
+                      <option value="gmaxrb">G - max(R,B)</option>
+                      <option value="g">G (raw)</option>
+                      <option value="local_contrast_g">Локальный контраст G</option>
+                      <option value="local_contrast_exg">Локальный контраст ExG</option>
+                      <option value="hue">HSV Hue</option>
+                      <option value="g_norm">Нормализованный G</option>
+                      <option value="lab_a">LAB a*</option>
+                      <option value="intensity">Intensity (R+G+B)</option>
+                      <option value="grad_mag">Gradient magnitude (Sobel)</option>
+                      <option value="component_aspect_ratio">Соотношение сторон компоненты</option>
+                      <option value="fwhm_vertical_profile_g">FWHM вертикального профиля</option>
+                      <option value="vertical_profile_g">Вертикальный профиль G</option>
+                    </select>
+                  </label>
+                  <label className="cvField cvHistogramBins">
+                    <span>Тип</span>
+                    <select
+                      value={distPlotType}
+                      onChange={(e) => setDistPlotType(e.target.value)}
+                    >
+                      <option value="box">Box</option>
+                      <option value="violin" disabled={!distSupportedPlotTypes.includes("violin")}>
+                        Violin
+                      </option>
+                    </select>
+                  </label>
+                  <label className="cvField cvHistogramBins">
+                    <span>max points</span>
+                    <input
+                      type="number"
+                      min={1000}
+                      max={200000}
+                      step={1000}
+                      value={distMaxPoints}
+                      onChange={(e) => setDistMaxPoints(Math.max(1000, Math.min(200000, Number(e.target.value) || 120000)))}
+                    />
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={distShowLaser}
+                      onChange={(e) => setDistShowLaser(e.target.checked)}
+                    />
+                    <span>Лазер</span>
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={distShowBg}
+                      disabled={distSingleSeries}
+                      onChange={(e) => setDistShowBg(e.target.checked)}
+                    />
+                    <span>{distSingleSeries ? "Фон (n/a)" : "Фон"}</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleBuildDistribution}
+                    disabled={distLoading || !lastAnalyzeOutDir}
+                  >
+                    {distLoading ? "Строю…" : "Построить график"}
+                  </button>
+                </div>
+
+                <div className="cvHistogramStatus">
+                  Источник: <span className="cvMono">{lastAnalyzeOutDir ? `${lastAnalyzeOutDir}/points_analysis.parquet` : "—"}</span>
+                </div>
+
+                <div className="cvHistogramChart">
+                  {!distResult?.plotAvailable || distPlotData.length === 0 ? (
+                    <div className="cvThumbsPlaceholder">
+                      {distLoading
+                        ? "Обработка Parquet…"
+                        : distError
+                          ? `Ошибка: ${distError}`
+                          : distResult?.plotAvailable === false
+                            ? `N/A: ${String(distResult?.reasonMessage || distResult?.reasonCode || "Для этой метрики график недоступен.")}`
+                            : "Нажми «Построить график» для выбранной метрики."}
+                    </div>
+                  ) : (
+                    <Suspense fallback={<div className="cvThumbsPlaceholder">Загрузка Plotly…</div>}>
+                      <Plot
+                        data={distPlotData}
+                        layout={{
+                          autosize: true,
+                          margin: { l: 48, r: 16, t: 20, b: 40 },
+                          paper_bgcolor: "#f8fbff",
+                          plot_bgcolor: "#f8fbff",
+                          showlegend: true,
+                        }}
+                        config={{ responsive: true, displaylogo: false }}
+                        useResizeHandler
+                        style={{ width: "100%", height: "360px" }}
+                      />
+                    </Suspense>
+                  )}
+                </div>
+                <div className="cvHistogramFoot">
+                  raw: laser={Number(distResult?.laserNRaw ?? 0).toLocaleString("ru-RU")} • bg={Number(distResult?.bgNRaw ?? 0).toLocaleString("ru-RU")} •
+                  sampled: laser={Number(distResult?.laserNSampled ?? 0).toLocaleString("ru-RU")} • bg={Number(distResult?.bgNSampled ?? 0).toLocaleString("ru-RU")}
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
