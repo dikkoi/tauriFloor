@@ -38,6 +38,17 @@ struct CvRunManifestEntry {
     modified_ms: u64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvRunViewerEntry {
+    run_id: String,
+    run_dir: String,
+    has_manifest: bool,
+    frames_count: usize,
+    created_ms: u64,
+    modified_ms: u64,
+}
+
 /// Папка прогона без `analysis_manifest.json` (возможный обрыв / перезапуск UI во время анализа).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +167,8 @@ fn default_calibration_profile() -> CalibrationProfile {
 #[serde(rename_all = "camelCase")]
 struct CvAnalyzeVideosRequest {
     selected_paths: Vec<String>,
+    #[serde(default = "default_frame_stride")]
+    frame_stride: i32,
     #[serde(default = "default_roi_center_width_pct")]
     roi_center_width_percent: f64,
     #[serde(default)]
@@ -198,6 +211,9 @@ struct CvAnalyzeVideosRequest {
 
 fn default_roi_center_width_pct() -> f64 {
     40.0
+}
+fn default_frame_stride() -> i32 {
+    1
 }
 fn default_roi_y_end_pct() -> f64 {
     100.0
@@ -265,6 +281,100 @@ struct ArucoVideoSampleRequest {
     /// If set, full JSON is written here (must be under openCV/).
     #[serde(default)]
     output_json_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCvTunerPointsRequest {
+    out_dir: String,
+    run_id: Option<String>,
+    frame_stride: Option<i32>,
+    roi_center_width_percent: Option<f64>,
+    roi_y_start_percent: Option<f64>,
+    roi_y_end_percent: Option<f64>,
+    video_paths: Vec<String>,
+    frames: Vec<SaveCvTunerFrameInput>,
+    polygons: Vec<SaveCvTunerPolygonInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCvTunerFrameInput {
+    frame_key: String,
+    label: String,
+    raw_frame_path: String,
+    video_file: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCvTunerPolygonInput {
+    frame_key: String,
+    is_complete: bool,
+    points: Vec<SaveCvTunerPointInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCvTunerPointInput {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveCvTunerPointsResponse {
+    output_path: String,
+    frames_count: usize,
+    polygons_count: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvPointsAnalysisRequest {
+    run_dir: String,
+    run_id: Option<String>,
+    #[serde(default)]
+    annotations_file_name: Option<String>,
+    #[serde(default)]
+    output_file_name: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvPointsAnalysisResponse {
+    output_path: String,
+    rows_count: usize,
+    annotations_path: String,
+    frames_total: usize,
+    frames_with_laser: usize,
+    frames_background: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvHistogramRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    metric: Option<String>,
+    #[serde(default)]
+    bins: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvHistogramResponse {
+    parquet_path: String,
+    bins: usize,
+    edges: Vec<f64>,
+    laser_counts: Vec<u64>,
+    bg_counts: Vec<u64>,
+    laser_n: usize,
+    bg_n: usize,
+    min_exg: f64,
+    max_exg: f64,
 }
 
 #[tauri::command]
@@ -491,6 +601,103 @@ fn list_cv_run_manifests() -> Result<Vec<CvRunManifestEntry>, String> {
 }
 
 #[tauri::command]
+fn list_cv_runs_for_viewer() -> Result<Vec<CvRunViewerEntry>, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    if !runs_dir.is_dir() {
+        return Ok(vec![]);
+    }
+
+    let mut out: Vec<CvRunViewerEntry> = Vec::new();
+    for entry in fs::read_dir(&runs_dir).map_err(|e| format!("Не удалось прочитать папку runs/cv: {}", e))? {
+        let entry = entry.map_err(|e| format!("Ошибка чтения элемента runs/cv: {}", e))?;
+        let run_dir = entry.path();
+        if !run_dir.is_dir() {
+            continue;
+        }
+
+        let run_id = run_dir
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        if run_id.is_empty() {
+            continue;
+        }
+
+        let manifest_path = run_dir.join("analysis_manifest.json");
+        let has_manifest = manifest_path.is_file();
+
+        let metadata_target = if has_manifest { &manifest_path } else { &run_dir };
+        let metadata = match fs::metadata(metadata_target) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let modified_ms = metadata
+            .modified()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let created_ms = fs::metadata(&run_dir)
+            .ok()
+            .and_then(|m| m.created().ok().or_else(|| m.modified().ok()))
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(modified_ms);
+
+        let mut frames_count = 0usize;
+        if has_manifest {
+            if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    frames_count = v
+                        .get("events")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| arr.len())
+                        .unwrap_or(0);
+                }
+            }
+        }
+        if frames_count == 0 {
+            let frames_dir = run_dir.join("debug_frames_fixed").join("frames");
+            if frames_dir.is_dir() {
+                frames_count = fs::read_dir(&frames_dir)
+                    .ok()
+                    .into_iter()
+                    .flat_map(|rd| rd.filter_map(Result::ok))
+                    .filter(|e| {
+                        e.path()
+                            .file_name()
+                            .and_then(|v| v.to_str())
+                            .map(|n| {
+                                let nl = n.to_lowercase();
+                                nl.ends_with("_frame_raw.png") || nl.ends_with("_frame_debug.png")
+                            })
+                            .unwrap_or(false)
+                    })
+                    .count();
+            }
+        }
+
+        if !has_manifest && frames_count == 0 {
+            continue;
+        }
+
+        out.push(CvRunViewerEntry {
+            run_id,
+            run_dir: run_dir.to_string_lossy().to_string(),
+            has_manifest,
+            frames_count,
+            created_ms,
+            modified_ms,
+        });
+    }
+
+    out.sort_by(|a, b| b.created_ms.cmp(&a.created_ms));
+    Ok(out)
+}
+
+#[tauri::command]
 fn list_cv_incomplete_runs() -> Result<Vec<CvIncompleteRunEntry>, String> {
     let cv_root = resolve_cv_root_dir()?;
     let runs_dir = cv_root.join(".runs").join("cv");
@@ -644,9 +851,9 @@ fn resolve_python_script(script_filename: &str) -> Result<PathBuf, String> {
 
 fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String> {
     let candidates: Vec<(&str, Vec<&str>)> = vec![
-        ("python", vec![]),
         ("python3", vec![]),
         ("py", vec!["-3"]),
+        ("python", vec![]),
     ];
     let mut errors = Vec::new();
 
@@ -690,9 +897,9 @@ fn run_python_script(script_path: &Path, payload: &str) -> Result<String, String
         let detail = if let Ok(payload) = serde_json::from_str::<PythonErrorPayload>(&stdout) {
             payload.error
         } else if !stderr.is_empty() {
-            stderr
+            stderr.clone()
         } else if !stdout.is_empty() {
-            stdout
+            stdout.clone()
         } else {
             format!("код {}", output.status)
         };
@@ -1026,6 +1233,8 @@ struct CvAnalyzeResult {
     run_id: String,
     out_dir: String,
     frames: Vec<CvAnalyzeFrameDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_annotations: Option<serde_json::Value>,
 }
 
 /// Быстрый ответ UI: прогон создаётся, Python стартует в фоне; прогресс — событие `cv-analysis-progress`.
@@ -1079,6 +1288,7 @@ fn build_cv_analyze_payload_json(
         "runId": run_id,
         "inputs": inputs,
         "outDir": out_dir.to_string_lossy().to_string(),
+        "frameStride": request.frame_stride,
         "markerSizeMm": request.marker_size_mm,
         "gapMm": request.gap_mm,
         "arucoDictName": request.aruco_dict_name,
@@ -1152,7 +1362,7 @@ fn run_cv_analysis_job_worker(
         let _ = app.emit(CV_PROGRESS_EVENT, v);
     };
 
-    let candidates: Vec<(&str, Vec<&str>)> = vec![("python", vec![]), ("python3", vec![]), ("py", vec!["-3"])];
+    let candidates: Vec<(&str, Vec<&str>)> = vec![("python3", vec![]), ("py", vec!["-3"]), ("python", vec![])];
     let mut spawn_errors: Vec<String> = Vec::new();
 
     for (program, extra_args) in candidates {
@@ -1359,6 +1569,48 @@ fn start_cv_analysis(app: tauri::AppHandle, request: CvAnalyzeVideosRequest) -> 
         .map_err(|e| {
             CV_ANALYSIS_IN_FLIGHT.store(false, Ordering::SeqCst);
             format!("Не удалось запустить поток анализа: {}", e)
+        })?;
+
+    Ok(CvAnalysisStarted {
+        run_id,
+        out_dir: out_dir.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn start_cv_tuner(app: tauri::AppHandle, request: CvAnalyzeVideosRequest) -> Result<CvAnalysisStarted, String> {
+    let inputs = collect_cv_analyze_input_paths(&request)?;
+    let cv_root = resolve_cv_root_dir()?;
+    let (run_id, out_dir) = create_unique_cv_run_dir(&cv_root, &inputs)?;
+    let payload = build_cv_analyze_payload_json(&run_id, &out_dir, &inputs, &request)?;
+    let script_path = resolve_python_script("cv_tuner_extract_frames.py")?;
+
+    if CV_ANALYSIS_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(
+            "Уже выполняется анализ. Дождитесь завершения или перезапустите приложение.".to_string(),
+        );
+    }
+
+    let app_clone = app.clone();
+    let run_id_thread = run_id.clone();
+    let out_dir_thread = out_dir.clone();
+    thread::Builder::new()
+        .name("floorviz-cv-tuner".to_string())
+        .spawn(move || {
+            run_cv_analysis_job_worker(
+                app_clone,
+                script_path,
+                payload,
+                out_dir_thread,
+                run_id_thread,
+            );
+        })
+        .map_err(|e| {
+            CV_ANALYSIS_IN_FLIGHT.store(false, Ordering::SeqCst);
+            format!("Не удалось запустить поток раскадровки: {}", e)
         })?;
 
     Ok(CvAnalysisStarted {
@@ -1838,7 +2090,7 @@ fn save_aruco_calibration_to_run_dir(
 }
 
 fn run_python_script_in_dir(script_path: &Path, payload: &str, work_dir: &Path) -> Result<String, String> {
-    let candidates: Vec<(&str, Vec<&str>)> = vec![("python", vec![]), ("python3", vec![]), ("py", vec!["-3"])];
+    let candidates: Vec<(&str, Vec<&str>)> = vec![("python3", vec![]), ("py", vec!["-3"]), ("python", vec![])];
     let mut errors = Vec::new();
 
     for (program, args) in candidates {
@@ -1942,12 +2194,15 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
         .map_err(|e| format!("Не удалось прочитать debug frames: {}", e))?
         .filter_map(|e| e.ok().map(|v| v.path()))
         .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|v| v.to_str())
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .ends_with("_frame_debug.png")
+            if !p.is_file() {
+                return false;
+            }
+            let name = p
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            name.ends_with("_frame_debug.png") || name.ends_with("_frame_raw.png")
         })
         .collect();
 
@@ -1956,21 +2211,43 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
     let mut frames = Vec::new();
     for p in entries {
         let file_name = p.file_name().and_then(|v| v.to_str()).unwrap_or("").to_string();
-        let label = file_name
-            .strip_suffix("_frame_debug.png")
-            .unwrap_or(&file_name)
-            .to_string();
-        let raw_name = file_name.replace("_frame_debug.png", "_frame_raw.png");
+        let lower = file_name.to_lowercase();
+        let is_debug = lower.ends_with("_frame_debug.png");
+        let label = if is_debug {
+            file_name
+                .strip_suffix("_frame_debug.png")
+                .unwrap_or(&file_name)
+                .to_string()
+        } else {
+            file_name
+                .strip_suffix("_frame_raw.png")
+                .unwrap_or(&file_name)
+                .to_string()
+        };
+        let raw_name = if is_debug {
+            file_name.replace("_frame_debug.png", "_frame_raw.png")
+        } else {
+            file_name.clone()
+        };
         let raw_path = frames_dir.join(raw_name);
-        let mask_name = file_name.replace("_frame_debug.png", "_frame_mask.png");
+        let mask_name = if is_debug {
+            file_name.replace("_frame_debug.png", "_frame_mask.png")
+        } else {
+            file_name.replace("_frame_raw.png", "_frame_mask.png")
+        };
         let mask_path = masks_dir.join(mask_name);
+        let debug_path = if is_debug {
+            p.to_string_lossy().to_string()
+        } else {
+            String::new()
+        };
         frames.push(CvAnalyzeFrameDto {
             raw_frame_path: if raw_path.is_file() {
                 raw_path.to_string_lossy().to_string()
             } else {
                 String::new()
             },
-            debug_frame_path: p.to_string_lossy().to_string(),
+            debug_frame_path: debug_path,
             debug_mask_path: mask_path.to_string_lossy().to_string(),
             label,
             video_file: None,
@@ -2028,6 +2305,42 @@ fn analyze_cv_videos(request: CvAnalyzeVideosRequest) -> Result<CvAnalyzeResult,
         run_id,
         out_dir: out_dir.to_string_lossy().to_string(),
         frames,
+        saved_annotations: None,
+    })
+}
+
+#[tauri::command]
+fn load_cv_run_frames(run_id: String) -> Result<CvAnalyzeResult, String> {
+    let rid = run_id.trim();
+    if rid.is_empty() {
+        return Err("Пустой runId.".to_string());
+    }
+    if rid.contains('/') || rid.contains('\\') || rid.contains("..") {
+        return Err("Некорректный runId.".to_string());
+    }
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    let out_dir = runs_dir.join(rid);
+    if !out_dir.is_dir() {
+        return Err(format!("Прогон не найден: {}", rid));
+    }
+    if !is_path_inside_dir(&out_dir, &runs_dir) {
+        return Err("Путь прогона вне openCV/.runs/cv.".to_string());
+    }
+    let frames = list_debug_frames(&out_dir)?;
+    let annotations_path = out_dir.join("tuner_points_annotations.json");
+    let saved_annotations = if annotations_path.is_file() {
+        fs::read_to_string(&annotations_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    } else {
+        None
+    };
+    Ok(CvAnalyzeResult {
+        run_id: rid.to_string(),
+        out_dir: out_dir.to_string_lossy().to_string(),
+        frames,
+        saved_annotations,
     })
 }
 
@@ -2169,6 +2482,514 @@ fn detect_aruco_video_sampled(request: ArucoVideoSampleRequest) -> Result<serde_
 }
 
 #[tauri::command]
+fn save_cv_tuner_points_json(request: SaveCvTunerPointsRequest) -> Result<SaveCvTunerPointsResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    if request.out_dir.trim().is_empty() {
+        return Err("Пустой outDir.".to_string());
+    }
+    let out_dir = PathBuf::from(request.out_dir.trim());
+    if !path_is_under_dir(&out_dir, &cv_root) {
+        return Err("outDir должен быть внутри openCV/.".to_string());
+    }
+    if !out_dir.is_dir() {
+        return Err(format!("Папка outDir не найдена: {}", out_dir.to_string_lossy()));
+    }
+
+    #[derive(Clone)]
+    struct FrameMerged {
+        frame_key: String,
+        label: Option<String>,
+        raw_frame_path: Option<String>,
+        video_path: Option<String>,
+    }
+    #[derive(Clone)]
+    struct PolygonMerged {
+        frame_key: String,
+        is_complete: bool,
+        points: Vec<(f64, f64)>,
+    }
+
+    let resolve_video_path = |video_file: Option<&str>| -> Option<String> {
+        let vf = video_file?.trim();
+        if vf.is_empty() {
+            return None;
+        }
+        for vp in &request.video_paths {
+            let vpt = vp.trim();
+            if vpt.is_empty() {
+                continue;
+            }
+            if vpt == vf {
+                return Some(vpt.to_string());
+            }
+            let name = Path::new(vpt)
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("");
+            if name == vf {
+                return Some(vpt.to_string());
+            }
+        }
+        Some(vf.to_string())
+    };
+
+    let mut merged_frames: BTreeMap<String, FrameMerged> = BTreeMap::new();
+    let mut merged_polygons: BTreeMap<String, PolygonMerged> = BTreeMap::new();
+
+    let out_path = out_dir.join("tuner_points_annotations.json");
+    if out_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&out_path) {
+            if let Ok(existing) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let mut old_videos_by_id: BTreeMap<usize, String> = BTreeMap::new();
+                if let Some(videos) = existing.get("videos").and_then(|v| v.as_array()) {
+                    for v in videos {
+                        let id = v.get("id").and_then(|x| x.as_u64()).map(|x| x as usize);
+                        let path = v.get("path").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        if let (Some(idv), Some(pathv)) = (id, path) {
+                            old_videos_by_id.insert(idv, pathv);
+                        }
+                    }
+                }
+
+                let mut old_frame_key_by_id: BTreeMap<usize, String> = BTreeMap::new();
+                if let Some(frames) = existing.get("frames").and_then(|v| v.as_array()) {
+                    for f in frames {
+                        let Some(frame_key) = f.get("frameKey").and_then(|x| x.as_str()) else {
+                            continue;
+                        };
+                        let fk = frame_key.trim().to_string();
+                        if fk.is_empty() {
+                            continue;
+                        }
+                        let fid = f.get("id").and_then(|x| x.as_u64()).map(|x| x as usize);
+                        if let Some(fidv) = fid {
+                            old_frame_key_by_id.insert(fidv, fk.clone());
+                        }
+                        let label = f.get("label").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        let raw_frame_path = f
+                            .get("rawFramePath")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        let video_path = f
+                            .get("videoId")
+                            .and_then(|x| x.as_u64())
+                            .and_then(|x| old_videos_by_id.get(&(x as usize)).cloned());
+                        merged_frames.insert(
+                            fk.clone(),
+                            FrameMerged {
+                                frame_key: fk,
+                                label,
+                                raw_frame_path,
+                                video_path,
+                            },
+                        );
+                    }
+                }
+
+                if let Some(polygons) = existing.get("polygons").and_then(|v| v.as_array()) {
+                    for p in polygons {
+                        let Some(frame_id) = p.get("frameId").and_then(|x| x.as_u64()) else {
+                            continue;
+                        };
+                        let Some(frame_key) = old_frame_key_by_id.get(&(frame_id as usize)).cloned() else {
+                            continue;
+                        };
+                        let mut pts: Vec<(f64, f64)> = Vec::new();
+                        if let Some(arr) = p.get("points").and_then(|x| x.as_array()) {
+                            for pp in arr {
+                                if let Some(pair) = pp.as_array() {
+                                    if pair.len() >= 2 {
+                                        let x = pair[0].as_f64().unwrap_or(f64::NAN);
+                                        let y = pair[1].as_f64().unwrap_or(f64::NAN);
+                                        if x.is_finite() && y.is_finite() {
+                                            pts.push((x, y));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if pts.is_empty() {
+                            continue;
+                        }
+                        merged_polygons.insert(
+                            frame_key.clone(),
+                            PolygonMerged {
+                                frame_key,
+                                is_complete: p.get("isComplete").and_then(|x| x.as_bool()).unwrap_or(false),
+                                points: pts,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for f in &request.frames {
+        let fk = f.frame_key.trim();
+        if fk.is_empty() {
+            continue;
+        }
+        merged_frames.insert(
+            fk.to_string(),
+            FrameMerged {
+                frame_key: fk.to_string(),
+                label: Some(f.label.clone()),
+                raw_frame_path: Some(f.raw_frame_path.clone()),
+                video_path: resolve_video_path(f.video_file.as_deref()),
+            },
+        );
+    }
+
+    for poly in &request.polygons {
+        let fk = poly.frame_key.trim();
+        if fk.is_empty() {
+            continue;
+        }
+        let pts: Vec<(f64, f64)> = poly
+            .points
+            .iter()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .map(|p| (p.x, p.y))
+            .collect();
+        if pts.is_empty() {
+            continue;
+        }
+        merged_polygons.insert(
+            fk.to_string(),
+            PolygonMerged {
+                frame_key: fk.to_string(),
+                is_complete: poly.is_complete,
+                points: pts,
+            },
+        );
+    }
+
+    let mut video_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut videos_json: Vec<serde_json::Value> = Vec::new();
+    for p in &request.video_paths {
+        let key = p.trim().to_string();
+        if key.is_empty() || video_index.contains_key(&key) {
+            continue;
+        }
+        let idx = videos_json.len();
+        let name = Path::new(&key)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_string();
+        videos_json.push(serde_json::json!({
+            "id": idx,
+            "name": name,
+            "path": key,
+        }));
+        video_index.insert(key, idx);
+    }
+    for f in merged_frames.values() {
+        let Some(vp) = f.video_path.as_ref() else {
+            continue;
+        };
+        if video_index.contains_key(vp) {
+            continue;
+        }
+        let idx = videos_json.len();
+        let name = Path::new(vp)
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_string();
+        videos_json.push(serde_json::json!({
+            "id": idx,
+            "name": name,
+            "path": vp,
+        }));
+        video_index.insert(vp.clone(), idx);
+    }
+
+    let mut frame_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut frames_json: Vec<serde_json::Value> = Vec::new();
+    for f in merged_frames.values() {
+        let frame_id = frames_json.len();
+        frame_index.insert(f.frame_key.clone(), frame_id);
+        let video_id = f
+            .video_path
+            .as_ref()
+            .and_then(|vp| video_index.get(vp).copied());
+        frames_json.push(serde_json::json!({
+            "id": frame_id,
+            "frameKey": f.frame_key,
+            "label": f.label.clone().unwrap_or_else(|| f.frame_key.clone()),
+            "rawFramePath": f.raw_frame_path.clone().unwrap_or_default(),
+            "videoId": video_id,
+        }));
+    }
+
+    let mut polygons_json: Vec<serde_json::Value> = Vec::new();
+    for p in merged_polygons.values() {
+        let Some(frame_id) = frame_index.get(&p.frame_key).copied() else {
+            continue;
+        };
+        let pts: Vec<serde_json::Value> = p
+            .points
+            .iter()
+            .map(|(x, y)| serde_json::json!([x, y]))
+            .collect();
+        if pts.is_empty() {
+            continue;
+        }
+        polygons_json.push(serde_json::json!({
+            "frameId": frame_id,
+            "isComplete": p.is_complete,
+            "points": pts,
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "kind": "cv_tuner_points",
+        "meta": {
+            "createdAtMs": now_ms_u64(),
+            "runId": request.run_id,
+            "frameStride": request.frame_stride.unwrap_or(1).max(1),
+            "roi": {
+                "centerWidthPercent": request.roi_center_width_percent.unwrap_or(40.0),
+                "yStartPercent": request.roi_y_start_percent.unwrap_or(0.0),
+                "yEndPercent": request.roi_y_end_percent.unwrap_or(100.0),
+                "centerWidthFrac": (request.roi_center_width_percent.unwrap_or(40.0) / 100.0),
+                "yStartFrac": (request.roi_y_start_percent.unwrap_or(0.0) / 100.0),
+                "yEndFrac": (request.roi_y_end_percent.unwrap_or(100.0) / 100.0),
+            }
+        },
+        "videos": videos_json,
+        "frames": frames_json,
+        "polygons": polygons_json,
+    });
+
+    let pretty = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Не удалось сериализовать JSON разметки: {}", e))?;
+    fs::write(&out_path, pretty).map_err(|e| format!("Не удалось записать JSON разметки: {}", e))?;
+
+    Ok(SaveCvTunerPointsResponse {
+        output_path: out_path.to_string_lossy().to_string(),
+        frames_count: payload
+            .get("frames")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+        polygons_count: payload
+            .get("polygons")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0),
+    })
+}
+
+#[tauri::command]
+fn export_cv_points_analysis_parquet(
+    request: CvPointsAnalysisRequest,
+) -> Result<CvPointsAnalysisResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let run_id = request
+        .run_id
+        .unwrap_or_else(|| {
+            run_dir
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .trim()
+        .to_string();
+    let annotations_name = request
+        .annotations_file_name
+        .unwrap_or_else(|| "tuner_points_annotations.json".to_string());
+    let output_name = request
+        .output_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+
+    let script_path = resolve_python_script("cv_points_metrics_to_parquet.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "runId": run_id,
+        "annotationsFileName": annotations_name,
+        "outputFileName": output_name,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка экспорта Parquet.");
+        return Err(err.to_string());
+    }
+
+    let output_path = parsed
+        .get("outputPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let annotations_path = parsed
+        .get("annotationsPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let rows_count = parsed
+        .get("rowsCount")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    let frames_total = parsed
+        .get("framesTotal")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    let frames_with_laser = parsed
+        .get("framesWithLaser")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(0);
+    let frames_background = parsed
+        .get("framesBackground")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(0);
+
+    Ok(CvPointsAnalysisResponse {
+        output_path,
+        rows_count,
+        annotations_path,
+        frames_total,
+        frames_with_laser,
+        frames_background,
+    })
+}
+
+#[tauri::command]
+fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let metric = request
+        .metric
+        .unwrap_or_else(|| "exg".to_string());
+    let bins = request.bins.unwrap_or(128).clamp(8, 1024);
+
+    let script_path = resolve_python_script("cv_parquet_histogram.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "metric": metric,
+        "bins": bins,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка построения гистограммы.");
+        return Err(err.to_string());
+    }
+
+    let parquet_path = parsed
+        .get("parquetPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let bins = parsed
+        .get("bins")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let edges = parsed
+        .get("edges")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let laser_counts = parsed
+        .get("laserCounts")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let bg_counts = parsed
+        .get("bgCounts")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let laser_n = parsed
+        .get("laserN")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let bg_n = parsed
+        .get("bgN")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(0);
+    let min_exg = parsed
+        .get("minExg")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let max_exg = parsed
+        .get("maxExg")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+
+    let response = CvHistogramResponse {
+        parquet_path,
+        bins,
+        edges,
+        laser_counts,
+        bg_counts,
+        laser_n,
+        bg_n,
+        min_exg,
+        max_exg,
+    };
+    Ok(response)
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -2265,13 +3086,19 @@ pub fn run() {
             list_media_files,
             list_cv_videos,
             list_cv_run_manifests,
+            list_cv_runs_for_viewer,
             list_cv_incomplete_runs,
             build_cv_manifest_import_rows,
             analyze_cv_videos,
+            load_cv_run_frames,
             start_cv_analysis,
+            start_cv_tuner,
             read_image_data_url,
             detect_aruco_on_frame,
             detect_aruco_video_sampled,
+            save_cv_tuner_points_json,
+            export_cv_points_analysis_parquet,
+            build_cv_exg_histogram,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+} from "recharts";
 import { useWorkspaceStore, emptyCvAnalysis } from "@/stores/workspaceStore";
 import { useUserPrefsStore } from "@/stores/userPrefsStore";
 
@@ -255,11 +265,12 @@ export function CVTab() {
   const setVideoCatalog = useWorkspaceStore((state) => state.setVideoCatalog);
   const setSelectedVideoPaths = useWorkspaceStore((state) => state.setSelectedVideoPaths);
   const setThumbStripMode = useWorkspaceStore((state) => state.setThumbStripMode);
-  const setManualCenters = useWorkspaceStore((state) => state.setManualCenters);
+  const setManualPolylines = useWorkspaceStore((state) => state.setManualPolylines);
   const setArucoResultByFrame = useWorkspaceStore((state) => state.setArucoResultByFrame);
   const setArucoVideoSampleResult = useWorkspaceStore((state) => state.setArucoVideoSampleResult);
   const setCvAnalysisStatus = useWorkspaceStore((state) => state.setCvAnalysisStatus);
   const setCvAnalysisError = useWorkspaceStore((state) => state.setCvAnalysisError);
+  const activeRunId = useWorkspaceStore((state) => state.activeRunId);
   const activeFrameIdx = useWorkspaceStore((state) => state.lastCvAnalysis?.ui?.activeFrameIdx ?? 0);
   const setActiveFrameIdx = useWorkspaceStore((state) => state.setActiveFrameIdx);
   const setActiveRunId = useWorkspaceStore((state) => state.setActiveRunId);
@@ -276,11 +287,21 @@ export function CVTab() {
   const status = cv.ui?.statusLine ?? "Ожидание чтения папки…";
   const lastAnalyzeVideoPaths = cv.data?.lastAnalyzeVideoPaths ?? [];
   const lastAnalyzeOutDir = cv.data?.outDir ?? "";
+  const lastAnalyzeRunId = cv.data?.runId ?? null;
   const arucoResultByFrame = cv.data?.arucoResultByFrame ?? {};
   const arucoVideoSampleResult = cv.data?.arucoVideoSampleResult;
   const thumbStripMode = cv.ui?.thumbStripMode ?? "combined";
   const selected = useMemo(() => new Set(cv.ui?.selectedVideoPaths ?? []), [cv.ui?.selectedVideoPaths]);
   const manualCenters = cv.catalog?.manualCenters ?? {};
+  const manualPolylines = cv.catalog?.manualPolylines ?? {};
+  const manualPolygonsCount = useMemo(
+    () =>
+      Object.values(manualPolylines).filter((poly) => {
+        const pts = Array.isArray(poly?.points) ? poly.points : [];
+        return pts.length > 0;
+      }).length,
+    [manualPolylines]
+  );
 
   const setStatusLine = useCallback(
     (msg) => setStatus(msg),
@@ -375,16 +396,34 @@ export function CVTab() {
     cornerAngles: true,
   }));
   const [ctrlHover, setCtrlHover] = useState(null); // {cx,cy,x,y}
+  const [manualActivePointIdx, setManualActivePointIdx] = useState(null);
+  const [runPickerId, setRunPickerId] = useState("");
+  const [runRows, setRunRows] = useState([]);
+  const [runRowsStatus, setRunRowsStatus] = useState("idle");
+  const [savedRoiHint, setSavedRoiHint] = useState(null); // {centerWidthPercent,yStartPercent,yEndPercent}
+  const [histLoading, setHistLoading] = useState(false);
+  const [histBins, setHistBins] = useState(128);
+  const [histMetric, setHistMetric] = useState("exg");
+  const [histShowLaser, setHistShowLaser] = useState(true);
+  const [histShowBg, setHistShowBg] = useState(true);
+  const [histNormalize, setHistNormalize] = useState(true);
+  const [histResult, setHistResult] = useState(null);
+  const [histError, setHistError] = useState("");
 
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
   const previewImgRef = useRef(null);
   const previewPanningRef = useRef(null); // { pointerId, startX, startY, startPanX, startPanY }
+  const pointDragRef = useRef(null); // { pointerId, pointIndex }
   const draggingRef = useRef(false);
   const dragModeRef = useRef("add"); // "add" | "remove"
   const bulkActiveRef = useRef(false);
   const pointerSessionRef = useRef(null); // { pointerId, path, startX, startY, didDrag, startWasSelected }
   const imageCacheRef = useRef(new Map()); // path -> dataUrl
+  const polylineClipboardRef = useRef(null);
+  const polylineHistoryRef = useRef({}); // { [frameKey]: { undo: [...], redo: [...] } }
+  const autoSaveDirtyRef = useRef(false);
+  const autoSaveTimerRef = useRef(null);
 
   useEffect(() => {
     if (!frames.length) {
@@ -401,6 +440,10 @@ export function CVTab() {
   const activeFrameKey =
     activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
   const manualCenter = manualCenters?.[activeFrameKey] ?? null;
+  const manualPolyline = manualPolylines?.[activeFrameKey] ?? null;
+  const manualPolylinePoints = Array.isArray(manualPolyline?.points) ? manualPolyline.points : [];
+  const hasManualPolyline = manualPolylinePoints.length > 0;
+  const isManualPolylineComplete = !!manualPolyline?.isComplete;
   const arucoResult = arucoResultByFrame?.[activeFrameKey] ?? null;
 
   const homographyH = activeFrame?.homographyImageToWorld;
@@ -410,6 +453,39 @@ export function CVTab() {
     b: activeFrame?.floorHeightB,
     c: activeFrame?.floorHeightC,
   };
+
+  useEffect(() => {
+    setManualActivePointIdx(null);
+  }, [activeFrameKey]);
+
+  const pushPolylineUndoSnapshot = useCallback(
+    (fk) => {
+      if (!fk) return;
+      const h = polylineHistoryRef.current;
+      if (!h[fk]) h[fk] = { undo: [], redo: [] };
+      const cur = (cv.catalog?.manualPolylines || {})[fk] || null;
+      h[fk].undo.push(cur ? JSON.parse(JSON.stringify(cur)) : null);
+      if (h[fk].undo.length > 50) h[fk].undo.shift();
+      h[fk].redo = [];
+    },
+    [cv.catalog?.manualPolylines]
+  );
+
+  const annotatedFrameKeys = useMemo(() => {
+    const set = new Set();
+    for (const [key, poly] of Object.entries(manualPolylines)) {
+      if (Array.isArray(poly?.points) && poly.points.length > 0) {
+        set.add(key);
+      }
+    }
+    return set;
+  }, [manualPolylines]);
+
+  const annotationProgress = useMemo(() => {
+    const total = frames.length;
+    const done = annotatedFrameKeys.size;
+    return { done, total };
+  }, [annotatedFrameKeys, frames.length]);
 
   const getImageCoordsFromPointer = useCallback(
     (e) => {
@@ -452,10 +528,33 @@ export function CVTab() {
     const H = Number(previewFit.naturalH);
     if (!(W > 0 && H > 0)) return null;
 
-    const roiX0 = Number(activeFrame?.roiX0);
-    const roiX1 = Number(activeFrame?.roiX1);
-    const roiY0 = Number(activeFrame?.roiY0 ?? 0);
-    const roiY1 = Number(activeFrame?.roiY1 != null ? activeFrame?.roiY1 : H);
+    const roiX0Raw = Number(activeFrame?.roiX0);
+    const roiX1Raw = Number(activeFrame?.roiX1);
+    const roiY0Raw = Number(activeFrame?.roiY0 ?? 0);
+    const roiY1Raw = Number(activeFrame?.roiY1 != null ? activeFrame?.roiY1 : H);
+    const hasRoiRaw =
+      Number.isFinite(roiX0Raw) &&
+      Number.isFinite(roiX1Raw) &&
+      roiX1Raw > roiX0Raw &&
+      Number.isFinite(roiY0Raw) &&
+      Number.isFinite(roiY1Raw) &&
+      roiY1Raw > roiY0Raw;
+    const roiHint = savedRoiHint || {
+      centerWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
+      yStartPercent: analyzeSettings.roiYStartPercent ?? 0,
+      yEndPercent: analyzeSettings.roiYEndPercent ?? 100,
+    };
+    const hintWFrac = Math.max(0.05, Math.min(1, Number(roiHint?.centerWidthPercent ?? 40) / 100));
+    const hintY0Frac = Math.max(0, Math.min(1, Number(roiHint?.yStartPercent ?? 0) / 100));
+    const hintY1Frac = Math.max(0, Math.min(1, Number(roiHint?.yEndPercent ?? 100) / 100));
+    const hintX0 = Math.max(0, Math.floor((W * (1 - hintWFrac)) / 2));
+    const hintX1 = Math.min(W, Math.ceil(hintX0 + W * hintWFrac));
+    const hintY0 = Math.max(0, Math.floor(H * Math.min(hintY0Frac, hintY1Frac)));
+    const hintY1 = Math.min(H, Math.ceil(H * Math.max(hintY0Frac, hintY1Frac)));
+    const roiX0 = hasRoiRaw ? roiX0Raw : hintX0;
+    const roiX1 = hasRoiRaw ? roiX1Raw : hintX1;
+    const roiY0 = hasRoiRaw ? roiY0Raw : hintY0;
+    const roiY1 = hasRoiRaw ? roiY1Raw : hintY1;
     const hasRoi =
       Number.isFinite(roiX0) &&
       Number.isFinite(roiX1) &&
@@ -533,7 +632,76 @@ export function CVTab() {
         {svgLayers.manualCenter && hasManualCenter && <circle cx={mcx} cy={mcy} r="6" fill="rgba(249,115,22,0.95)" />}
       </svg>
     );
-  }, [activeFrame, manualCenter, previewFit.naturalH, previewFit.naturalW, previewMode, svgLayers, svgOverlayOn]);
+  }, [activeFrame, analyzeSettings.roiCenterWidthPercent, analyzeSettings.roiYEndPercent, analyzeSettings.roiYStartPercent, manualCenter, previewFit.naturalH, previewFit.naturalW, previewMode, savedRoiHint, svgLayers, svgOverlayOn]);
+
+
+  const annotationSvg = useMemo(() => {
+    if (!previewFit?.naturalW || !previewFit?.naturalH) return null;
+    if (!previewSrc) return null;
+    const W = Number(previewFit.naturalW);
+    const H = Number(previewFit.naturalH);
+    if (!(W > 0 && H > 0)) return null;
+    if (!hasManualPolyline) return null;
+    const pts = manualPolylinePoints
+      .map((p) => {
+        const x = Number(p?.x);
+        const y = Number(p?.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+        return [x, y];
+      })
+      .filter(Boolean);
+    if (!pts.length) return null;
+    const polyPoints = pts.map((p) => `${formatMetric(p[0], 3)},${formatMetric(p[1], 3)}`).join(" ");
+    return (
+      <svg className="cvPreviewSvg" viewBox={`0 0 ${W} ${H}`} width={W} height={H} aria-hidden="true">
+        {pts.length >= 2 && (
+          <polygon
+            points={polyPoints}
+            fill={isManualPolylineComplete ? "rgba(34,197,94,0.10)" : "rgba(250,204,21,0.08)"}
+            stroke={isManualPolylineComplete ? "rgba(34,197,94,0.95)" : "rgba(250,204,21,0.95)"}
+            strokeWidth="2"
+          />
+        )}
+        {pts.map((p, i) => (
+          <circle
+            key={`manual-poly-${i}`}
+            cx={p[0]}
+            cy={p[1]}
+            r={i === 0 ? "5.5" : "4.5"}
+            fill={i === 0 ? "rgba(249,115,22,0.98)" : "rgba(250,204,21,0.98)"}
+            stroke="rgba(15,23,42,0.65)"
+            strokeWidth="1.2"
+          />
+        ))}
+      </svg>
+    );
+  }, [hasManualPolyline, isManualPolylineComplete, manualPolylinePoints, previewFit.naturalH, previewFit.naturalW, previewSrc]);
+
+  const manualActionAnchor = useMemo(() => {
+    if (!hasManualPolyline) return null;
+    const points = manualPolylinePoints;
+    let idx = Number.isInteger(manualActivePointIdx) ? manualActivePointIdx : points.length - 1;
+    if (!(idx >= 0 && idx < points.length)) idx = points.length - 1;
+    const p = points[idx];
+    const x = Number(p?.x);
+    const y = Number(p?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const s = (previewFit.baseScale || 1) * (previewTransform.zoom || 1);
+    const tx = (previewFit.baseX || 0) + (previewTransform.pan?.x || 0);
+    const ty = (previewFit.baseY || 0) + (previewTransform.pan?.y || 0);
+    if (!(s > 1e-9)) return null;
+    return { idx, x, y, cx: tx + x * s, cy: ty + y * s };
+  }, [
+    hasManualPolyline,
+    manualActivePointIdx,
+    manualPolylinePoints,
+    previewFit.baseScale,
+    previewFit.baseX,
+    previewFit.baseY,
+    previewTransform.pan?.x,
+    previewTransform.pan?.y,
+    previewTransform.zoom,
+  ]);
 
   const arucoOverlaySvg = useMemo(() => {
     if (!svgArucoOverlayOn) return null;
@@ -724,9 +892,37 @@ export function CVTab() {
     }
   }, [patchCvSession, setStatus, setVideoCatalog]);
 
+  const refreshRuns = useCallback(async () => {
+    setRunRowsStatus("loading");
+    try {
+      const rows = await invoke("list_cv_runs_for_viewer");
+      const normalized = Array.isArray(rows) ? rows : [];
+      setRunRows(normalized);
+      setRunRowsStatus("ready");
+      if (!runPickerId && normalized.length > 0) {
+        const firstId = String(normalized[0]?.runId || "");
+        setRunPickerId(firstId);
+        setActiveRunId(firstId || null);
+      }
+    } catch (e) {
+      setRunRows([]);
+      setRunRowsStatus("error");
+    }
+  }, [runPickerId, setActiveRunId]);
+
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    refreshRuns();
+  }, [refreshRuns]);
+
+  useEffect(() => {
+    if (activeRunId && activeRunId !== runPickerId) {
+      setRunPickerId(activeRunId);
+    }
+  }, [activeRunId, runPickerId]);
 
   useEffect(() => {
     const onPointerUp = () => {
@@ -872,6 +1068,11 @@ export function CVTab() {
         arucoVideoSampleResult: null,
       },
     });
+    setSavedRoiHint({
+      centerWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
+      yStartPercent: analyzeSettings.roiYStartPercent ?? 0,
+      yEndPercent: analyzeSettings.roiYEndPercent ?? 100,
+    });
     setPreviewSrc("");
     setActiveFrameIdx(0);
     setPreviewMode("raw");
@@ -921,6 +1122,386 @@ export function CVTab() {
     setCvAnalysisJob,
     setError,
     setFrames,
+    setStatusLine,
+  ]);
+
+  const handleTuner = useCallback(async () => {
+    const selectedPaths = Array.from(selected);
+    if (!selectedPaths.length) {
+      setStatusLine("Нужно выбрать хотя бы один файл для раскадровки.");
+      return;
+    }
+
+    setCvAnalysisStatus("loading");
+    setCvAnalysisError(null);
+    patchCvSession({
+      ui: {
+        statusLine: "Запускаю раскадровку выбранных видео…",
+        thumbStripMode: "combined",
+      },
+      data: {
+        frames: [],
+        lastAnalyzeVideoPaths: selectedPaths,
+        arucoResultByFrame: {},
+        arucoVideoSampleResult: null,
+      },
+    });
+    setSavedRoiHint({
+      centerWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
+      yStartPercent: analyzeSettings.roiYStartPercent ?? 0,
+      yEndPercent: analyzeSettings.roiYEndPercent ?? 100,
+    });
+    setPreviewSrc("");
+    setActiveFrameIdx(0);
+    setPreviewMode("raw");
+    dispatchPreviewTransform({ type: "reset" });
+    imageCacheRef.current = new Map();
+    setThumbVersion((v) => v + 1);
+    try {
+      const request = {
+        selectedPaths,
+        ...analyzeSettings,
+      };
+      const started = await invoke("start_cv_tuner", { request });
+      setCvAnalysisJob({
+        phase: "running",
+        runId: typeof started?.runId === "string" ? started.runId : null,
+        outDir: typeof started?.outDir === "string" ? started.outDir : null,
+        message: "Ожидание процесса Python…",
+        lastEventMs: Date.now(),
+      });
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      setFrames([]);
+      resetCvAnalysisJob();
+      patchCvSession({
+        data: {
+          lastAnalyzeVideoPaths: [],
+          outDir: "",
+        },
+        ui: {
+          statusLine: `Ошибка запуска раскадровки: ${msg}`,
+        },
+      });
+      setActiveRunId(null);
+      setPreviewSrc("");
+      setCvAnalysisStatus("error");
+      setError(msg);
+    }
+  }, [
+    selected,
+    analyzeSettings,
+    patchCvSession,
+    resetCvAnalysisJob,
+    setActiveRunId,
+    setActiveFrameIdx,
+    setCvAnalysisError,
+    setCvAnalysisStatus,
+    setCvAnalysisJob,
+    setError,
+    setFrames,
+    setStatusLine,
+  ]);
+
+  const handleSavePointsJson = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала запусти «Тюнер» или «Анализ».");
+      return;
+    }
+    const polygons = Object.entries(manualPolylines)
+      .map(([frameKey, poly]) => {
+        const points = Array.isArray(poly?.points)
+          ? poly.points
+              .map((p) => ({ x: Number(p?.x), y: Number(p?.y) }))
+              .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+          : [];
+        return {
+          frameKey,
+          isComplete: !!poly?.isComplete,
+          points,
+        };
+      })
+      .filter((poly) => poly.points.length > 0);
+    if (!polygons.length) {
+      setStatusLine("Нет точек для сохранения.");
+      return;
+    }
+    const framesPayload = frames.map((f) => ({
+      frameKey: f?.label || f?.rawFramePath || f?.debugFramePath || "",
+      label: f?.label || "",
+      rawFramePath: f?.rawFramePath || "",
+      videoFile: f?.videoFile || null,
+    }));
+    try {
+      const result = await invoke("save_cv_tuner_points_json", {
+        request: {
+          outDir: lastAnalyzeOutDir,
+          runId: lastAnalyzeRunId,
+          frameStride: analyzeSettings.frameStride ?? 1,
+          roiCenterWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
+          roiYStartPercent: analyzeSettings.roiYStartPercent ?? 0,
+          roiYEndPercent: analyzeSettings.roiYEndPercent ?? 100,
+          videoPaths: lastAnalyzeVideoPaths,
+          frames: framesPayload,
+          polygons,
+        },
+      });
+      const outPath = typeof result?.outputPath === "string" ? result.outputPath : "";
+      const framesCount = Number(result?.framesCount ?? framesPayload.length);
+      const polygonsCount = Number(result?.polygonsCount ?? polygons.length);
+      autoSaveDirtyRef.current = false;
+      setStatusLine(
+        `Точки сохранены: polygons=${Number.isFinite(polygonsCount) ? polygonsCount : polygons.length}, frames=${Number.isFinite(framesCount) ? framesCount : framesPayload.length}${outPath ? ` • ${outPath}` : ""}`
+      );
+    } catch (e) {
+      setStatusLine(`Ошибка сохранения точек: ${String(e?.message ?? e)}`);
+    }
+  }, [analyzeSettings.frameStride, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines, setStatusLine]);
+
+  useEffect(() => {
+    if (!autoSaveDirtyRef.current) return;
+    if (!lastAnalyzeOutDir || !frames.length) return;
+    clearTimeout(autoSaveTimerRef.current);
+    autoSaveTimerRef.current = setTimeout(async () => {
+      if (!autoSaveDirtyRef.current) return;
+      const polygons = Object.entries(manualPolylines)
+        .map(([frameKey, poly]) => ({
+          frameKey,
+          isComplete: !!poly?.isComplete,
+          points: (Array.isArray(poly?.points) ? poly.points : [])
+            .map((p) => ({ x: Number(p?.x), y: Number(p?.y) }))
+            .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y)),
+        }))
+        .filter((p) => p.points.length > 0);
+      if (!polygons.length) return;
+      try {
+        await invoke("save_cv_tuner_points_json", {
+          request: {
+            outDir: lastAnalyzeOutDir,
+            runId: lastAnalyzeRunId,
+            frameStride: analyzeSettings.frameStride ?? 1,
+            roiCenterWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
+            roiYStartPercent: analyzeSettings.roiYStartPercent ?? 0,
+            roiYEndPercent: analyzeSettings.roiYEndPercent ?? 100,
+            videoPaths: lastAnalyzeVideoPaths,
+            frames: frames.map((f) => ({
+              frameKey: f?.label || f?.rawFramePath || f?.debugFramePath || "",
+              label: f?.label || "",
+              rawFramePath: f?.rawFramePath || "",
+              videoFile: f?.videoFile || null,
+            })),
+            polygons,
+          },
+        });
+        autoSaveDirtyRef.current = false;
+      } catch { /* silent */ }
+    }, 3000);
+    return () => clearTimeout(autoSaveTimerRef.current);
+  }, [analyzeSettings, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines]);
+
+  const handlePointsAnalysis = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала запусти «Тюнер» или «Анализ».");
+      return;
+    }
+    try {
+      setStatusLine("Анализ точек: читаю разметку, считаю метрики…");
+      const result = await invoke("export_cv_points_analysis_parquet", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          runId: lastAnalyzeRunId,
+          annotationsFileName: "tuner_points_annotations.json",
+          outputFileName: "points_analysis.parquet",
+        },
+      });
+      const outPath = typeof result?.outputPath === "string" ? result.outputPath : "";
+      const total = Number(result?.framesTotal ?? 0);
+      const laser = Number(result?.framesWithLaser ?? 0);
+      const bg = Number(result?.framesBackground ?? 0);
+      setStatusLine(
+        `Анализ точек: готово • кадров: ${total} (лазер: ${laser}, фон: ${bg})${outPath ? ` • ${outPath}` : ""}`
+      );
+    } catch (e) {
+      setStatusLine(`Анализ точек: ошибка • ${String(e?.message ?? e)}`);
+    }
+  }, [lastAnalyzeOutDir, lastAnalyzeRunId, setStatusLine]);
+
+  const handleBuildHistogram = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+      return;
+    }
+    setHistLoading(true);
+    setHistError("");
+    try {
+      setStatusLine("Гистограмма ExG: читаю Parquet и считаю бины…");
+      const result = await invoke("build_cv_exg_histogram", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          parquetFileName: "points_analysis.parquet",
+          metric: histMetric,
+          bins: Math.max(8, Math.min(1024, Number(histBins) || 128)),
+        },
+      });
+      setHistResult(result);
+      const laserN = Number(result?.laserN ?? 0);
+      const bgN = Number(result?.bgN ?? 0);
+      const binsOut = Number(result?.bins ?? histBins);
+      setStatusLine(`Гистограмма ExG: готово • bins=${binsOut} • laser=${laserN} • bg=${bgN}`);
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      setHistResult(null);
+      setHistError(msg);
+      setStatusLine(`Гистограмма ExG: ошибка • ${msg}`);
+    } finally {
+      setHistLoading(false);
+    }
+  }, [histBins, histMetric, lastAnalyzeOutDir, setStatusLine]);
+
+  useEffect(() => {
+    setHistResult(null);
+    setHistError("");
+  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
+
+  const histChartData = useMemo(() => {
+    if (!histResult) return [];
+    const edges = Array.isArray(histResult?.edges) ? histResult.edges : [];
+    const laserCounts = Array.isArray(histResult?.laserCounts) ? histResult.laserCounts : [];
+    const bgCounts = Array.isArray(histResult?.bgCounts) ? histResult.bgCounts : [];
+    const n = Math.min(edges.length - 1, laserCounts.length, bgCounts.length);
+    if (n <= 0) return [];
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const x0 = Number(edges[i]);
+      const x1 = Number(edges[i + 1]);
+      const laser = Number(laserCounts[i] ?? 0);
+      const bg = Number(bgCounts[i] ?? 0);
+      const laserN = Math.max(1, Number(histResult?.laserN ?? 0));
+      const bgN = Math.max(1, Number(histResult?.bgN ?? 0));
+      out.push({
+        i,
+        x0,
+        x1,
+        xCenter: Number.isFinite(x0) && Number.isFinite(x1) ? 0.5 * (x0 + x1) : i,
+        label: Number.isFinite(x0) && Number.isFinite(x1) ? `${x0.toFixed(2)}..${x1.toFixed(2)}` : `bin ${i}`,
+        laser,
+        bg,
+        laserNorm: laser / laserN,
+        bgNorm: bg / bgN,
+      });
+    }
+    return out;
+  }, [histResult]);
+
+  const histSeriesKeyLaser = histNormalize ? "laserNorm" : "laser";
+  const histSeriesKeyBg = histNormalize ? "bgNorm" : "bg";
+
+  const handleOpenRun = useCallback(async () => {
+    const rid = (runPickerId || "").trim();
+    if (!rid) {
+      setStatusLine("Выбери прогон из списка.");
+      return;
+    }
+    setCvAnalysisStatus("loading");
+    setCvAnalysisError(null);
+    try {
+      const result = await invoke("load_cv_run_frames", { runId: rid });
+      const loadedFrames = Array.isArray(result?.frames) ? result.frames : [];
+      const savedAnnotations = result?.savedAnnotations ?? null;
+      const outDir = typeof result?.outDir === "string" ? result.outDir : "";
+      const runId = typeof result?.runId === "string" ? result.runId : rid;
+      const videoPaths = [
+        ...new Set(
+          loadedFrames
+            .map((f) => f?.videoFile)
+            .filter((v) => typeof v === "string" && v.length)
+        ),
+      ];
+      patchCvSession({
+        data: {
+          frames: loadedFrames,
+          runId,
+          outDir,
+          lastAnalyzeVideoPaths: videoPaths,
+          cvAnalysisStatus: "ready",
+          cvAnalysisError: null,
+        },
+        ui: {
+          statusLine: loadedFrames.length
+            ? `Открыт прогон ${runId} • кадров: ${loadedFrames.length}`
+            : `Открыт прогон ${runId}, но кадры не найдены`,
+        },
+      });
+      setActiveRunId(runId);
+      setPreviewSrc("");
+      setActiveFrameIdx(0);
+      setPreviewMode("raw");
+      dispatchPreviewTransform({ type: "reset" });
+      imageCacheRef.current = new Map();
+      setThumbVersion((v) => v + 1);
+
+      const restoredPolylines = {};
+      let nextSavedRoiHint = null;
+      const metaRoi = savedAnnotations?.meta?.roi;
+      if (metaRoi && typeof metaRoi === "object") {
+        const cw = Number(metaRoi.centerWidthPercent);
+        const ys = Number(metaRoi.yStartPercent);
+        const ye = Number(metaRoi.yEndPercent);
+        if (Number.isFinite(cw) && Number.isFinite(ys) && Number.isFinite(ye)) {
+          nextSavedRoiHint = { centerWidthPercent: cw, yStartPercent: ys, yEndPercent: ye };
+        }
+      }
+      if (
+        savedAnnotations &&
+        typeof savedAnnotations === "object" &&
+        Array.isArray(savedAnnotations.frames) &&
+        Array.isArray(savedAnnotations.polygons)
+      ) {
+        const frameKeyById = new Map();
+        for (const f of savedAnnotations.frames) {
+          if (!f || typeof f !== "object") continue;
+          const id = Number(f.id);
+          const frameKey = typeof f.frameKey === "string" ? f.frameKey : "";
+          if (Number.isFinite(id) && frameKey) {
+            frameKeyById.set(id, frameKey);
+          }
+        }
+        for (const p of savedAnnotations.polygons) {
+          if (!p || typeof p !== "object") continue;
+          const frameId = Number(p.frameId);
+          const frameKey = frameKeyById.get(frameId);
+          if (!frameKey) continue;
+          const pointsRaw = Array.isArray(p.points) ? p.points : [];
+          const points = pointsRaw
+            .map((pt) => {
+              if (!Array.isArray(pt) || pt.length < 2) return null;
+              const x = Number(pt[0]);
+              const y = Number(pt[1]);
+              if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+              return { x, y };
+            })
+            .filter(Boolean);
+          if (!points.length) continue;
+          restoredPolylines[frameKey] = { points, isComplete: !!p.isComplete };
+        }
+      }
+      setSavedRoiHint(nextSavedRoiHint);
+      setManualPolylines(restoredPolylines);
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      setCvAnalysisStatus("error");
+      setCvAnalysisError(msg);
+      setStatusLine(`Ошибка открытия прогона: ${msg}`);
+    }
+  }, [
+    patchCvSession,
+    runPickerId,
+    setActiveFrameIdx,
+    setActiveRunId,
+    setCvAnalysisError,
+    setCvAnalysisStatus,
+    setManualPolylines,
+    setSavedRoiHint,
     setStatusLine,
   ]);
 
@@ -1069,6 +1650,66 @@ export function CVTab() {
     });
   }, [previewFit.wrapW, previewFit.wrapH, previewFit.naturalW, previewFit.naturalH]);
 
+  useEffect(() => {
+    const handler = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      if (e.ctrlKey && e.key === "c") {
+        if (!activeFrameKey) return;
+        const poly = (cv.catalog?.manualPolylines || {})[activeFrameKey];
+        if (poly && Array.isArray(poly.points) && poly.points.length > 0) {
+          polylineClipboardRef.current = JSON.parse(JSON.stringify(poly));
+          setStatusLine(`Скопировано ${poly.points?.length ?? 0} точек в буфер`);
+        }
+        return;
+      }
+
+      if (e.ctrlKey && e.key === "v") {
+        if (!activeFrameKey || !polylineClipboardRef.current) return;
+        const clip = polylineClipboardRef.current;
+        if (!Array.isArray(clip.points) || !clip.points.length) return;
+        e.preventDefault();
+        pushPolylineUndoSnapshot(activeFrameKey);
+        const prevAll = cv.catalog?.manualPolylines || {};
+        setManualPolylines({ ...prevAll, [activeFrameKey]: JSON.parse(JSON.stringify(clip)) });
+        setStatusLine(`Вставлено ${clip.points?.length ?? 0} точек из буфера`);
+        autoSaveDirtyRef.current = true;
+        return;
+      }
+
+      if (e.ctrlKey && !e.shiftKey && e.key === "z") {
+        if (!activeFrameKey) return;
+        const h = polylineHistoryRef.current[activeFrameKey];
+        if (!h || !h.undo.length) return;
+        e.preventDefault();
+        const prevAll = cv.catalog?.manualPolylines || {};
+        const cur = prevAll[activeFrameKey] || null;
+        h.redo.push(cur ? JSON.parse(JSON.stringify(cur)) : null);
+        const restored = h.undo.pop();
+        setManualPolylines({ ...prevAll, [activeFrameKey]: restored });
+        autoSaveDirtyRef.current = true;
+        return;
+      }
+
+      if (e.ctrlKey && e.shiftKey && (e.key === "z" || e.key === "Z")) {
+        if (!activeFrameKey) return;
+        const h = polylineHistoryRef.current[activeFrameKey];
+        if (!h || !h.redo.length) return;
+        e.preventDefault();
+        const prevAll = cv.catalog?.manualPolylines || {};
+        const cur = prevAll[activeFrameKey] || null;
+        h.undo.push(cur ? JSON.parse(JSON.stringify(cur)) : null);
+        const restored = h.redo.pop();
+        setManualPolylines({ ...prevAll, [activeFrameKey]: restored });
+        autoSaveDirtyRef.current = true;
+        return;
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [activeFrameKey, cv.catalog?.manualPolylines, pushPolylineUndoSnapshot, setManualPolylines, setStatusLine]);
+
   const handlePreviewWheel = useCallback((e) => {
     if (!previewSrc) return;
     const frameEl = previewFrameRef.current;
@@ -1091,18 +1732,64 @@ export function CVTab() {
   const handlePreviewPointerDown = useCallback(
     (e) => {
       if (!previewSrc) return;
-      if (e.button !== 0) return;
-
       if (e.ctrlKey) {
         const coords = getImageCoordsFromPointer(e);
         if (!coords) return;
         e.preventDefault();
-        setManualCenters({
-          ...(cv.catalog?.manualCenters || {}),
-          [activeFrameKey]: { x: coords.x, y: coords.y },
+        const prevAll = cv.catalog?.manualPolylines || {};
+        const prevForFrame = prevAll?.[activeFrameKey];
+        const prevPoints = Array.isArray(prevForFrame?.points) ? prevForFrame.points : [];
+        const scalePx = Math.max(1e-6, (previewFit.baseScale || 1) * (previewTransform.zoom || 1));
+        const hitRadiusImgPx = Math.max(3, Math.min(20, 10 / scalePx));
+        const hitIndex = prevPoints.findIndex((p) => {
+          const dx = Number(p?.x) - coords.x;
+          const dy = Number(p?.y) - coords.y;
+          return Number.isFinite(dx) && Number.isFinite(dy) && dx * dx + dy * dy <= hitRadiusImgPx * hitRadiusImgPx;
         });
+        if (e.button === 2) {
+          if (hitIndex >= 0) {
+            pushPolylineUndoSnapshot(activeFrameKey);
+            const nextPoints = prevPoints.filter((_, i) => i !== hitIndex);
+            setManualPolylines({
+              ...prevAll,
+              [activeFrameKey]: {
+                points: nextPoints,
+                isComplete: nextPoints.length >= 2 ? !!prevForFrame?.isComplete : false,
+              },
+            });
+            autoSaveDirtyRef.current = true;
+            setManualActivePointIdx((curr) => {
+              if (!Number.isInteger(curr)) return null;
+              if (curr === hitIndex) return null;
+              if (curr > hitIndex) return curr - 1;
+              return curr;
+            });
+          }
+          return;
+        }
+        if (e.button !== 0) return;
+        if (hitIndex >= 0) {
+          pushPolylineUndoSnapshot(activeFrameKey);
+          const el = previewFrameRef.current;
+          el?.setPointerCapture?.(e.pointerId);
+          pointDragRef.current = { pointerId: e.pointerId, pointIndex: hitIndex };
+          setManualActivePointIdx(hitIndex);
+          return;
+        }
+        pushPolylineUndoSnapshot(activeFrameKey);
+        setManualPolylines({
+          ...prevAll,
+          [activeFrameKey]: {
+            points: [...prevPoints, { x: coords.x, y: coords.y }],
+            isComplete: false,
+          },
+        });
+        autoSaveDirtyRef.current = true;
+        setManualActivePointIdx(prevPoints.length);
         return;
       }
+
+      if (e.button !== 0) return;
 
       if (!(previewTransform.zoom > 1.00001)) return;
       const el = previewFrameRef.current;
@@ -1118,11 +1805,66 @@ export function CVTab() {
       };
       setPreviewPanning(true);
     },
-    [activeFrameKey, cv.catalog?.manualCenters, getImageCoordsFromPointer, previewSrc, previewTransform.pan.x, previewTransform.pan.y, previewTransform.zoom, setManualCenters]
+    [
+      activeFrameKey,
+      cv.catalog?.manualPolylines,
+      getImageCoordsFromPointer,
+      previewFit.baseScale,
+      pushPolylineUndoSnapshot,
+      previewSrc,
+      previewTransform.pan.x,
+      previewTransform.pan.y,
+      previewTransform.zoom,
+      setManualActivePointIdx,
+      setManualPolylines,
+    ]
   );
+
+  const handleCompleteManualPolyline = useCallback(() => {
+    if (!activeFrameKey) return;
+    pushPolylineUndoSnapshot(activeFrameKey);
+    const prevAll = cv.catalog?.manualPolylines || {};
+    const prevForFrame = prevAll?.[activeFrameKey];
+    const prevPoints = Array.isArray(prevForFrame?.points) ? prevForFrame.points : [];
+    if (prevPoints.length < 2) return;
+    setManualPolylines({
+      ...prevAll,
+      [activeFrameKey]: {
+        points: prevPoints,
+        isComplete: true,
+      },
+    });
+    autoSaveDirtyRef.current = true;
+  }, [activeFrameKey, cv.catalog?.manualPolylines, pushPolylineUndoSnapshot, setManualPolylines]);
 
   const handlePreviewPointerMove = useCallback(
     (e) => {
+      const dragSession = pointDragRef.current;
+      if (dragSession && dragSession.pointerId === e.pointerId && previewSrc) {
+        const coords = getImageCoordsFromPointer(e);
+        if (coords) {
+          e.preventDefault();
+          const prevAll = cv.catalog?.manualPolylines || {};
+          const prevForFrame = prevAll?.[activeFrameKey];
+          const prevPoints = Array.isArray(prevForFrame?.points) ? prevForFrame.points : [];
+          if (dragSession.pointIndex >= 0 && dragSession.pointIndex < prevPoints.length) {
+            const nextPoints = prevPoints.map((p, i) =>
+              i === dragSession.pointIndex ? { x: coords.x, y: coords.y } : p
+            );
+            setManualPolylines({
+              ...prevAll,
+              [activeFrameKey]: {
+                points: nextPoints,
+                isComplete: !!prevForFrame?.isComplete,
+              },
+            });
+            setManualActivePointIdx(dragSession.pointIndex);
+            setCtrlHover(coords);
+            autoSaveDirtyRef.current = true;
+          }
+        }
+        return;
+      }
       if (e.ctrlKey && previewSrc) {
         const coords = getImageCoordsFromPointer(e);
         if (coords) {
@@ -1142,10 +1884,15 @@ export function CVTab() {
     const nextY = session.startPanY + dy;
     dispatchPreviewTransform({ type: "panSet", x: nextX, y: nextY });
     },
-    [ctrlHover, getImageCoordsFromPointer, previewSrc]
+    [activeFrameKey, ctrlHover, cv.catalog?.manualPolylines, getImageCoordsFromPointer, previewSrc, setManualActivePointIdx, setManualPolylines]
   );
 
   const endPreviewPan = useCallback((e) => {
+    const dragSession = pointDragRef.current;
+    if (dragSession && dragSession.pointerId === e.pointerId) {
+      pointDragRef.current = null;
+      return;
+    }
     const session = previewPanningRef.current;
     if (!session || session.pointerId !== e.pointerId) return;
     previewPanningRef.current = null;
@@ -1253,6 +2000,42 @@ export function CVTab() {
           <button type="button" className="actionBtn actionBtn--ghost" onClick={load} disabled={busy}>
             {busy ? "Обновляю…" : "Обновить"}
           </button>
+          <label className="cvField" style={{ minWidth: 220 }}>
+            <span>Прогон</span>
+            <select
+              value={runPickerId}
+              onChange={(e) => {
+                setRunPickerId(e.target.value);
+                setActiveRunId(e.target.value || null);
+              }}
+                disabled={runRowsStatus === "loading" || analyzeBusy}
+            >
+              <option value="">— выбрать прогон —</option>
+              {runRows.map((r) => (
+                <option key={r.runId} value={r.runId}>
+                  {`${r.runId} • frames:${Number(r.framesCount ?? 0)}${r.hasManifest ? "" : " • no-manifest"}`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            className="actionBtn actionBtn--ghost"
+            onClick={refreshRuns}
+            disabled={analyzeBusy || runRowsStatus === "loading"}
+            title="Обновить список прошлых прогонов"
+          >
+            {runRowsStatus === "loading" ? "Прогоны…" : "Прогоны"}
+          </button>
+          <button
+            type="button"
+            className="actionBtn actionBtn--ghost"
+            onClick={handleOpenRun}
+            disabled={analyzeBusy || !runPickerId}
+            title="Открыть выбранный прогон в текущем вьювере"
+          >
+            Открыть прогон
+          </button>
           <button
             type="button"
             className={analyzeBusy ? "actionBtn actionBtn--primary" : "actionBtn"}
@@ -1262,6 +2045,38 @@ export function CVTab() {
           >
             {analyzeBusy ? "Анализ…" : "Анализ"}
           </button>
+          <button
+            type="button"
+            className={analyzeBusy ? "actionBtn actionBtn--primary" : "actionBtn"}
+            onClick={handleTuner}
+            disabled={analyzeBusy || busy || selectedCount === 0}
+            title={selectedCount === 0 ? "Сначала выдели видео слева" : "Разложить выбранные видео на кадры"}
+          >
+            {analyzeBusy ? "Тюнер…" : "Тюнер"}
+          </button>
+          <button
+            type="button"
+            className="actionBtn actionBtn--ghost"
+            onClick={handleSavePointsJson}
+            disabled={analyzeBusy || busy || !lastAnalyzeOutDir || manualPolygonsCount === 0}
+            title={manualPolygonsCount === 0 ? "Нет размеченных точек для экспорта" : "Сохранить точки в JSON в папку текущего run"}
+          >
+            Сохранить точки (.json)
+          </button>
+          <button
+            type="button"
+            className="actionBtn actionBtn--ghost"
+            onClick={handlePointsAnalysis}
+            disabled={analyzeBusy || busy || !lastAnalyzeOutDir}
+            title="Собрать базовый Parquet из analysis_manifest.json текущего run"
+          >
+            Анализ точек
+          </button>
+          {frames.length > 0 && (
+            <span className="cvAnnotationProgress" title="Размечено кадров">
+              {annotationProgress.done}/{annotationProgress.total}
+            </span>
+          )}
         </div>
         <div>
           <div className="cvSubtitle">
@@ -1323,6 +2138,19 @@ export function CVTab() {
                   value={analyzeSettings.roiYEndPercent}
                   onChange={(e) =>
                     setCvAnalyzeSettings((p) => ({ ...p, roiYEndPercent: Number(e.target.value) }))
+                  }
+                />
+              </label>
+              <label className="cvField">
+                <span>FRAME_STRIDE (каждый N-й кадр)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={300}
+                  step={1}
+                  value={analyzeSettings.frameStride ?? 1}
+                  onChange={(e) =>
+                    setCvAnalyzeSettings((p) => ({ ...p, frameStride: Math.max(1, Number(e.target.value) || 1) }))
                   }
                 />
               </label>
@@ -1610,6 +2438,9 @@ export function CVTab() {
               onPointerMove={handlePreviewPointerMove}
               onPointerUp={endPreviewPan}
               onPointerCancel={endPreviewPan}
+              onContextMenu={(e) => {
+                if (e.ctrlKey) e.preventDefault();
+              }}
               onPointerLeave={() => setCtrlHover(null)}
               onDoubleClick={() => {
                 dispatchPreviewTransform({ type: "reset" });
@@ -1667,21 +2498,49 @@ export function CVTab() {
                       }
                     }}
                   />
-                  {previewSrc && (overlaySvg || arucoOverlaySvg) && (
+                  {previewSrc && (overlaySvg || arucoOverlaySvg || annotationSvg) && (
                     <div
                       className="cvPreviewSvgWrap"
                       style={{
                         transform: `matrix(${previewFit.baseScale * previewTransform.zoom}, 0, 0, ${previewFit.baseScale * previewTransform.zoom}, ${previewFit.baseX + previewTransform.pan.x}, ${previewFit.baseY + previewTransform.pan.y})`,
                       }}
                     >
+                      {annotationSvg}
                       {overlaySvg}
                       {arucoOverlaySvg}
                     </div>
                   )}
-                  {ctrlHover && (
-                    <div className="cvCursorReadout" style={{ left: ctrlHover.cx + 12, top: ctrlHover.cy - 10 }}>
-                      y={formatMetric(ctrlHover.y, 1)} x={formatMetric(ctrlHover.x, 1)}
-                    </div>
+                  {ctrlHover && manualActionAnchor && (
+                    <>
+                      <div className="cvCursorReadout" style={{ left: ctrlHover.cx + 12, top: ctrlHover.cy - 10 }}>
+                        y={formatMetric(ctrlHover.y, 1)} x={formatMetric(ctrlHover.x, 1)}
+                      </div>
+                      <button
+                        type="button"
+                        className="miniModeBtn miniModeBtn--active"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={handleCompleteManualPolyline}
+                        title="Завершить выделение (замкнуть контур)"
+                        style={{
+                          position: "absolute",
+                          left: manualActionAnchor.cx + 12,
+                          top: manualActionAnchor.cy - 10,
+                          zIndex: 20,
+                          width: 24,
+                          minWidth: 24,
+                          maxWidth: 24,
+                          height: 24,
+                          padding: 0,
+                          lineHeight: "22px",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                        }}
+                        disabled={manualPolylinePoints.length < 2}
+                      >
+                        ✓
+                      </button>
+                    </>
                   )}
                 </>
               ) : (
@@ -1840,6 +2699,14 @@ export function CVTab() {
                   <span className="cvFrameMetaVal">
                     {manualCenter
                       ? formatManualCenterWithMm(manualCenter, homographyH, homographyOk, floorPlane)
+                      : "—"}
+                  </span>
+                </div>
+                <div className="cvFrameMetaRow">
+                  <span className="cvFrameMetaKey">manual polygon</span>
+                  <span className="cvFrameMetaVal">
+                    {manualPolylinePoints.length
+                      ? `${manualPolylinePoints.length} pts${isManualPolylineComplete ? " • complete" : " • draft"}`
                       : "—"}
                   </span>
                 </div>
@@ -2122,7 +2989,7 @@ export function CVTab() {
           {frames.length === 0 ? (
             <div className="cvThumbs cvThumbs--empty" aria-label="Лента thumbnail кадров">
               <div className="cvThumbsPlaceholder">
-                {analyzeBusy ? "Ожидание первых кадров…" : "Кадры появятся здесь после «Анализ»."}
+                {analyzeBusy ? "Ожидание первых кадров…" : "Кадры появятся здесь после «Анализ» или «Тюнер»."}
               </div>
             </div>
           ) : (
@@ -2142,6 +3009,9 @@ export function CVTab() {
                       const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
                       const cached = framePath ? imageCacheRef.current.get(framePath) : "";
                       const thumbKey = framePath || `idx-${idx}`;
+                      const fk = frame?.label || frame?.rawFramePath || frame?.debugFramePath || String(idx);
+                      const thumbPoly = manualPolylines?.[fk];
+                      const thumbHasAnnotation = thumbPoly && Array.isArray(thumbPoly.points) && thumbPoly.points.length > 0;
                       return (
                         <button
                           key={thumbKey}
@@ -2155,6 +3025,12 @@ export function CVTab() {
                           ) : (
                             <div className="cvThumbStub">#{idx + 1}</div>
                           )}
+                          {thumbHasAnnotation && (
+                            <span
+                              className="cvThumbDot cvThumbDot--poly"
+                              aria-label="размечен"
+                            />
+                          )}
                         </button>
                       );
                     })}
@@ -2163,6 +3039,156 @@ export function CVTab() {
               ))}
             </div>
           )}
+
+          <div className="cvHistogramPanel">
+            <div className="cvHistogramHeader">
+              <div className="cvThumbsTitle">Гистограмма метрики</div>
+              <div className="cvHistogramControls">
+                <label className="cvField cvHistogramMetric">
+                  <span>Метрика</span>
+                  <select value={histMetric} onChange={(e) => setHistMetric(e.target.value)}>
+                    <option value="exg">ExG</option>
+                    <option value="gmaxrb">G - max(R,B)</option>
+                    <option value="g">G (raw)</option>
+                    <option value="local_contrast_g">Локальный контраст G</option>
+                    <option value="local_contrast_exg">Локальный контраст ExG</option>
+                    <option value="vertical_profile_g">Вертикальный профиль G</option>
+                  </select>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={histShowLaser}
+                    onChange={(e) => setHistShowLaser(e.target.checked)}
+                  />
+                  <span>Лазер</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={histShowBg}
+                    onChange={(e) => setHistShowBg(e.target.checked)}
+                  />
+                  <span>Фон</span>
+                </label>
+                <label className="cvToggle">
+                  <input
+                    type="checkbox"
+                    checked={histNormalize}
+                    onChange={(e) => setHistNormalize(e.target.checked)}
+                  />
+                  <span>Нормализовать</span>
+                </label>
+                <label className="cvField cvHistogramBins">
+                  <span>bins</span>
+                  <input
+                    type="number"
+                    min={8}
+                    max={1024}
+                    step={8}
+                    value={histBins}
+                    onChange={(e) => setHistBins(Math.max(8, Math.min(1024, Number(e.target.value) || 128)))}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={handleBuildHistogram}
+                  disabled={histLoading || !lastAnalyzeOutDir}
+                >
+                  {histLoading ? "Строю…" : "Гистограмма"}
+                </button>
+              </div>
+            </div>
+            <div className="cvHistogramStatus">
+              Источник: <span className="cvMono">{lastAnalyzeOutDir ? `${lastAnalyzeOutDir}/points_analysis.parquet` : "—"}</span>
+            </div>
+            <div className="cvHistogramChart">
+              {histChartData.length === 0 ? (
+                <div className="cvThumbsPlaceholder">
+                  {histLoading
+                    ? "Обработка Parquet…"
+                    : histError
+                      ? `Ошибка: ${histError}`
+                      : "Нажми «Гистограмма», чтобы построить распределение выбранной метрики."}
+                </div>
+              ) : (
+                <ResponsiveContainer width="100%" height={360}>
+                  <BarChart data={histChartData} margin={{ top: 12, right: 18, left: 8, bottom: 30 }} barCategoryGap={0}>
+                    <CartesianGrid strokeDasharray="3 3" />
+                    <XAxis
+                      type="number"
+                      dataKey="i"
+                      domain={[0, Math.max(0, histChartData.length - 1)]}
+                      ticks={(() => {
+                        const n = histChartData.length;
+                        if (n <= 1) return [0];
+                        const step = Math.max(1, Math.floor(n / 8));
+                        const arr = [];
+                        for (let i = 0; i < n; i += step) arr.push(i);
+                        if (arr[arr.length - 1] !== n - 1) arr.push(n - 1);
+                        return arr;
+                      })()}
+                      tickFormatter={(idx) => {
+                        const i = Math.max(0, Math.min(histChartData.length - 1, Number(idx)));
+                        const d = histChartData[i];
+                        return d ? Number(d.xCenter).toFixed(1) : "";
+                      }}
+                      label={{ value: histMetric.toUpperCase(), position: "insideBottom", offset: -10 }}
+                    />
+                    <YAxis
+                      tickFormatter={(v) => (histNormalize ? `${(Number(v) * 100).toFixed(2)}%` : Number(v).toLocaleString("ru-RU"))}
+                      label={{
+                        value: histNormalize ? "Доля пикселей (%)" : "Количество пикселей",
+                        angle: -90,
+                        position: "insideLeft",
+                      }}
+                    />
+                    <Tooltip
+                      formatter={(value, name, item) => {
+                        const v = Number(value ?? 0);
+                        const row = item?.payload || {};
+                        const raw = name === histSeriesKeyLaser ? Number(row.laser ?? 0) : Number(row.bg ?? 0);
+                        const label = name === histSeriesKeyLaser ? "Лазер" : "Фон";
+                        if (histNormalize) {
+                          return [`${(v * 100).toFixed(3)}% (raw: ${raw.toLocaleString("ru-RU")})`, label];
+                        }
+                        return [v.toLocaleString("ru-RU"), label];
+                      }}
+                      labelFormatter={(_, payload) => {
+                        const p = payload?.[0]?.payload;
+                        if (!p) return "";
+                        return `${histMetric.toUpperCase()}: ${p.label}`;
+                      }}
+                    />
+                    <Legend />
+                    {histShowBg && (
+                      <Bar
+                        dataKey={histSeriesKeyBg}
+                        name="Фон"
+                        fill="rgba(37,99,235,0.55)"
+                        stroke="rgba(37,99,235,0.95)"
+                        isAnimationActive={false}
+                      />
+                    )}
+                    {histShowLaser && (
+                      <Bar
+                        dataKey={histSeriesKeyLaser}
+                        name="Лазер"
+                        fill="rgba(239,68,68,0.55)"
+                        stroke="rgba(239,68,68,0.95)"
+                        isAnimationActive={false}
+                      />
+                    )}
+                  </BarChart>
+                </ResponsiveContainer>
+              )}
+            </div>
+            <div className="cvHistogramFoot">
+              laserN={Number(histResult?.laserN ?? 0).toLocaleString("ru-RU")} • bgN={Number(histResult?.bgN ?? 0).toLocaleString("ru-RU")} •
+              режим: {histNormalize ? "нормализованный (% от своей выборки)" : "абсолютные counts"} • диапазон ExG: {Number.isFinite(Number(histResult?.minExg)) ? Number(histResult?.minExg).toFixed(2) : "—"}..{Number.isFinite(Number(histResult?.maxExg)) ? Number(histResult?.maxExg).toFixed(2) : "—"}
+            </div>
+          </div>
         </div>
       </div>
     </section>

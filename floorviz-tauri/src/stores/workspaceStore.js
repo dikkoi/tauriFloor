@@ -34,6 +34,7 @@ export function emptyCvAnalysis() {
     catalog: {
       videoCatalogItems: [],
       manualCenters: {},
+      manualPolylines: {},
     },
   };
 }
@@ -220,6 +221,21 @@ export const useWorkspaceStore = create((set, get) => ({
           manualCenters:
             manualCenters && typeof manualCenters === "object" && !Array.isArray(manualCenters)
               ? manualCenters
+              : {},
+        },
+      },
+    })),
+  setManualPolylines: (manualPolylines) =>
+    set((state) => ({
+      lastCvAnalysis: {
+        ...emptyCvAnalysis(),
+        ...(state.lastCvAnalysis || {}),
+        catalog: {
+          ...emptyCvAnalysis().catalog,
+          ...(state.lastCvAnalysis?.catalog || {}),
+          manualPolylines:
+            manualPolylines && typeof manualPolylines === "object" && !Array.isArray(manualPolylines)
+              ? manualPolylines
               : {},
         },
       },

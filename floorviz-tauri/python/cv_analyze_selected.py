@@ -271,7 +271,7 @@ _cfg = AnalyzeConfig()
 
 def apply_config_from_payload(payload: dict) -> None:
     """Читает camelCase из Tauri и обновляет глобальный _cfg."""
-    global _cfg
+    global _cfg, FRAME_STRIDE
     w_pct = float(payload.get("roiCenterWidthPercent", 40.0))
     y0_pct = float(payload.get("roiYStartPercent", 0.0))
     y1_pct = float(payload.get("roiYEndPercent", 100.0))
@@ -322,6 +322,7 @@ def apply_config_from_payload(payload: dict) -> None:
         min_laser_aspect_ratio=max(0.0, float(payload.get("minLaserAspectRatio", 3.0))),
         min_laser_area=max(0, _i("minLaserArea", 80)),
     )
+    FRAME_STRIDE = max(1, _i("frameStride", 1))
 
 
 # =========================

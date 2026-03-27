@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Анализ точек (multi-metric):
+- читает tuner_points_annotations.json в папке прогона
+- проходит ВСЕ кадры из annotations.frames
+- внутри ROI считает наборы пикселей для:
+  * ExG = 2*G-R-B
+  * G - max(R,B)
+  * G (raw)
+  * local contrast по G
+  * local contrast по ExG
+  * вертикальный профиль яркости G (mean по y-строкам ROI)
+- разделение по зонам:
+  * laser_*: внутри полигона (если есть)
+  * bg_*: ROI вне полигона (+5 px отступ от полигона)
+- пишет Parquet в папку прогона
+"""
+
+import json
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+POLYGON_DILATE_PX = 5
+LOCAL_CONTRAST_BLUR_K = 31
+MAX_LASER_SAMPLES_PER_FRAME = 20_000
+MAX_BG_SAMPLES_PER_FRAME = 30_000
+
+
+def read_payload() -> dict:
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return {}
+    return json.loads(raw)
+
+
+def load_json(path: Path) -> dict:
+    if not path.is_file():
+        raise RuntimeError(f"Файл не найден: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def compute_roi_rect(img_h: int, img_w: int, roi_meta: dict | None) -> tuple[int, int, int, int]:
+    if not roi_meta:
+        return 0, 0, img_w, img_h
+
+    cw_frac = float(roi_meta.get("centerWidthFrac", 1.0))
+    ys_frac = float(roi_meta.get("yStartFrac", 0.0))
+    ye_frac = float(roi_meta.get("yEndFrac", 1.0))
+
+    roi_w = int(round(img_w * cw_frac))
+    x0 = (img_w - roi_w) // 2
+    x1 = x0 + roi_w
+    y0 = int(round(img_h * ys_frac))
+    y1 = int(round(img_h * ye_frac))
+
+    x0 = max(0, min(img_w, x0))
+    x1 = max(x0, min(img_w, x1))
+    y0 = max(0, min(img_h, y0))
+    y1 = max(y0, min(img_h, y1))
+    return x0, y0, x1, y1
+
+
+def build_polygon_mask(img_h: int, img_w: int, points: list[list[float]]) -> np.ndarray:
+    mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    pts = np.array(points, dtype=np.float32).reshape((-1, 1, 2))
+    pts_int = np.round(pts).astype(np.int32)
+    cv2.fillPoly(mask, [pts_int], 255)
+    return mask
+
+
+def dilate_mask(mask: np.ndarray, px: int) -> np.ndarray:
+    if px <= 0:
+        return mask
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))
+    return cv2.dilate(mask, kernel, iterations=1)
+
+
+def compute_exg(bgr: np.ndarray) -> np.ndarray:
+    b = bgr[:, :, 0].astype(np.float32)
+    g = bgr[:, :, 1].astype(np.float32)
+    r = bgr[:, :, 2].astype(np.float32)
+    return 2.0 * g - r - b
+
+
+def compute_g_minus_max_rb(bgr: np.ndarray) -> np.ndarray:
+    b = bgr[:, :, 0].astype(np.float32)
+    g = bgr[:, :, 1].astype(np.float32)
+    r = bgr[:, :, 2].astype(np.float32)
+    return g - np.maximum(r, b)
+
+
+def compute_local_contrast_map(metric_2d: np.ndarray, ksize: int = LOCAL_CONTRAST_BLUR_K) -> np.ndarray:
+    k = int(max(3, ksize))
+    if k % 2 == 0:
+        k += 1
+    mean_local = cv2.GaussianBlur(metric_2d, (k, k), 0)
+    return metric_2d - mean_local
+
+
+def to_py_list(arr: np.ndarray) -> list[float]:
+    if arr.size == 0:
+        return []
+    return arr.astype(np.float32).tolist()
+
+
+def sample_indices(size: int, limit: int) -> np.ndarray:
+    if size <= limit:
+        return np.arange(size, dtype=np.int32)
+    # Deterministic uniform sub-sampling preserves histogram shape while bounding memory.
+    return np.linspace(0, size - 1, num=limit, dtype=np.int32)
+
+
+def extract_frame_metric_sets(
+    img_bgr: np.ndarray,
+    roi: tuple[int, int, int, int],
+    polygon_mask: np.ndarray | None,
+) -> dict:
+    x0, y0, x1, y1 = roi
+    crop = img_bgr[y0:y1, x0:x1]
+    if crop.size == 0:
+        return {
+            "laser_exg_values": [],
+            "bg_exg_values": [],
+            "laser_gmaxrb_values": [],
+            "bg_gmaxrb_values": [],
+            "laser_g_values": [],
+            "bg_g_values": [],
+            "laser_local_contrast_g_values": [],
+            "bg_local_contrast_g_values": [],
+            "laser_local_contrast_exg_values": [],
+            "bg_local_contrast_exg_values": [],
+            "roi_profile_g_mean_by_y": [],
+            "laser_count": 0,
+            "bg_count": 0,
+            "roi_count": 0,
+        }
+
+    g_map = crop[:, :, 1].astype(np.float32)
+    exg_map = compute_exg(crop)
+    gmaxrb_map = compute_g_minus_max_rb(crop)
+    lc_g_map = compute_local_contrast_map(g_map)
+    lc_exg_map = compute_local_contrast_map(exg_map)
+    roi_profile_g = np.mean(g_map, axis=1)
+    roi_count = int(g_map.size)
+
+    if polygon_mask is None:
+        bg_exg = exg_map.reshape(-1)
+        bg_gmaxrb = gmaxrb_map.reshape(-1)
+        bg_g = g_map.reshape(-1)
+        bg_lc_g = lc_g_map.reshape(-1)
+        bg_lc_exg = lc_exg_map.reshape(-1)
+        bg_idx = sample_indices(int(bg_g.size), MAX_BG_SAMPLES_PER_FRAME)
+        bg_exg = bg_exg[bg_idx]
+        bg_gmaxrb = bg_gmaxrb[bg_idx]
+        bg_g = bg_g[bg_idx]
+        bg_lc_g = bg_lc_g[bg_idx]
+        bg_lc_exg = bg_lc_exg[bg_idx]
+        return {
+            "laser_exg_values": [],
+            "bg_exg_values": to_py_list(bg_exg),
+            "laser_gmaxrb_values": [],
+            "bg_gmaxrb_values": to_py_list(bg_gmaxrb),
+            "laser_g_values": [],
+            "bg_g_values": to_py_list(bg_g),
+            "laser_local_contrast_g_values": [],
+            "bg_local_contrast_g_values": to_py_list(bg_lc_g),
+            "laser_local_contrast_exg_values": [],
+            "bg_local_contrast_exg_values": to_py_list(bg_lc_exg),
+            "roi_profile_g_mean_by_y": to_py_list(roi_profile_g),
+            "laser_count": 0,
+            "bg_count": int(bg_g.size),
+            "roi_count": roi_count,
+        }
+
+    pmask_roi = polygon_mask[y0:y1, x0:x1]
+    dilated_roi = dilate_mask(pmask_roi, POLYGON_DILATE_PX)
+
+    laser_bool = pmask_roi > 0
+    bg_bool = dilated_roi == 0
+
+    laser_exg = exg_map[laser_bool]
+    bg_exg = exg_map[bg_bool]
+    laser_gmaxrb = gmaxrb_map[laser_bool]
+    bg_gmaxrb = gmaxrb_map[bg_bool]
+    laser_g = g_map[laser_bool]
+    bg_g = g_map[bg_bool]
+    laser_lc_g = lc_g_map[laser_bool]
+    bg_lc_g = lc_g_map[bg_bool]
+    laser_lc_exg = lc_exg_map[laser_bool]
+    bg_lc_exg = lc_exg_map[bg_bool]
+    laser_idx = sample_indices(int(laser_g.size), MAX_LASER_SAMPLES_PER_FRAME)
+    bg_idx = sample_indices(int(bg_g.size), MAX_BG_SAMPLES_PER_FRAME)
+    laser_exg = laser_exg[laser_idx]
+    bg_exg = bg_exg[bg_idx]
+    laser_gmaxrb = laser_gmaxrb[laser_idx]
+    bg_gmaxrb = bg_gmaxrb[bg_idx]
+    laser_g = laser_g[laser_idx]
+    bg_g = bg_g[bg_idx]
+    laser_lc_g = laser_lc_g[laser_idx]
+    bg_lc_g = bg_lc_g[bg_idx]
+    laser_lc_exg = laser_lc_exg[laser_idx]
+    bg_lc_exg = bg_lc_exg[bg_idx]
+    return {
+        "laser_exg_values": to_py_list(laser_exg),
+        "bg_exg_values": to_py_list(bg_exg),
+        "laser_gmaxrb_values": to_py_list(laser_gmaxrb),
+        "bg_gmaxrb_values": to_py_list(bg_gmaxrb),
+        "laser_g_values": to_py_list(laser_g),
+        "bg_g_values": to_py_list(bg_g),
+        "laser_local_contrast_g_values": to_py_list(laser_lc_g),
+        "bg_local_contrast_g_values": to_py_list(bg_lc_g),
+        "laser_local_contrast_exg_values": to_py_list(laser_lc_exg),
+        "bg_local_contrast_exg_values": to_py_list(bg_lc_exg),
+        "roi_profile_g_mean_by_y": to_py_list(roi_profile_g),
+        "laser_count": int(laser_g.size),
+        "bg_count": int(bg_g.size),
+        "roi_count": roi_count,
+    }
+
+
+def build_row(
+    run_id: str,
+    frame_id: int,
+    frame_key: str,
+    raw_path: str,
+    roi: tuple[int, int, int, int],
+    has_laser: bool,
+    metric_sets: dict,
+) -> dict:
+    x0, y0, x1, y1 = roi
+    return {
+        "run_id": run_id,
+        "frame_id": frame_id,
+        "frame_key": frame_key,
+        "raw_frame_path": raw_path,
+        "has_laser": has_laser,
+        "roi_x0": int(x0),
+        "roi_y0": int(y0),
+        "roi_x1": int(x1),
+        "roi_y1": int(y1),
+        "roi_width": int(max(0, x1 - x0)),
+        "roi_height": int(max(0, y1 - y0)),
+        "roi_count": int(metric_sets.get("roi_count", 0)),
+        "laser_count": int(metric_sets.get("laser_count", 0)),
+        "bg_count": int(metric_sets.get("bg_count", 0)),
+        "laser_exg_values": metric_sets.get("laser_exg_values", []),
+        "bg_exg_values": metric_sets.get("bg_exg_values", []),
+        "laser_gmaxrb_values": metric_sets.get("laser_gmaxrb_values", []),
+        "bg_gmaxrb_values": metric_sets.get("bg_gmaxrb_values", []),
+        "laser_g_values": metric_sets.get("laser_g_values", []),
+        "bg_g_values": metric_sets.get("bg_g_values", []),
+        "laser_local_contrast_g_values": metric_sets.get("laser_local_contrast_g_values", []),
+        "bg_local_contrast_g_values": metric_sets.get("bg_local_contrast_g_values", []),
+        "laser_local_contrast_exg_values": metric_sets.get("laser_local_contrast_exg_values", []),
+        "bg_local_contrast_exg_values": metric_sets.get("bg_local_contrast_exg_values", []),
+        "roi_profile_g_mean_by_y": metric_sets.get("roi_profile_g_mean_by_y", []),
+    }
+
+
+def main() -> int:
+    try:
+        payload = read_payload()
+        run_dir_raw = payload.get("runDir") or payload.get("outDir")
+        if not run_dir_raw or not str(run_dir_raw).strip():
+            raise RuntimeError("Ожидался runDir (или outDir) в payload.")
+
+        run_dir = Path(str(run_dir_raw).strip())
+        run_id = str(payload.get("runId") or run_dir.name).strip()
+        ann_name = str(payload.get("annotationsFileName") or "tuner_points_annotations.json").strip()
+        output_name = str(payload.get("outputFileName") or "points_analysis.parquet").strip()
+
+        ann_path = run_dir / ann_name
+        out_path = run_dir / output_name
+
+        annotations = load_json(ann_path)
+        frames_list = annotations.get("frames", [])
+        polygons_list = annotations.get("polygons", [])
+        roi_meta = (annotations.get("meta") or {}).get("roi")
+
+        poly_by_frame_id: dict[int, list] = {}
+        for poly in polygons_list:
+            fid = poly.get("frameId")
+            if fid is not None and poly.get("isComplete"):
+                pts = poly.get("points", [])
+                if len(pts) >= 3:
+                    poly_by_frame_id.setdefault(int(fid), []).append(pts)
+
+        rows: list[dict] = []
+        errors: list[str] = []
+
+        for frame_info in frames_list:
+            fid = frame_info.get("id")
+            if fid is None:
+                continue
+            fid = int(fid)
+            frame_key = frame_info.get("frameKey") or frame_info.get("label") or ""
+            raw_path = frame_info.get("rawFramePath") or ""
+
+            if not raw_path or not Path(raw_path).is_file():
+                errors.append(f"frame {fid}: файл не найден: {raw_path}")
+                continue
+
+            img = cv2.imread(raw_path, cv2.IMREAD_COLOR)
+            if img is None:
+                errors.append(f"frame {fid}: не удалось прочитать: {raw_path}")
+                continue
+
+            h, w = img.shape[:2]
+            roi = compute_roi_rect(h, w, roi_meta)
+
+            polygon_points_list = poly_by_frame_id.get(fid)
+            has_laser = polygon_points_list is not None and len(polygon_points_list) > 0
+
+            if has_laser:
+                combined_mask = np.zeros((h, w), dtype=np.uint8)
+                for pts in polygon_points_list:
+                    m = build_polygon_mask(h, w, pts)
+                    combined_mask = cv2.bitwise_or(combined_mask, m)
+                metric_sets = extract_frame_metric_sets(img, roi, combined_mask)
+            else:
+                metric_sets = extract_frame_metric_sets(img, roi, None)
+
+            row = build_row(
+                run_id=run_id,
+                frame_id=fid,
+                frame_key=frame_key,
+                raw_path=raw_path,
+                roi=roi,
+                has_laser=has_laser,
+                metric_sets=metric_sets,
+            )
+            rows.append(row)
+
+        try:
+            import pandas as pd
+        except Exception as exc:
+            raise RuntimeError(
+                "Для экспорта в Parquet нужен pandas + pyarrow. "
+                "Установите: pip install pandas pyarrow"
+            ) from exc
+
+        df = pd.DataFrame(rows)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        df.to_parquet(out_path, index=False, engine="pyarrow")
+
+        result = {
+            "ok": True,
+            "runId": run_id,
+            "annotationsPath": str(ann_path),
+            "outputPath": str(out_path),
+            "rowsCount": len(rows),
+            "framesTotal": len(frames_list),
+            "framesWithLaser": sum(1 for r in rows if r.get("has_laser")),
+            "framesBackground": sum(1 for r in rows if not r.get("has_laser")),
+        }
+        if errors:
+            result["warnings"] = errors[:20]
+
+        sys.stdout.write(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        sys.stdout.write(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

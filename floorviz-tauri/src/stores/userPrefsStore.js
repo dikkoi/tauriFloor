@@ -23,6 +23,7 @@ export const DEFAULT_VIZ_PREFS = {
 
 /** Параметры cv_analyze_selected.py — как в CVTab (camelCase). */
 export const DEFAULT_CV_ANALYZE_SETTINGS = {
+  frameStride: 1,
   roiCenterWidthPercent: 40,
   roiYStartPercent: 0,
   roiYEndPercent: 100,
