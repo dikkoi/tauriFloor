@@ -207,6 +207,12 @@ struct CvAnalyzeVideosRequest {
     initial_calibration_frame_count: i32,
     #[serde(default = "default_max_mae_mm")]
     max_mean_abs_error_center_distance_mm: f64,
+    /// Пользовательское булево правило маски лазера.
+    #[serde(default)]
+    laser_pixel_rule: String,
+    /// Запасное текстовое правило, если основное пустое или не применилось.
+    #[serde(default)]
+    laser_fallback_rule: String,
 }
 
 fn default_roi_center_width_pct() -> f64 {
@@ -1657,6 +1663,8 @@ fn build_cv_analyze_payload_json(
         "saveDebugPngBad": request.save_debug_png_bad,
         "saveDebugMask": request.save_debug_mask,
         "saveDebugVideo": request.save_debug_video,
+        "laserPixelRule": request.laser_pixel_rule,
+        "laserFallbackRule": request.laser_fallback_rule,
     }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))
 }
@@ -4132,6 +4140,27 @@ fn evaluate_cv_parquet_rule(request: CvEvaluateRuleRequest) -> Result<CvEvaluate
         .map_err(|e| format!("Не удалось разобрать ответ оценки правила: {}", e))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidateLaserRuleRequest {
+    rule_text: String,
+    #[serde(default)]
+    fallback_rule_text: String,
+}
+
+#[tauri::command]
+fn validate_cv_laser_rule(request: ValidateLaserRuleRequest) -> Result<serde_json::Value, String> {
+    let script_path = resolve_python_script("cv_validate_laser_rule.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "ruleText": request.rule_text,
+        "fallbackRuleText": request.fallback_rule_text,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать validate: {}", e))?;
+    let raw = run_python_script(&script_path, &payload)?;
+    serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ validate: {} | raw={}", e, raw.trim()))
+}
+
 #[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
@@ -4250,6 +4279,7 @@ pub fn run() {
             build_cv_metrics_roc_pr,
             build_cv_decision_tree,
             evaluate_cv_parquet_rule,
+            validate_cv_laser_rule,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

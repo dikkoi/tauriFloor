@@ -1282,6 +1282,26 @@ export function CVTab() {
     imageCacheRef.current = new Map();
     setThumbVersion((v) => v + 1);
     try {
+      const ruleTrim = (analyzeSettings.laserPixelRule || "").trim();
+      const fbTrim = (analyzeSettings.laserFallbackRule || "").trim();
+      if (ruleTrim || fbTrim) {
+        try {
+          const vr = await invoke("validate_cv_laser_rule", {
+            request: { ruleText: ruleTrim, fallbackRuleText: fbTrim },
+          });
+          if (vr && vr.ok === false) {
+            resetCvAnalysisJob();
+            setCvAnalysisStatus("error");
+            setStatusLine(`Правило маски: ошибка • ${String(vr.error || "parse")}`);
+            return;
+          }
+        } catch (ve) {
+          resetCvAnalysisJob();
+          setCvAnalysisStatus("error");
+          setStatusLine(`Проверка правила: ${String(ve?.message ?? ve)}`);
+          return;
+        }
+      }
       const request = {
         selectedPaths,
         ...analyzeSettings,
@@ -1360,6 +1380,26 @@ export function CVTab() {
     imageCacheRef.current = new Map();
     setThumbVersion((v) => v + 1);
     try {
+      const ruleTrim = (analyzeSettings.laserPixelRule || "").trim();
+      const fbTrim = (analyzeSettings.laserFallbackRule || "").trim();
+      if (ruleTrim || fbTrim) {
+        try {
+          const vr = await invoke("validate_cv_laser_rule", {
+            request: { ruleText: ruleTrim, fallbackRuleText: fbTrim },
+          });
+          if (vr && vr.ok === false) {
+            resetCvAnalysisJob();
+            setCvAnalysisStatus("error");
+            setStatusLine(`Правило маски: ошибка • ${String(vr.error || "parse")}`);
+            return;
+          }
+        } catch (ve) {
+          resetCvAnalysisJob();
+          setCvAnalysisStatus("error");
+          setStatusLine(`Проверка правила: ${String(ve?.message ?? ve)}`);
+          return;
+        }
+      }
       const request = {
         selectedPaths,
         ...analyzeSettings,
@@ -3018,28 +3058,74 @@ export function CVTab() {
                   }
                 />
               </label>
-              <label className="cvField">
-                <span>MIN_G (мин. зелёный)</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={255}
-                  value={analyzeSettings.minG}
-                  onChange={(e) => setCvAnalyzeSettings((p) => ({ ...p, minG: Number(e.target.value) }))}
-                />
-              </label>
-              <label className="cvField">
-                <span>Порог ExG</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={500}
-                  value={analyzeSettings.exgThreshold}
-                  onChange={(e) =>
-                    setCvAnalyzeSettings((p) => ({ ...p, exgThreshold: Number(e.target.value) }))
-                  }
-                />
-              </label>
+              <div className="cvLaserRulesRow" style={{ gridColumn: "1 / -1" }}>
+                <div className="cvLaserRulesRow__fields cvField">
+                  <span style={{ display: "block", marginBottom: 6, fontWeight: 600 }}>Основное правило маски</span>
+                  <textarea
+                    value={analyzeSettings.laserPixelRule ?? ""}
+                    onChange={(e) =>
+                      setCvAnalyzeSettings((p) => ({ ...p, laserPixelRule: e.target.value }))
+                    }
+                    placeholder=""
+                    rows={4}
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      fontSize: 13,
+                      fontFamily: "inherit",
+                    }}
+                  />
+                  <span style={{ display: "block", marginTop: 12, marginBottom: 6, fontWeight: 600 }}>
+                    Запасное правило (если основное пустое или не применилось)
+                  </span>
+                  <textarea
+                    value={analyzeSettings.laserFallbackRule ?? ""}
+                    onChange={(e) =>
+                      setCvAnalyzeSettings((p) => ({ ...p, laserFallbackRule: e.target.value }))
+                    }
+                    placeholder=""
+                    rows={4}
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      fontSize: 13,
+                      fontFamily: "inherit",
+                    }}
+                  />
+                </div>
+                <aside
+                  className="cvLaserRulesRow__help"
+                  style={{
+                    fontSize: 12,
+                    lineHeight: 1.45,
+                    color: "var(--cv-muted, #64748b)",
+                    borderLeft: "1px solid var(--cv-border, rgba(148,163,184,0.35))",
+                    overflowY: "auto",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, color: "inherit", marginBottom: 8 }}>Справка по правилам</div>
+                  <p style={{ margin: "0 0 8px" }}>
+                    Сначала пробуется основное правило, затем запасное. Если оба не сработали — аварийная маска{" "}
+                    <code style={{ fontSize: 11 }}>(minG + порог ExG | ядро)</code> по числам minG и exgThreshold ниже.
+                  </p>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>Метрики (Parquet)</div>
+                  <p style={{ margin: "0 0 8px", fontFamily: "ui-monospace, monospace", fontSize: 11 }}>
+                    exg, g, gmaxrb, local_contrast_g, local_contrast_exg, hue, g_norm, lab_a, intensity, grad_mag
+                  </p>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>Только анализ ROI (видео)</div>
+                  <p style={{ margin: "0 0 8px", fontFamily: "ui-monospace, monospace", fontSize: 11 }}>r, b</p>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>Человеческий ввод</div>
+                  <p style={{ margin: "0 0 8px" }}>
+                    Префикс <code>IF</code>, связки <code>AND</code> / <code>OR</code>, символы ≤ ≥. Подстановки: LAB a*, HSV Hue, ExG, G (raw), Intensity, … — как в дереве решений.
+                  </p>
+                  <div style={{ fontWeight: 600, marginBottom: 4 }}>Синтаксис</div>
+                  <p style={{ margin: "0 0 8px" }}>
+                    Скобки, сравнения <code>&lt;= &gt;= &lt; &gt; == !=</code>, логика <code>&amp;</code> (И), <code>|</code>{" "}
+                    (ИЛИ). Число справа: <code>(exg &gt;= 60)</code>. Две метрики: <code>(g &gt;= r)</code>,{" "}
+                    <code>(g &gt;= b)</code>.
+                  </p>
+                </aside>
+              </div>
               <label className="cvField">
                 <span>Мин. пикселей маски</span>
                 <input

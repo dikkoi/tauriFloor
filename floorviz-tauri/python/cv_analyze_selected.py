@@ -264,9 +264,55 @@ class AnalyzeConfig:
     # Shape-фильтр: минимальный aspect ratio (w/h) и площадь компоненты-кандидата.
     min_laser_aspect_ratio: float = 3.0
     min_laser_area: int = 80
+    # Текст основного правила маски; запасной текст — laser_fallback_rule; иначе аварийный (min_g+exg|core).
+    laser_pixel_rule: str = ""
+    laser_fallback_rule: str = ""
 
 
 _cfg = AnalyzeConfig()
+
+# Кэш распарсенных правил (обновляется в apply_config_from_payload)
+_laser_rule_ast_cache = None
+_laser_rule_parse_error: Optional[str] = None
+_laser_fallback_ast_cache = None
+_laser_fallback_parse_error: Optional[str] = None
+
+# Последняя сборка маски (для оверлея)
+_MASK_META: dict = {"mode": "emergency", "short": ""}
+
+
+def _sync_laser_rules_from_config() -> None:
+    global _laser_rule_ast_cache, _laser_rule_parse_error
+    global _laser_fallback_ast_cache, _laser_fallback_parse_error
+    _laser_rule_ast_cache = None
+    _laser_rule_parse_error = None
+    _laser_fallback_ast_cache = None
+    _laser_fallback_parse_error = None
+    t = (_cfg.laser_pixel_rule or "").strip()
+    if t:
+        try:
+            from cv_rule_expression import parse_rule_with_human_normalize
+
+            _laser_rule_ast_cache = parse_rule_with_human_normalize(t)
+        except Exception as e:
+            _laser_rule_parse_error = str(e)
+            print(f"[cv_analyze] laser primary rule parse error: {e}", file=sys.stderr)
+    t2 = (_cfg.laser_fallback_rule or "").strip()
+    if t2:
+        try:
+            from cv_rule_expression import parse_rule_with_human_normalize
+
+            _laser_fallback_ast_cache = parse_rule_with_human_normalize(t2)
+        except Exception as e:
+            _laser_fallback_parse_error = str(e)
+            print(f"[cv_analyze] laser fallback rule parse error: {e}", file=sys.stderr)
+
+
+def _truncate_rule_text(s: str, max_len: int = 72) -> str:
+    s = (s or "").replace("\n", " ").strip()
+    if len(s) <= max_len:
+        return s
+    return s[: max_len - 1] + "…"
 
 
 def apply_config_from_payload(payload: dict) -> None:
@@ -321,8 +367,11 @@ def apply_config_from_payload(payload: dict) -> None:
         core_g_margin=max(0, _i("coreGMargin", 0)),
         min_laser_aspect_ratio=max(0.0, float(payload.get("minLaserAspectRatio", 3.0))),
         min_laser_area=max(0, _i("minLaserArea", 80)),
+        laser_pixel_rule=str(payload.get("laserPixelRule") or "").strip(),
+        laser_fallback_rule=str(payload.get("laserFallbackRule") or "").strip(),
     )
     FRAME_STRIDE = max(1, _i("frameStride", 1))
+    _sync_laser_rules_from_config()
 
 
 # =========================
@@ -584,6 +633,7 @@ def clip_finite(value, default=0.0):
 # -----------------------------------------------------------------------------
 
 def build_mask_and_channels(roi_bgr):
+    global _MASK_META
     b = roi_bgr[:, :, 0].astype(np.int16)
     g = roi_bgr[:, :, 1].astype(np.int16)
     r = roi_bgr[:, :, 2].astype(np.int16)
@@ -597,7 +647,46 @@ def build_mask_and_channels(roi_bgr):
     cond_exg = (g >= mg) & (exg >= et)
     cond_core = (intensity >= 600) & (g >= 230) & (g >= r + gm) & (g >= b + gm)
 
-    mask = (cond_exg | cond_core).astype(np.uint8) * 255
+    emergency_mask = (cond_exg | cond_core).astype(np.uint8) * 255
+    em_short = f"emergency: minG={mg} exg>={et} | core"
+
+    mask = emergency_mask
+    _MASK_META = {"mode": "emergency", "short": em_short}
+
+    primary_txt = (_cfg.laser_pixel_rule or "").strip()
+    fb_txt = (_cfg.laser_fallback_rule or "").strip()
+
+    def _apply_rule_ast(ast, rule_txt: str, mode_key: str) -> bool:
+        global _MASK_META
+        nonlocal mask
+        try:
+            from cv_pixel_metric_maps import compute_metric_maps_lazy
+            from cv_rule_expression import collect_metrics, eval_ast_maps
+
+            metrics = set(collect_metrics(ast))
+            maps = compute_metric_maps_lazy(roi_bgr, metrics)
+            rule_bool = eval_ast_maps(ast, maps)
+            mask = np.asarray(rule_bool, dtype=np.uint8) * 255
+            _MASK_META = {
+                "mode": mode_key,
+                "short": _truncate_rule_text(rule_txt),
+            }
+            return True
+        except Exception as e:
+            print(f"[cv_analyze] laser rule eval error ({mode_key}): {e}", file=sys.stderr)
+            return False
+
+    used = False
+    if primary_txt and _laser_rule_ast_cache is not None:
+        if _apply_rule_ast(_laser_rule_ast_cache, primary_txt, "custom_primary"):
+            used = True
+    if not used and fb_txt and _laser_fallback_ast_cache is not None:
+        if _apply_rule_ast(_laser_fallback_ast_cache, fb_txt, "custom_fallback"):
+            used = True
+    if not used:
+        mask = emergency_mask
+        _MASK_META = {"mode": "emergency", "short": em_short}
+
     mask = cv2.medianBlur(mask, 5)
 
     return mask, r, g, b, exg, intensity
@@ -1314,6 +1403,8 @@ def _make_empty_analysis(h, w, x0, x1, roi_y0, roi_y1, roi_w, roi, mask):
         "band_px": np.nan, "slope_dy_dx": np.nan,
         "bbox": (np.nan, np.nan, np.nan, np.nan),
         "geom": _empty_geom(),
+        "mask_rule_mode": _MASK_META.get("mode", "emergency"),
+        "mask_rule_short": _MASK_META.get("short", ""),
     }
     analysis["plateau_candidate"] = False
     return analysis
@@ -1442,6 +1533,8 @@ def analyze_frame(frame_bgr, timing: Optional[TimingStats] = None):
         "slope_dy_dx": slope_dy_dx,
         "bbox": bbox,
         "geom": geom,
+        "mask_rule_mode": _MASK_META.get("mode", "emergency"),
+        "mask_rule_short": _MASK_META.get("short", ""),
     }
     analysis["plateau_candidate"] = frame_is_plateau_candidate(analysis)
     return analysis
@@ -1502,6 +1595,8 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         cy = int(round(y_mask_median))
         cv2.circle(roi, (cx, cy), 6, (0, 255, 255), -1)
 
+    mmode = analysis.get("mask_rule_mode")
+    mshort = analysis.get("mask_rule_short")
     lines = [
         f"event={event_label}",
         f"status={status_short}",
@@ -1512,6 +1607,8 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         f"band={analysis['band_px']:.1f}" if np.isfinite(analysis["band_px"]) else "band=nan",
         f"resid={geom['resid_std']:.2f}" if np.isfinite(geom["resid_std"]) else "resid=nan",
     ]
+    if mshort:
+        lines.insert(2, f"mask_rule={mmode or '?'}: {mshort}")
     if measure_window is not None:
         lines.append(f"measure_window={measure_window}")
 
@@ -1520,6 +1617,17 @@ def draw_debug_overlay(frame_bgr, analysis, event_label, status_short, measure_w
         cv2.putText(frame, line, (20, y_txt), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 3, cv2.LINE_AA)
         cv2.putText(frame, line, (20, y_txt), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (30, 30, 30), 1, cv2.LINE_AA)
         y_txt += 28
+
+    fh = int(frame.shape[0])
+    if str(status_short).strip().upper() == "OK" and analysis.get("laser_detected"):
+        banner = "LASER LOCKED"
+        bx, by = 20, fh - 36
+        cv2.putText(
+            frame, banner, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (0, 0, 0), 6, cv2.LINE_AA
+        )
+        cv2.putText(
+            frame, banner, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 1.35, (80, 255, 120), 2, cv2.LINE_AA
+        )
 
     return frame
 
@@ -2239,6 +2347,8 @@ def _main_inner():
             "roiYEndPercent": round(_cfg.roi_y_end_frac * 100.0, 4),
             "minG": _cfg.min_g,
             "exgThreshold": _cfg.exg_threshold,
+            "laserPixelRule": _cfg.laser_pixel_rule,
+            "laserFallbackRule": _cfg.laser_fallback_rule,
             "minMaskPixels": _cfg.min_mask_pixels,
             "maxGapFrames": _cfg.max_gap_frames,
             "minEventFrames": _cfg.min_event_frames,

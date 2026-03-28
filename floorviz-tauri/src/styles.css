@@ -188,6 +188,54 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   margin-top: 10px;
 }
 
+/* Правила лазера: поля слева, справка справа на одной строке (не под полями). */
+.cvLaserRulesRow {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 16px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.cvLaserRulesRow__fields {
+  flex: 0 1 520px;
+  min-width: 0;
+  max-width: 560px;
+}
+
+.cvLaserRulesRow__help {
+  flex: 1 1 0;
+  min-width: 220px;
+  min-height: 0;
+  max-height: min(80vh, 520px);
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.65);
+  box-sizing: border-box;
+}
+
+@media (max-width: 900px) {
+  .cvLaserRulesRow {
+    flex-wrap: wrap;
+  }
+
+  .cvLaserRulesRow__fields {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+
+  .cvLaserRulesRow__help {
+    flex: 1 1 100%;
+    border-left: none;
+    border-top: 1px solid var(--cv-border, rgba(148, 163, 184, 0.35));
+    padding-left: 0;
+    padding-top: 12px;
+  }
+}
+
 .cvField {
   display: flex;
   flex-direction: column;
