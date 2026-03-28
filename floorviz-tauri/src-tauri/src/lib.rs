@@ -456,6 +456,38 @@ struct CvDistributionPlotResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct CvDistributionBatchRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    metrics: Option<Vec<String>>,
+    #[serde(default)]
+    max_points_per_class: Option<u32>,
+    #[serde(default)]
+    seed: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDistributionBatchMetricResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<CvDistributionPlotResponse>,
+    error: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDistributionBatchResponse {
+    parquet_path: String,
+    plot_type: String,
+    max_points_per_class: u32,
+    results: HashMap<String, CvDistributionBatchMetricResult>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CvScatter2dRequest {
     run_dir: String,
     #[serde(default)]
@@ -3288,56 +3320,8 @@ fn build_cv_histograms_batch(request: CvHistogramBatchRequest) -> Result<CvHisto
     })
 }
 
-#[tauri::command]
-fn build_cv_distribution_plot(request: CvDistributionPlotRequest) -> Result<CvDistributionPlotResponse, String> {
-    let cv_root = resolve_cv_root_dir()?;
-    let run_dir_str = request.run_dir.trim();
-    if run_dir_str.is_empty() {
-        return Err("Пустой runDir.".to_string());
-    }
-    let run_dir = PathBuf::from(run_dir_str);
-    if !run_dir.is_dir() {
-        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
-    }
-    if !path_is_under_dir(&run_dir, &cv_root) {
-        return Err("runDir должен быть внутри openCV/.".to_string());
-    }
-
-    let parquet_name = request
-        .parquet_file_name
-        .unwrap_or_else(|| "points_analysis.parquet".to_string());
-    let metric = request.metric.unwrap_or_else(|| "exg".to_string());
-    let plot_type = request.plot_type.unwrap_or_else(|| "box".to_string());
-    let default_max_points = if plot_type.eq_ignore_ascii_case("violin") {
-        100_000
-    } else {
-        120_000
-    };
-    let max_points_per_class = request
-        .max_points_per_class
-        .unwrap_or(default_max_points)
-        .clamp(1_000, 200_000);
-    let seed = request.seed.unwrap_or(42);
-
-    let script_path = resolve_python_script("cv_parquet_distribution_plot.py")?;
-    let payload = serde_json::to_string(&serde_json::json!({
-        "runDir": run_dir.to_string_lossy().to_string(),
-        "parquetFileName": parquet_name,
-        "metric": metric,
-        "plotType": plot_type,
-        "maxPointsPerClass": max_points_per_class,
-        "seed": seed,
-    }))
-    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
-
-    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
-    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
-        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
-    let ok = parsed
-        .get("ok")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !ok {
+fn parse_distribution_plot_value(parsed: &serde_json::Value) -> Result<CvDistributionPlotResponse, String> {
+    if let Some(false) = parsed.get("ok").and_then(|v| v.as_bool()) {
         let err = parsed
             .get("error")
             .and_then(|v| v.as_str())
@@ -3433,6 +3417,190 @@ fn build_cv_distribution_plot(request: CvDistributionPlotRequest) -> Result<CvDi
         bg_n_raw,
         laser_n_sampled,
         bg_n_sampled,
+    })
+}
+
+#[tauri::command]
+fn build_cv_distribution_plot(request: CvDistributionPlotRequest) -> Result<CvDistributionPlotResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let metric = request.metric.unwrap_or_else(|| "exg".to_string());
+    let plot_type = request.plot_type.unwrap_or_else(|| "box".to_string());
+    let default_max_points = if plot_type.eq_ignore_ascii_case("violin") {
+        100_000
+    } else {
+        120_000
+    };
+    let max_points_per_class = request
+        .max_points_per_class
+        .unwrap_or(default_max_points)
+        .clamp(1_000, 200_000);
+    let seed = request.seed.unwrap_or(42);
+
+    let script_path = resolve_python_script("cv_parquet_distribution_plot.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "metric": metric,
+        "plotType": plot_type,
+        "maxPointsPerClass": max_points_per_class,
+        "seed": seed,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    parse_distribution_plot_value(&parsed)
+}
+
+#[tauri::command]
+fn build_cv_distribution_batch(request: CvDistributionBatchRequest) -> Result<CvDistributionBatchResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let max_points_per_class = request.max_points_per_class.unwrap_or(120_000).clamp(1_000, 200_000);
+    let seed = request.seed.unwrap_or(42);
+
+    let metrics_json = serde_json::to_value(&request.metrics)
+        .map_err(|e| format!("metrics: {}", e))?;
+    let script_path = resolve_python_script("cv_parquet_distribution_plot.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "batch": true,
+        "metrics": metrics_json,
+        "maxPointsPerClass": max_points_per_class,
+        "seed": seed,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let raw_len = raw.len();
+    if raw_len > 2_000_000 {
+        eprintln!(
+            "[build_cv_distribution_batch] большой ответ Python: {} байт",
+            raw_len
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка пакетного построения распределений.");
+        return Err(err.to_string());
+    }
+
+    let parquet_path = parsed
+        .get("parquetPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let plot_type = parsed
+        .get("plotType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("box")
+        .to_string();
+    let max_out = parsed
+        .get("maxPointsPerClass")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as u32)
+        .unwrap_or(max_points_per_class);
+
+    let arr = parsed
+        .get("metrics")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Ответ batch: нет массива metrics".to_string())?;
+
+    let mut results: HashMap<String, CvDistributionBatchMetricResult> = HashMap::new();
+    for item in arr {
+        let metric = item
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if metric.is_empty() {
+            continue;
+        }
+        if let Some(false) = item.get("ok").and_then(|v| v.as_bool()) {
+            let err = item
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ошибка метрики")
+                .to_string();
+            results.insert(
+                metric,
+                CvDistributionBatchMetricResult {
+                    ok: false,
+                    data: None,
+                    error: err,
+                },
+            );
+            continue;
+        }
+        match parse_distribution_plot_value(item) {
+            Ok(data) => {
+                results.insert(
+                    metric,
+                    CvDistributionBatchMetricResult {
+                        ok: true,
+                        data: Some(data),
+                        error: String::new(),
+                    },
+                );
+            }
+            Err(e) => {
+                results.insert(
+                    metric,
+                    CvDistributionBatchMetricResult {
+                        ok: false,
+                        data: None,
+                        error: e,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(CvDistributionBatchResponse {
+        parquet_path,
+        plot_type,
+        max_points_per_class: max_out,
+        results,
     })
 }
 
@@ -3691,6 +3859,7 @@ pub fn run() {
             build_cv_histograms_batch,
             stat_cv_parquet_file,
             build_cv_distribution_plot,
+            build_cv_distribution_batch,
             build_cv_scatter2d,
             compute_supporting_plane,
             compute_optimal_leveling_plane,

@@ -54,3 +54,59 @@ export function buildHistogramCacheKey(runKey, snapshotId, metric, bins) {
   const m = String(metric || "").trim().toLowerCase();
   return `${runKey}|${snapshotId}|${m}|${b}`;
 }
+
+/** Селекты Distribution: тот же порядок, что гистограмма (включая profile/scalar). */
+export const CV_DISTRIBUTION_METRICS = CV_HISTOGRAM_METRICS;
+
+export const CV_DISTRIBUTION_METRIC_VALUES = CV_HISTOGRAM_METRIC_VALUES;
+
+const SCATTER_EXCLUDED = new Set([
+  "component_aspect_ratio",
+  "fwhm_vertical_profile_g",
+  "vertical_profile_g",
+]);
+
+/** Метрики, допустимые для Scatter 2D (пиксельные колонки в parquet). */
+export const CV_SCATTER_PIXEL_METRICS = CV_HISTOGRAM_METRICS.filter(
+  (m) => !SCATTER_EXCLUDED.has(m.value)
+);
+
+export const CV_SCATTER_PIXEL_METRIC_VALUES = CV_SCATTER_PIXEL_METRICS.map((m) => m.value);
+
+/** 1000..200000 — как в Python distribution */
+export function clampDistMaxPoints(n, plotType) {
+  const x = Number(n);
+  const def = plotType === "violin" ? 100000 : 120000;
+  if (!Number.isFinite(x)) return def;
+  return Math.max(1000, Math.min(200000, Math.round(x)));
+}
+
+/** 1000..150000 — как в scatter2d Python */
+export function clampScatterMaxPoints(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return 100000;
+  return Math.max(1000, Math.min(150000, Math.round(x)));
+}
+
+/**
+ * Ключ кеша распределения: run|snapshot|metric|plotType|maxPts
+ */
+export function buildDistCacheKey(runKey, snapshotId, metric, plotType, maxPointsPerClass) {
+  const m = String(metric || "").trim().toLowerCase();
+  const pt = String(plotType || "box").trim().toLowerCase();
+  const mp = clampDistMaxPoints(maxPointsPerClass, pt);
+  return `${runKey}|${snapshotId}|${m}|${pt}|${mp}`;
+}
+
+/**
+ * Ключ кеша scatter: run|snapshot|x|y|maxPts
+ */
+export function buildScatterCacheKey(runKey, snapshotId, xMetric, yMetric, maxPointsPerClass) {
+  const x = String(xMetric || "").trim().toLowerCase();
+  const y = String(yMetric || "").trim().toLowerCase();
+  const mp = clampScatterMaxPoints(maxPointsPerClass);
+  return `${runKey}|${snapshotId}|${x}|${y}|${mp}`;
+}
+
+/** Kill-switch для кнопки пакетного distribution (box-only batch). */
+export const ENABLE_DIST_BATCH = true;

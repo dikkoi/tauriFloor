@@ -19,6 +19,15 @@ import {
   clampHistBins,
   formatParquetSnapshotId,
   getHistogramRunKey,
+  CV_DISTRIBUTION_METRICS,
+  CV_DISTRIBUTION_METRIC_VALUES,
+  CV_SCATTER_PIXEL_METRICS,
+  CV_SCATTER_PIXEL_METRIC_VALUES,
+  buildDistCacheKey,
+  buildScatterCacheKey,
+  clampDistMaxPoints,
+  clampScatterMaxPoints,
+  ENABLE_DIST_BATCH,
 } from "@/cvHistogramMetrics";
 
 const Plot = React.lazy(() => import("./PlotlyLazy"));
@@ -461,13 +470,14 @@ export function CVTab() {
 
   const [distExpanded, setDistExpanded] = useState(false);
   const [distLoading, setDistLoading] = useState(false);
+  const [distBatchLoading, setDistBatchLoading] = useState(false);
   const [distMetric, setDistMetric] = useState("exg");
   const [distPlotType, setDistPlotType] = useState("box");
   const [distShowLaser, setDistShowLaser] = useState(true);
   const [distShowBg, setDistShowBg] = useState(true);
   const [distMaxPoints, setDistMaxPoints] = useState(120000);
-  const [distResult, setDistResult] = useState(null);
-  const [distError, setDistError] = useState("");
+  /** Кеш распределений: ключ buildDistCacheKey → { status, data?, error? } */
+  const [distCache, setDistCache] = useState(() => ({}));
   const [scatterExpanded, setScatterExpanded] = useState(false);
   const [scatterLoading, setScatterLoading] = useState(false);
   const [scatterXMetric, setScatterXMetric] = useState("exg");
@@ -475,8 +485,28 @@ export function CVTab() {
   const [scatterMaxPoints, setScatterMaxPoints] = useState(100000);
   const [scatterShowLaser, setScatterShowLaser] = useState(true);
   const [scatterShowBg, setScatterShowBg] = useState(true);
-  const [scatterResult, setScatterResult] = useState(null);
-  const [scatterError, setScatterError] = useState("");
+  /** Кеш scatter: ключ buildScatterCacheKey → { status, data?, error? } */
+  const [scatterCache, setScatterCache] = useState(() => ({}));
+
+  const distMaxPointsClamped = useMemo(
+    () => clampDistMaxPoints(distMaxPoints, distPlotType),
+    [distMaxPoints, distPlotType]
+  );
+  const scatterMaxPointsClamped = useMemo(() => clampScatterMaxPoints(scatterMaxPoints), [scatterMaxPoints]);
+  const distFullKey = useMemo(
+    () => buildDistCacheKey(runKey, snapshotId, distMetric, distPlotType, distMaxPointsClamped),
+    [runKey, snapshotId, distMetric, distPlotType, distMaxPointsClamped]
+  );
+  const scatterFullKey = useMemo(
+    () => buildScatterCacheKey(runKey, snapshotId, scatterXMetric, scatterYMetric, scatterMaxPointsClamped),
+    [runKey, snapshotId, scatterXMetric, scatterYMetric, scatterMaxPointsClamped]
+  );
+  const distCacheEntry = distCache[distFullKey];
+  const distResult = distCacheEntry?.status === "success" ? distCacheEntry.data : null;
+  const distError = distCacheEntry?.status === "error" ? distCacheEntry.error : "";
+  const scatterCacheEntry = scatterCache[scatterFullKey];
+  const scatterResult = scatterCacheEntry?.status === "success" ? scatterCacheEntry.data : null;
+  const scatterError = scatterCacheEntry?.status === "error" ? scatterCacheEntry.error : "";
 
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
@@ -496,14 +526,37 @@ export function CVTab() {
   const histReqGenRef = useRef(0);
   const histBatchReqGenRef = useRef(0);
   const histViewKeyRef = useRef("");
+  const distCacheRef = useRef({});
+  const distReqGenRef = useRef(0);
+  const distBatchReqGenRef = useRef(0);
+  const distViewKeyRef = useRef("");
+  const scatterCacheRef = useRef({});
+  const scatterReqGenRef = useRef(0);
+  const scatterViewKeyRef = useRef("");
 
   useEffect(() => {
     histCacheRef.current = histCache;
   }, [histCache]);
 
   useEffect(() => {
+    distCacheRef.current = distCache;
+  }, [distCache]);
+
+  useEffect(() => {
+    scatterCacheRef.current = scatterCache;
+  }, [scatterCache]);
+
+  useEffect(() => {
     histViewKeyRef.current = histFullKey;
   }, [histFullKey]);
+
+  useEffect(() => {
+    distViewKeyRef.current = distFullKey;
+  }, [distFullKey]);
+
+  useEffect(() => {
+    scatterViewKeyRef.current = scatterFullKey;
+  }, [scatterFullKey]);
 
   useEffect(() => {
     void refreshParquetStat();
@@ -511,7 +564,24 @@ export function CVTab() {
 
   useEffect(() => {
     setHistCache({});
+    setDistCache({});
+    setScatterCache({});
   }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
+
+  /** Очистка status при смене ключа dist/scatter, если для нового ключа нет успешной записи в кеше. */
+  useEffect(() => {
+    const e = distCache[distFullKey];
+    if (!e || e.status !== "success") {
+      setStatusLine("");
+    }
+  }, [distFullKey, distCache, setStatusLine]);
+
+  useEffect(() => {
+    const e = scatterCache[scatterFullKey];
+    if (!e || e.status !== "success") {
+      setStatusLine("");
+    }
+  }, [scatterFullKey, scatterCache, setStatusLine]);
 
   useEffect(() => {
     if (!frames.length) {
@@ -1550,92 +1620,257 @@ export function CVTab() {
     }
   }, [lastAnalyzeOutDir, runKey, snapshotId, histBinsClamped, setStatusLine]);
 
-  const handleBuildDistribution = useCallback(async () => {
-    if (!lastAnalyzeOutDir) {
-      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
-      return;
-    }
-    setDistLoading(true);
-    setDistError("");
-    try {
-      setStatusLine(`${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: читаю Parquet…`);
-      const result = await invoke("build_cv_distribution_plot", {
-        request: {
-          runDir: lastAnalyzeOutDir,
-          parquetFileName: "points_analysis.parquet",
-          metric: distMetric,
-          plotType: distPlotType,
-          maxPointsPerClass: Math.max(
-            1000,
-            Math.min(200000, Number(distMaxPoints) || (distPlotType === "violin" ? 100000 : 120000))
-          ),
-        },
-      });
-      setDistResult(result);
-      if (result?.plotAvailable === false) {
-        setStatusLine(
-          `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: n/a • ${String(result?.reasonMessage || result?.reasonCode || "not available")}`
-        );
-      } else {
-        const laserN = Number(result?.laserNSampled ?? 0);
-        const bgN = Number(result?.bgNSampled ?? 0);
-        setStatusLine(
-          `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: готово • laser=${laserN} • bg=${bgN}`
-        );
-      }
-    } catch (e) {
-      const msg = String(e?.message ?? e);
-      setDistResult(null);
-      setDistError(msg);
-      setStatusLine(`${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: ошибка • ${msg}`);
-    } finally {
-      setDistLoading(false);
-    }
-  }, [distMaxPoints, distMetric, distPlotType, lastAnalyzeOutDir, setStatusLine]);
+  const DIST_CACHE_MAX = 25;
 
-  const handleBuildScatter = useCallback(async () => {
+  const mergeDistCacheSuccess = useCallback((prev, key, data) => {
+    const next = { ...prev, [key]: { status: "success", data } };
+    let ks = Object.keys(next);
+    while (ks.length > DIST_CACHE_MAX) {
+      const drop = ks[0];
+      delete next[drop];
+      ks = Object.keys(next);
+    }
+    return next;
+  }, []);
+
+  const buildDistributionSingle = useCallback(
+    async (forceRecalculate) => {
+      if (!lastAnalyzeOutDir) {
+        setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+        return;
+      }
+      if (!snapshotId) {
+        setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+        return;
+      }
+      const key = buildDistCacheKey(runKey, snapshotId, distMetric, distPlotType, distMaxPointsClamped);
+      if (!forceRecalculate && distCacheRef.current[key]?.status === "success") {
+        setStatusLine(
+          `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: уже в кеше • maxPts=${distMaxPointsClamped}`
+        );
+        return;
+      }
+      const gen = ++distReqGenRef.current;
+      setDistLoading(true);
+      try {
+        setDistCache((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setStatusLine(`${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: читаю Parquet…`);
+        const result = await invoke("build_cv_distribution_plot", {
+          request: {
+            runDir: lastAnalyzeOutDir,
+            parquetFileName: "points_analysis.parquet",
+            metric: distMetric,
+            plotType: distPlotType,
+            maxPointsPerClass: distMaxPointsClamped,
+          },
+        });
+        if (gen !== distReqGenRef.current) return;
+        setDistCache((prev) => mergeDistCacheSuccess(prev, key, result));
+        if (distViewKeyRef.current !== key) return;
+        if (result?.plotAvailable === false) {
+          setStatusLine(
+            `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: n/a • ${String(result?.reasonMessage || result?.reasonCode || "not available")}`
+          );
+        } else {
+          const laserN = Number(result?.laserNSampled ?? 0);
+          const bgN = Number(result?.bgNSampled ?? 0);
+          setStatusLine(
+            `${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: готово • laser=${laserN} • bg=${bgN}`
+          );
+        }
+      } catch (e) {
+        if (gen !== distReqGenRef.current) return;
+        const msg = String(e?.message ?? e);
+        setDistCache((prev) => ({
+          ...prev,
+          [key]: { status: "error", error: msg },
+        }));
+        if (distViewKeyRef.current === key) {
+          setStatusLine(`${String(distPlotType).toUpperCase()} ${String(distMetric).toUpperCase()}: ошибка • ${msg}`);
+        }
+      } finally {
+        if (gen === distReqGenRef.current) setDistLoading(false);
+      }
+    },
+    [
+      lastAnalyzeOutDir,
+      runKey,
+      snapshotId,
+      distMetric,
+      distPlotType,
+      distMaxPointsClamped,
+      mergeDistCacheSuccess,
+      setStatusLine,
+    ]
+  );
+
+  const handleBuildDistribution = useCallback(() => buildDistributionSingle(false), [buildDistributionSingle]);
+
+  const handleRecalculateDistribution = useCallback(() => buildDistributionSingle(true), [buildDistributionSingle]);
+
+  const handleBuildAllDistributions = useCallback(async () => {
+    if (!ENABLE_DIST_BATCH || distPlotType !== "box") return;
     if (!lastAnalyzeOutDir) {
       setStatusLine("Нет папки run: сначала открой или запусти прогон.");
       return;
     }
-    if (!scatterXMetric || !scatterYMetric) {
-      setStatusLine("Выбери X и Y метрики для scatter.");
+    if (!snapshotId) {
+      setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
       return;
     }
-    setScatterLoading(true);
-    setScatterError("");
+    const gen = ++distBatchReqGenRef.current;
+    setDistBatchLoading(true);
     try {
-      setStatusLine(`SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: читаю Parquet…`);
-      const result = await invoke("build_cv_scatter2d", {
+      setStatusLine("Распределения (пакет, box): считаю метрики…");
+      const batch = await invoke("build_cv_distribution_batch", {
         request: {
           runDir: lastAnalyzeOutDir,
           parquetFileName: "points_analysis.parquet",
-          xMetric: scatterXMetric,
-          yMetric: scatterYMetric,
-          maxPointsPerClass: Math.max(1000, Math.min(150000, Number(scatterMaxPoints) || 100000)),
+          metrics: CV_DISTRIBUTION_METRIC_VALUES,
+          maxPointsPerClass: distMaxPointsClamped,
         },
       });
-      setScatterResult(result);
-      if (result?.plotAvailable === false) {
-        setStatusLine(
-          `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: n/a • ${String(result?.reasonMessage || result?.reasonCode || "not available")}`
-        );
-      } else {
-        const laserN = Number(result?.laserNSampled ?? 0);
-        const bgN = Number(result?.bgNSampled ?? 0);
-        setStatusLine(
-          `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: готово • laser=${laserN} • bg=${bgN}`
-        );
+      if (gen !== distBatchReqGenRef.current) return;
+      const results = batch?.results || {};
+      const updates = {};
+      let okN = 0;
+      let errN = 0;
+      for (const metric of CV_DISTRIBUTION_METRIC_VALUES) {
+        const r = results[metric];
+        if (!r) continue;
+        const k = buildDistCacheKey(runKey, snapshotId, metric, "box", distMaxPointsClamped);
+        if (r.ok && r.data) {
+          updates[k] = { status: "success", data: r.data };
+          okN += 1;
+        } else {
+          const err =
+            typeof r.error === "string" && r.error.length ? r.error : "ошибка метрики";
+          updates[k] = { status: "error", error: err };
+          errN += 1;
+        }
       }
+      setDistCache((prev) => {
+        let next = { ...prev, ...updates };
+        let ks = Object.keys(next);
+        while (ks.length > DIST_CACHE_MAX) {
+          const drop = ks[0];
+          delete next[drop];
+          ks = Object.keys(next);
+        }
+        return next;
+      });
+      setStatusLine(`Распределения (пакет, box): готово ${okN}, ошибок ${errN} • maxPts=${distMaxPointsClamped}`);
     } catch (e) {
+      if (gen !== distBatchReqGenRef.current) return;
       const msg = String(e?.message ?? e);
-      setScatterResult(null);
-      setScatterError(msg);
-      setStatusLine(`SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: ошибка • ${msg}`);
+      setStatusLine(`Распределения (пакет): ошибка • ${msg}`);
     } finally {
-      setScatterLoading(false);
+      if (gen === distBatchReqGenRef.current) setDistBatchLoading(false);
     }
-  }, [lastAnalyzeOutDir, scatterMaxPoints, scatterXMetric, scatterYMetric, setStatusLine]);
+  }, [
+    lastAnalyzeOutDir,
+    runKey,
+    snapshotId,
+    distMaxPointsClamped,
+    distPlotType,
+    setStatusLine,
+  ]);
+
+  const buildScatterSingle = useCallback(
+    async (forceRecalculate) => {
+      if (!lastAnalyzeOutDir) {
+        setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+        return;
+      }
+      if (!snapshotId) {
+        setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+        return;
+      }
+      if (!scatterXMetric || !scatterYMetric) {
+        setStatusLine("Выбери X и Y метрики для scatter.");
+        return;
+      }
+      const key = buildScatterCacheKey(
+        runKey,
+        snapshotId,
+        scatterXMetric,
+        scatterYMetric,
+        scatterMaxPointsClamped
+      );
+      if (!forceRecalculate && scatterCacheRef.current[key]?.status === "success") {
+        setStatusLine(
+          `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: уже в кеше • maxPts=${scatterMaxPointsClamped}`
+        );
+        return;
+      }
+      const gen = ++scatterReqGenRef.current;
+      setScatterLoading(true);
+      try {
+        setScatterCache((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setStatusLine(
+          `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: читаю Parquet…`
+        );
+        const result = await invoke("build_cv_scatter2d", {
+          request: {
+            runDir: lastAnalyzeOutDir,
+            parquetFileName: "points_analysis.parquet",
+            xMetric: scatterXMetric,
+            yMetric: scatterYMetric,
+            maxPointsPerClass: scatterMaxPointsClamped,
+          },
+        });
+        if (gen !== scatterReqGenRef.current) return;
+        setScatterCache((prev) => ({ ...prev, [key]: { status: "success", data: result } }));
+        if (scatterViewKeyRef.current !== key) return;
+        if (result?.plotAvailable === false) {
+          setStatusLine(
+            `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: n/a • ${String(result?.reasonMessage || result?.reasonCode || "not available")}`
+          );
+        } else {
+          const laserN = Number(result?.laserNSampled ?? 0);
+          const bgN = Number(result?.bgNSampled ?? 0);
+          setStatusLine(
+            `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: готово • laser=${laserN} • bg=${bgN}`
+          );
+        }
+      } catch (e) {
+        if (gen !== scatterReqGenRef.current) return;
+        const msg = String(e?.message ?? e);
+        setScatterCache((prev) => ({
+          ...prev,
+          [key]: { status: "error", error: msg },
+        }));
+        if (scatterViewKeyRef.current === key) {
+          setStatusLine(
+            `SCATTER ${String(scatterXMetric).toUpperCase()} vs ${String(scatterYMetric).toUpperCase()}: ошибка • ${msg}`
+          );
+        }
+      } finally {
+        if (gen === scatterReqGenRef.current) setScatterLoading(false);
+      }
+    },
+    [
+      lastAnalyzeOutDir,
+      runKey,
+      snapshotId,
+      scatterMaxPointsClamped,
+      scatterXMetric,
+      scatterYMetric,
+      setStatusLine,
+    ]
+  );
+
+  const handleBuildScatter = useCallback(() => buildScatterSingle(false), [buildScatterSingle]);
+
+  const handleRecalculateScatter = useCallback(() => buildScatterSingle(true), [buildScatterSingle]);
 
   useEffect(() => {
     if (Boolean(histResult?.singleSeries)) {
@@ -1644,14 +1879,18 @@ export function CVTab() {
   }, [histResult]);
 
   useEffect(() => {
-    setDistResult(null);
-    setDistError("");
-  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
+    if (!CV_SCATTER_PIXEL_METRIC_VALUES.includes(scatterXMetric)) {
+      setScatterXMetric(CV_SCATTER_PIXEL_METRIC_VALUES[0] ?? "exg");
+    }
+  }, [scatterXMetric]);
 
   useEffect(() => {
-    setScatterResult(null);
-    setScatterError("");
-  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
+    if (!CV_SCATTER_PIXEL_METRIC_VALUES.includes(scatterYMetric)) {
+      const first = CV_SCATTER_PIXEL_METRIC_VALUES[0] ?? "exg";
+      const second = CV_SCATTER_PIXEL_METRIC_VALUES[1] ?? first;
+      setScatterYMetric(scatterXMetric === first ? second : first);
+    }
+  }, [scatterYMetric, scatterXMetric]);
 
   const histChartData = useMemo(() => {
     if (!histResult) return [];
@@ -3647,19 +3886,11 @@ export function CVTab() {
                   <label className="cvField cvHistogramMetric">
                     <span>Метрика</span>
                     <select value={distMetric} onChange={(e) => setDistMetric(e.target.value)}>
-                      <option value="exg">ExG</option>
-                      <option value="gmaxrb">G - max(R,B)</option>
-                      <option value="g">G (raw)</option>
-                      <option value="local_contrast_g">Локальный контраст G</option>
-                      <option value="local_contrast_exg">Локальный контраст ExG</option>
-                      <option value="hue">HSV Hue</option>
-                      <option value="g_norm">Нормализованный G</option>
-                      <option value="lab_a">LAB a*</option>
-                      <option value="intensity">Intensity (R+G+B)</option>
-                      <option value="grad_mag">Gradient magnitude (Sobel)</option>
-                      <option value="component_aspect_ratio">Соотношение сторон компоненты</option>
-                      <option value="fwhm_vertical_profile_g">FWHM вертикального профиля</option>
-                      <option value="vertical_profile_g">Вертикальный профиль G</option>
+                      {CV_DISTRIBUTION_METRICS.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label className="cvField cvHistogramBins">
@@ -3706,9 +3937,42 @@ export function CVTab() {
                     type="button"
                     className="actionBtn actionBtn--ghost"
                     onClick={handleBuildDistribution}
-                    disabled={distLoading || !lastAnalyzeOutDir}
+                    disabled={
+                      distLoading || distBatchLoading || !lastAnalyzeOutDir || !snapshotId
+                    }
                   >
                     {distLoading ? "Строю…" : "Построить график"}
+                  </button>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleRecalculateDistribution}
+                    disabled={
+                      distLoading || distBatchLoading || !lastAnalyzeOutDir || !snapshotId
+                    }
+                    title="Пересчитать текущие параметры, не используя кеш"
+                  >
+                    Пересчитать
+                  </button>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleBuildAllDistributions}
+                    disabled={
+                      !ENABLE_DIST_BATCH ||
+                      distPlotType !== "box" ||
+                      distLoading ||
+                      distBatchLoading ||
+                      !lastAnalyzeOutDir ||
+                      !snapshotId
+                    }
+                    title={
+                      distPlotType !== "box"
+                        ? "Пакетный расчёт только для Box; одиночные графики — по «Построить график»."
+                        : "Построить box для всех метрик списка (один проход по Parquet)"
+                    }
+                  >
+                    {distBatchLoading ? "Пакет…" : "Все метрики"}
                   </button>
                 </div>
 
@@ -3725,7 +3989,9 @@ export function CVTab() {
                           ? `Ошибка: ${distError}`
                           : distResult?.plotAvailable === false
                             ? `N/A: ${String(distResult?.reasonMessage || distResult?.reasonCode || "Для этой метрики график недоступен.")}`
-                            : "Нажми «Построить график» для выбранной метрики."}
+                            : !snapshotId
+                              ? "Нет points_analysis.parquet — сначала выполни «Анализ точек»."
+                              : "Нажми «Построить график» для выбранной метрики (или «Все метрики» при типе Box)."}
                     </div>
                   ) : (
                     <Suspense fallback={<div className="cvThumbsPlaceholder">Загрузка Plotly…</div>}>
@@ -3772,37 +4038,21 @@ export function CVTab() {
                   <label className="cvField cvHistogramMetric">
                     <span>X</span>
                     <select value={scatterXMetric} onChange={(e) => setScatterXMetric(e.target.value)}>
-                      <option value="exg">ExG</option>
-                      <option value="gmaxrb">G - max(R,B)</option>
-                      <option value="g">G (raw)</option>
-                      <option value="local_contrast_g">Локальный контраст G</option>
-                      <option value="local_contrast_exg">Локальный контраст ExG</option>
-                      <option value="hue">HSV Hue</option>
-                      <option value="g_norm">Нормализованный G</option>
-                      <option value="lab_a">LAB a*</option>
-                      <option value="intensity">Intensity (R+G+B)</option>
-                      <option value="grad_mag">Gradient magnitude (Sobel)</option>
-                      <option value="vertical_profile_g">Вертикальный профиль G (n/a)</option>
-                      <option value="component_aspect_ratio">Соотношение сторон компоненты (n/a)</option>
-                      <option value="fwhm_vertical_profile_g">FWHM вертикального профиля (n/a)</option>
+                      {CV_SCATTER_PIXEL_METRICS.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label className="cvField cvHistogramMetric">
                     <span>Y</span>
                     <select value={scatterYMetric} onChange={(e) => setScatterYMetric(e.target.value)}>
-                      <option value="exg">ExG</option>
-                      <option value="gmaxrb">G - max(R,B)</option>
-                      <option value="g">G (raw)</option>
-                      <option value="local_contrast_g">Локальный контраст G</option>
-                      <option value="local_contrast_exg">Локальный контраст ExG</option>
-                      <option value="hue">HSV Hue</option>
-                      <option value="g_norm">Нормализованный G</option>
-                      <option value="lab_a">LAB a*</option>
-                      <option value="intensity">Intensity (R+G+B)</option>
-                      <option value="grad_mag">Gradient magnitude (Sobel)</option>
-                      <option value="vertical_profile_g">Вертикальный профиль G (n/a)</option>
-                      <option value="component_aspect_ratio">Соотношение сторон компоненты (n/a)</option>
-                      <option value="fwhm_vertical_profile_g">FWHM вертикального профиля (n/a)</option>
+                      {CV_SCATTER_PIXEL_METRICS.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label className="cvField cvHistogramBins">
@@ -3836,9 +4086,18 @@ export function CVTab() {
                     type="button"
                     className="actionBtn actionBtn--ghost"
                     onClick={handleBuildScatter}
-                    disabled={scatterLoading || !lastAnalyzeOutDir}
+                    disabled={scatterLoading || !lastAnalyzeOutDir || !snapshotId}
                   >
                     {scatterLoading ? "Строю…" : "Построить Scatter"}
+                  </button>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleRecalculateScatter}
+                    disabled={scatterLoading || !lastAnalyzeOutDir || !snapshotId}
+                    title="Пересчитать текущую пару, не используя кеш"
+                  >
+                    Пересчитать
                   </button>
                 </div>
 
@@ -3855,7 +4114,9 @@ export function CVTab() {
                           ? `Ошибка: ${scatterError}`
                           : scatterResult?.plotAvailable === false
                             ? `N/A: ${String(scatterResult?.reasonMessage || scatterResult?.reasonCode || "Для этой пары метрик scatter недоступен.")}`
-                            : "Нажми «Построить Scatter» для выбранной пары метрик."}
+                            : !snapshotId
+                              ? "Нет points_analysis.parquet — сначала выполни «Анализ точек»."
+                              : "Нажми «Построить Scatter» для выбранной пары метрик."}
                     </div>
                   ) : (
                     <Suspense fallback={<div className="cvThumbsPlaceholder">Загрузка ECharts…</div>}>
