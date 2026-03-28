@@ -663,6 +663,69 @@ struct CvDecisionTreeResponse {
     rules_dropped_count: Option<i32>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvEvaluateRuleRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    seed: Option<u32>,
+    rule_text: String,
+    #[serde(default)]
+    max_samples_per_class: Option<u32>,
+    #[serde(default)]
+    eval_split: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvEvaluateRuleResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_pos: Option<i32>,
+    #[serde(default)]
+    parquet_path: Option<String>,
+    #[serde(default)]
+    metrics_used: Option<Vec<String>>,
+    #[serde(default)]
+    eval_split: Option<String>,
+    #[serde(default)]
+    subsampled: Option<bool>,
+    #[serde(default)]
+    max_samples_per_class: Option<i64>,
+    #[serde(default)]
+    length_mismatch_frames: Option<i32>,
+    #[serde(default)]
+    aligned_rows: Option<i64>,
+    #[serde(default)]
+    skipped_empty_segments: Option<i32>,
+    #[serde(default)]
+    precision: Option<f64>,
+    #[serde(default)]
+    recall: Option<f64>,
+    #[serde(default)]
+    accuracy: Option<f64>,
+    #[serde(default)]
+    f1: Option<f64>,
+    #[serde(default)]
+    n_samples: Option<i64>,
+    #[serde(default)]
+    n_positive: Option<i64>,
+    #[serde(default)]
+    n_predicted_positive: Option<i64>,
+    #[serde(default)]
+    tp: Option<i64>,
+    #[serde(default)]
+    fp: Option<i64>,
+    #[serde(default, rename = "fn")]
+    fn_: Option<i64>,
+    #[serde(default)]
+    tn: Option<i64>,
+}
+
 #[tauri::command]
 fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
     let path = Path::new(folder_path);
@@ -4009,6 +4072,67 @@ fn build_cv_decision_tree(request: CvDecisionTreeRequest) -> Result<CvDecisionTr
 }
 
 #[tauri::command]
+fn evaluate_cv_parquet_rule(request: CvEvaluateRuleRequest) -> Result<CvEvaluateRuleResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let seed = request.seed.unwrap_or(42);
+    let eval_split = request
+        .eval_split
+        .clone()
+        .unwrap_or_else(|| "full".to_string());
+
+    let script_path = resolve_python_script("cv_parquet_evaluate_rule.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "seed": seed,
+        "ruleText": request.rule_text,
+        "maxSamplesPerClass": request.max_samples_per_class,
+        "evalSplit": eval_split,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let raw_len = raw.len();
+    if raw_len > 2_000_000 {
+        eprintln!(
+            "[evaluate_cv_parquet_rule] большой ответ Python: {} байт",
+            raw_len
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка оценки правила.");
+        return Err(err.to_string());
+    }
+
+    serde_json::from_value(parsed)
+        .map_err(|e| format!("Не удалось разобрать ответ оценки правила: {}", e))
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -4125,6 +4249,7 @@ pub fn run() {
             build_cv_scatter2d,
             build_cv_metrics_roc_pr,
             build_cv_decision_tree,
+            evaluate_cv_parquet_rule,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

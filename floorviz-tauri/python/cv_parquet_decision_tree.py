@@ -13,19 +13,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Совпадает с cv_parquet_metrics_roc_pr / scatter2d
-METRIC_TO_COLUMNS = {
-    "exg": ("laser_exg_values", "bg_exg_values"),
-    "gmaxrb": ("laser_gmaxrb_values", "bg_gmaxrb_values"),
-    "g": ("laser_g_values", "bg_g_values"),
-    "local_contrast_g": ("laser_local_contrast_g_values", "bg_local_contrast_g_values"),
-    "local_contrast_exg": ("laser_local_contrast_exg_values", "bg_local_contrast_exg_values"),
-    "hue": ("laser_hue_values", "bg_hue_values"),
-    "g_norm": ("laser_gnorm_values", "bg_gnorm_values"),
-    "lab_a": ("laser_laba_values", "bg_laba_values"),
-    "intensity": ("laser_intensity_values", "bg_intensity_values"),
-    "grad_mag": ("laser_gradmag_values", "bg_gradmag_values"),
-}
+from cv_parquet_pixel_features import (
+    DEFAULT_MAX_SAMPLES_PER_CLASS,
+    METRIC_TO_COLUMNS,
+    build_xy_from_parquet,
+    subsample_xy,
+)
 
 METRIC_LABELS = {
     "exg": "ExG",
@@ -40,9 +33,6 @@ METRIC_LABELS = {
     "grad_mag": "Gradient magnitude (Sobel)",
 }
 
-DEFAULT_MAX_SAMPLES_PER_CLASS = 50_000
-
-
 def read_payload() -> dict:
     if sys.stdin is None or sys.stdin.isatty():
         return {}
@@ -52,137 +42,9 @@ def read_payload() -> dict:
     return json.loads(raw)
 
 
-def parse_list_values(series_values) -> np.ndarray:
-    if not isinstance(series_values, list):
-        return np.array([], dtype=object)
-    rows = []
-    for v in series_values:
-        if v is None:
-            rows.append(np.array([], dtype=np.float32))
-            continue
-        candidate = v
-        if isinstance(candidate, str):
-            s = candidate.strip()
-            if not s:
-                rows.append(np.array([], dtype=np.float32))
-                continue
-            try:
-                candidate = json.loads(s)
-            except Exception:
-                rows.append(np.array([], dtype=np.float32))
-                continue
-        try:
-            arr = np.asarray(candidate, dtype=np.float32).ravel()
-        except Exception:
-            try:
-                candidate = candidate.as_py() if hasattr(candidate, "as_py") else list(candidate)
-                arr = np.asarray(candidate, dtype=np.float32).ravel()
-            except Exception:
-                rows.append(np.array([], dtype=np.float32))
-                continue
-        if arr.size:
-            arr = arr[np.isfinite(arr)]
-        rows.append(arr if arr.size else np.array([], dtype=np.float32))
-    return np.array(rows, dtype=object)
-
-
 def write_json_stdout(obj: Any) -> None:
     b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     sys.stdout.buffer.write(b)
-
-
-def build_xy_from_parquet(
-    df: Any,
-    metrics: Sequence[str],
-) -> Tuple[np.ndarray, np.ndarray, int, int, int]:
-    """
-    Возвращает X (n, n_features), y (n,), length_mismatch_frames, aligned_rows, skipped_empty.
-    """
-    laser_prefix = "laser_"
-    cols_per_metric = []
-    for m in metrics:
-        lc, bc = METRIC_TO_COLUMNS[m]
-        cols_per_metric.append((lc, bc))
-
-    n_frames = len(df)
-    parts_x: List[np.ndarray] = []
-    parts_y: List[np.ndarray] = []
-    length_mismatch_frames = 0
-    skipped_empty = 0
-
-    for fi in range(n_frames):
-        row = df.iloc[fi]
-        for class_idx, prefix in enumerate((laser_prefix, "bg_")):
-            arrays = []
-            for (lc, bc), m in zip(cols_per_metric, metrics):
-                col = lc if prefix == laser_prefix else bc
-                cell = row[col]
-                if cell is None:
-                    arrays.append(np.array([], dtype=np.float32))
-                    continue
-                if isinstance(cell, (list, tuple)):
-                    arr = np.asarray(cell, dtype=np.float32).ravel()
-                else:
-                    try:
-                        arr = np.asarray(cell, dtype=np.float32).ravel()
-                    except Exception:
-                        arrays.append(np.array([], dtype=np.float32))
-                        continue
-                if arr.size:
-                    arr = arr[np.isfinite(arr)]
-                arrays.append(arr if arr.size else np.array([], dtype=np.float32))
-
-            lens = [int(a.size) for a in arrays]
-            if not lens or min(lens) == 0:
-                skipped_empty += 1
-                continue
-            if len(set(lens)) > 1:
-                length_mismatch_frames += 1
-                print(
-                    f"dist_batch: length mismatch frame={fi} class={prefix[:-1]} "
-                    f"metrics_lengths={dict(zip(metrics, lens))}",
-                    file=sys.stderr,
-                )
-            m = min(lens)
-            block = np.column_stack([a[:m] for a in arrays]).astype(np.float64, copy=False)
-            label = 1 if prefix == laser_prefix else 0
-            parts_x.append(block)
-            parts_y.append(np.full(m, label, dtype=np.int32))
-
-    if not parts_x:
-        return (
-            np.empty((0, len(metrics)), dtype=np.float64),
-            np.empty((0,), dtype=np.int32),
-            length_mismatch_frames,
-            0,
-            skipped_empty,
-        )
-
-    X = np.vstack(parts_x)
-    y = np.concatenate(parts_y)
-    aligned_rows = int(X.shape[0])
-    return X, y, length_mismatch_frames, aligned_rows, skipped_empty
-
-
-def subsample_xy(
-    X: np.ndarray, y: np.ndarray, max_per_class: int, seed: int
-) -> Tuple[np.ndarray, np.ndarray, bool]:
-    """Стратифицированное прореживание: не больше max_per_class точек каждого класса."""
-    rng = np.random.default_rng(seed)
-    idx0 = np.where(y == 0)[0]
-    idx1 = np.where(y == 1)[0]
-    sub = False
-    take0 = idx0
-    take1 = idx1
-    if idx0.size > max_per_class:
-        take0 = rng.choice(idx0, size=max_per_class, replace=False)
-        sub = True
-    if idx1.size > max_per_class:
-        take1 = rng.choice(idx1, size=max_per_class, replace=False)
-        sub = True
-    idx = np.concatenate([take0, take1])
-    rng.shuffle(idx)
-    return X[idx], y[idx], sub
 
 
 def path_conditions_to_text(

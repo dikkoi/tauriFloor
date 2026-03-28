@@ -544,6 +544,11 @@ export function CVTab() {
     return o;
   });
 
+  const [ruleEvalText, setRuleEvalText] = useState("");
+  const [ruleEvalSplit, setRuleEvalSplit] = useState("full");
+  const [ruleEvalLoading, setRuleEvalLoading] = useState(false);
+  const [ruleEvalResult, setRuleEvalResult] = useState(null);
+
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
   const previewImgRef = useRef(null);
@@ -1997,6 +2002,43 @@ export function CVTab() {
     dtreeBalanced,
     setStatusLine,
   ]);
+
+  const handleEvaluateRule = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+      return;
+    }
+    if (!snapshotId) {
+      setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+      return;
+    }
+    const text = (ruleEvalText || "").trim();
+    if (!text) {
+      setStatusLine("Введите правило для оценки.");
+      return;
+    }
+    setRuleEvalLoading(true);
+    try {
+      const r = await invoke("evaluate_cv_parquet_rule", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          parquetFileName: "points_analysis.parquet",
+          seed: 42,
+          ruleText: text,
+          evalSplit: ruleEvalSplit,
+        },
+      });
+      setRuleEvalResult(r);
+      const p = r?.precision != null && Number.isFinite(Number(r.precision)) ? Number(r.precision).toFixed(4) : "—";
+      const rec = r?.recall != null && Number.isFinite(Number(r.recall)) ? Number(r.recall).toFixed(4) : "—";
+      setStatusLine(`Правило: готово • P=${p} R=${rec} (${ruleEvalSplit === "test" ? "test 20%" : "полная выборка"})`);
+    } catch (e) {
+      setRuleEvalResult(null);
+      setStatusLine(`Правило: ошибка • ${String(e?.message ?? e)}`);
+    } finally {
+      setRuleEvalLoading(false);
+    }
+  }, [lastAnalyzeOutDir, snapshotId, ruleEvalText, ruleEvalSplit, setStatusLine]);
 
   const rocPrEchartsOption = useMemo(() => {
     if (!rocPrResult?.metrics?.length) return null;
@@ -4304,6 +4346,77 @@ export function CVTab() {
                     Нет правил, прошедших фильтр precision/support, или ещё не обучали.
                   </div>
                 ) : null}
+                <div
+                  style={{
+                    marginTop: 16,
+                    paddingTop: 12,
+                    borderTop: "1px solid rgba(0,0,0,0.1)",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>Своё правило (precision / recall)</div>
+                  <div style={{ fontSize: 12, opacity: 0.85, marginBottom: 8 }}>
+                    Имена метрик: exg, hue, lab_a, g_norm, local_contrast_g, … Синонимы: ExG, Hue, LAB_a. Операторы:{" "}
+                    <code className="cvMono">&amp;</code> (И), <code className="cvMono">|</code> (ИЛИ), скобки.
+                  </div>
+                  <textarea
+                    className="cvMono"
+                    value={ruleEvalText}
+                    onChange={(e) => setRuleEvalText(e.target.value)}
+                    placeholder={'(lab_a <= -0.5) & (hue > 31.5) & (exg > 2.5)'}
+                    rows={3}
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      fontSize: 13,
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid rgba(0,0,0,0.15)",
+                      resize: "vertical",
+                    }}
+                  />
+                  <div
+                    className="cvHistogramControls"
+                    style={{ marginTop: 8, flexWrap: "wrap", gap: "8px 12px", alignItems: "flex-end" }}
+                  >
+                    <label className="cvField cvHistogramBins">
+                      <span>Оценка на</span>
+                      <select value={ruleEvalSplit} onChange={(e) => setRuleEvalSplit(e.target.value)}>
+                        <option value="full">полной выборке (после субсэмпла)</option>
+                        <option value="test">test 20% (как у дерева)</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="actionBtn actionBtn--ghost"
+                      onClick={handleEvaluateRule}
+                      disabled={ruleEvalLoading || !lastAnalyzeOutDir || !snapshotId}
+                    >
+                      {ruleEvalLoading ? "Считаю…" : "Оценить правило"}
+                    </button>
+                  </div>
+                  {ruleEvalResult?.ok !== false &&
+                  ruleEvalResult?.precision != null &&
+                  Number.isFinite(Number(ruleEvalResult.precision)) ? (
+                    <div style={{ marginTop: 10, fontSize: 13 }}>
+                      <div>
+                        Precision: {formatMetric(ruleEvalResult.precision, 4)} • Recall:{" "}
+                        {formatMetric(ruleEvalResult.recall, 4)} • Accuracy: {formatMetric(ruleEvalResult.accuracy, 4)}{" "}
+                        • F1: {formatMetric(ruleEvalResult.f1, 4)}
+                      </div>
+                      <div style={{ marginTop: 4, opacity: 0.9 }}>
+                        n={ruleEvalResult.nSamples ?? "—"} • laser (y=1): {ruleEvalResult.nPositive ?? "—"} • pred
+                        laser: {ruleEvalResult.nPredictedPositive ?? "—"} • eval: {ruleEvalResult.evalSplit ?? "—"}
+                        {ruleEvalResult.subsampled && ruleEvalResult.maxSamplesPerClass
+                          ? ` • субсэмпл до ${Number(ruleEvalResult.maxSamplesPerClass).toLocaleString("ru-RU")}/класс`
+                          : ""}
+                      </div>
+                      <div style={{ marginTop: 4, fontSize: 12, opacity: 0.88 }}>
+                        tp={ruleEvalResult.tp ?? "—"} fp={ruleEvalResult.fp ?? "—"} fn={ruleEvalResult.fn ?? "—"} tn=
+                        {ruleEvalResult.tn ?? "—"}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
               </>
             )}
           </div>
