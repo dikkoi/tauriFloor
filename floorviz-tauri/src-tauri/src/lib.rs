@@ -602,6 +602,14 @@ struct CvDecisionTreeRequest {
     min_leaf_support: Option<u32>,
     #[serde(default)]
     max_rules: Option<u32>,
+    #[serde(default)]
+    rule_selection_mode: Option<String>,
+    #[serde(default)]
+    min_precision: Option<f64>,
+    #[serde(default)]
+    min_recall: Option<f64>,
+    #[serde(default)]
+    baseline_filter: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -614,6 +622,14 @@ struct CvDecisionTreeCondition {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CvDecisionTreeScoreBreakdown {
+    precision: f64,
+    recall: f64,
+    support: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CvDecisionTreeRule {
     rule_index: i32,
     text: String,
@@ -621,6 +637,14 @@ struct CvDecisionTreeRule {
     leaf_precision: f64,
     leaf_recall: f64,
     support: i64,
+    #[serde(default)]
+    score: Option<f64>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    ranking_explanation: Option<String>,
+    #[serde(default)]
+    score_breakdown: Option<CvDecisionTreeScoreBreakdown>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -663,6 +687,8 @@ struct CvDecisionTreeResponse {
     subsampled: Option<bool>,
     #[serde(default)]
     max_samples_per_class: Option<i64>,
+    #[serde(default)]
+    rule_selection_mode: Option<String>,
     #[serde(default)]
     rules: Vec<CvDecisionTreeRule>,
     #[serde(default)]
@@ -4051,6 +4077,10 @@ fn build_cv_decision_tree(request: CvDecisionTreeRequest) -> Result<CvDecisionTr
         "minLeafPrecision": request.min_leaf_precision,
         "minLeafSupport": request.min_leaf_support,
         "maxRules": request.max_rules,
+        "ruleSelectionMode": request.rule_selection_mode,
+        "minPrecision": request.min_precision,
+        "minRecall": request.min_recall,
+        "baselineFilter": request.baseline_filter,
     }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
 

@@ -539,6 +539,7 @@ export function CVTab() {
   const [dtreeMaxDepth, setDtreeMaxDepth] = useState(3);
   const [dtreeMinLeaf, setDtreeMinLeaf] = useState(100);
   const [dtreeBalanced, setDtreeBalanced] = useState(false);
+  const [dtreeRuleMode, setDtreeRuleMode] = useState("balanced");
   const [dtreeMetricSelected, setDtreeMetricSelected] = useState(() => {
     const o = {};
     for (const m of CV_SCATTER_PIXEL_METRICS) {
@@ -2027,6 +2028,7 @@ export function CVTab() {
           maxDepth: dtreeMaxDepth,
           minSamplesLeaf: dtreeMinLeaf,
           classWeight: dtreeBalanced ? "balanced" : "none",
+          ruleSelectionMode: dtreeRuleMode,
         },
       });
       setDtreeResult(r);
@@ -2045,6 +2047,7 @@ export function CVTab() {
     dtreeMaxDepth,
     dtreeMinLeaf,
     dtreeBalanced,
+    dtreeRuleMode,
     setStatusLine,
   ]);
 
@@ -4342,6 +4345,18 @@ export function CVTab() {
                     />
                     <span>Сбалансировать классы (balanced)</span>
                   </label>
+                  <label className="cvField cvHistogramBins">
+                    <span>Режим правил</span>
+                    <select
+                      value={dtreeRuleMode}
+                      onChange={(e) => setDtreeRuleMode(e.target.value)}
+                    >
+                      <option value="precision">Precision (строгий)</option>
+                      <option value="balanced">Balanced (F1)</option>
+                      <option value="coverage">Coverage (P×R)</option>
+                      <option value="pareto">Pareto (граница)</option>
+                    </select>
+                  </label>
                   <button
                     type="button"
                     className="actionBtn actionBtn--ghost"
@@ -4433,7 +4448,18 @@ export function CVTab() {
                         <div style={{ marginTop: 6, opacity: 0.9 }}>
                           Precision: {formatMetric(rule.leafPrecision, 4)} | Recall:{" "}
                           {formatMetric(rule.leafRecall, 4)} • support: {rule.support ?? "—"}
+                          {rule.score != null && Number.isFinite(Number(rule.score)) ? (
+                            <span>
+                              {" "}
+                              • score: {formatMetric(rule.score, 4)}
+                            </span>
+                          ) : null}
                         </div>
+                        {rule.rankingExplanation ? (
+                          <div style={{ marginTop: 4, fontSize: 12, opacity: 0.85 }}>
+                            {rule.rankingExplanation}
+                          </div>
+                        ) : null}
                       </div>
                     ))}
                   </div>
