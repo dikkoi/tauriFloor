@@ -8,6 +8,38 @@ from pathlib import Path
 
 import numpy as np
 
+# Согласовано с floorviz-tauri/src/cvHistogramMetrics.js
+DEFAULT_HISTOGRAM_METRICS = [
+    "exg",
+    "gmaxrb",
+    "g",
+    "local_contrast_g",
+    "local_contrast_exg",
+    "hue",
+    "g_norm",
+    "lab_a",
+    "intensity",
+    "grad_mag",
+    "component_aspect_ratio",
+    "fwhm_vertical_profile_g",
+    "vertical_profile_g",
+]
+
+METRIC_TO_COLUMNS = {
+    "exg": ("laser_exg_values", "bg_exg_values"),
+    "gmaxrb": ("laser_gmaxrb_values", "bg_gmaxrb_values"),
+    "g": ("laser_g_values", "bg_g_values"),
+    "local_contrast_g": ("laser_local_contrast_g_values", "bg_local_contrast_g_values"),
+    "local_contrast_exg": ("laser_local_contrast_exg_values", "bg_local_contrast_exg_values"),
+    "hue": ("laser_hue_values", "bg_hue_values"),
+    "g_norm": ("laser_gnorm_values", "bg_gnorm_values"),
+    "lab_a": ("laser_laba_values", "bg_laba_values"),
+    "intensity": ("laser_intensity_values", "bg_intensity_values"),
+    "grad_mag": ("laser_gradmag_values", "bg_gradmag_values"),
+}
+
+ALLOWED_METRICS = frozenset(DEFAULT_HISTOGRAM_METRICS)
+
 
 def read_payload() -> dict:
     if sys.stdin is None or sys.stdin.isatty():
@@ -88,6 +120,78 @@ def build_na_response(metric: str, parquet_path: Path, bins: int, reason: str) -
     }
 
 
+def clamp_bins(bins: int) -> int:
+    return max(8, min(1024, int(bins)))
+
+
+def compute_histogram_for_metric(df, parquet_path: Path, metric: str, bins: int) -> dict:
+    """Один расчёт; возвращает dict с ok: True (как single-mode)."""
+    metric = str(metric or "").strip().lower()
+    bins = clamp_bins(bins)
+
+    if metric in ("component_aspect_ratio", "fwhm_vertical_profile_g"):
+        return build_na_response(
+            metric=metric,
+            parquet_path=parquet_path,
+            bins=bins,
+            reason="n/a for histogram: metric is scalar per frame, not pixel distribution",
+        )
+    if metric != "vertical_profile_g" and metric not in METRIC_TO_COLUMNS:
+        raise RuntimeError(f"Unsupported metric: {metric}")
+
+    single_series = metric == "vertical_profile_g"
+    if single_series:
+        laser_col = "roi_profile_g_mean_by_y"
+        if laser_col not in df.columns:
+            raise RuntimeError(f"Parquet does not contain column: {laser_col}")
+        laser = parse_values(df[laser_col].tolist())
+        bg = np.array([], dtype=np.float32)
+    else:
+        laser_col, bg_col = METRIC_TO_COLUMNS[metric]
+        if laser_col not in df.columns or bg_col not in df.columns:
+            raise RuntimeError(f"Parquet does not contain columns: {laser_col}/{bg_col}")
+        laser = parse_values(df[laser_col].tolist())
+        bg = parse_values(df[bg_col].tolist())
+    all_vals = (
+        np.concatenate([x for x in [laser, bg] if x.size > 0])
+        if (laser.size > 0 or bg.size > 0)
+        else np.array([], dtype=np.float32)
+    )
+
+    if all_vals.size == 0:
+        edges = np.linspace(-1.0, 1.0, bins + 1, dtype=np.float32)
+    else:
+        lo = float(np.min(all_vals))
+        hi = float(np.max(all_vals))
+        if not math.isfinite(lo) or not math.isfinite(hi):
+            lo, hi = -1.0, 1.0
+        if hi <= lo:
+            hi = lo + 1.0
+        edges = np.linspace(lo, hi, bins + 1, dtype=np.float32)
+
+    laser_counts = histogram_for(laser, edges)
+    bg_counts = histogram_for(bg, edges)
+
+    return {
+        "ok": True,
+        "parquetPath": str(parquet_path),
+        "bins": bins,
+        "edges": edges.astype(np.float64).tolist(),
+        "laserCounts": laser_counts,
+        "bgCounts": bg_counts,
+        "laserN": int(laser.size),
+        "bgN": int(bg.size),
+        "minValue": float(edges[0]),
+        "maxValue": float(edges[-1]),
+        "minExg": float(edges[0]),
+        "maxExg": float(edges[-1]),
+        "metric": metric,
+        "singleSeries": single_series,
+        "histogramAvailable": True,
+        "reason": "",
+    }
+
+
 def main() -> int:
     try:
         payload = read_payload()
@@ -96,9 +200,7 @@ def main() -> int:
             raise RuntimeError("runDir is required")
         run_dir = Path(run_dir_raw)
         parquet_name = str(payload.get("parquetFileName") or "points_analysis.parquet").strip()
-        metric = str(payload.get("metric") or "exg").strip().lower()
-        bins = int(payload.get("bins") or 128)
-        bins = max(8, min(1024, bins))
+        bins = clamp_bins(int(payload.get("bins") or 128))
 
         parquet_path = run_dir / parquet_name
         if not parquet_path.is_file():
@@ -106,80 +208,38 @@ def main() -> int:
 
         import pandas as pd  # type: ignore
 
-        df = pd.read_parquet(parquet_path)
-        metric_to_columns = {
-            "exg": ("laser_exg_values", "bg_exg_values"),
-            "gmaxrb": ("laser_gmaxrb_values", "bg_gmaxrb_values"),
-            "g": ("laser_g_values", "bg_g_values"),
-            "local_contrast_g": ("laser_local_contrast_g_values", "bg_local_contrast_g_values"),
-            "local_contrast_exg": ("laser_local_contrast_exg_values", "bg_local_contrast_exg_values"),
-            "hue": ("laser_hue_values", "bg_hue_values"),
-            "g_norm": ("laser_gnorm_values", "bg_gnorm_values"),
-            "lab_a": ("laser_laba_values", "bg_laba_values"),
-            "intensity": ("laser_intensity_values", "bg_intensity_values"),
-            "grad_mag": ("laser_gradmag_values", "bg_gradmag_values"),
-        }
-        if metric in ("component_aspect_ratio", "fwhm_vertical_profile_g"):
-            out = build_na_response(
-                metric=metric,
-                parquet_path=parquet_path,
-                bins=bins,
-                reason="n/a for histogram: metric is scalar per frame, not pixel distribution",
-            )
+        is_batch = bool(payload.get("batch"))
+        if is_batch:
+            raw_metrics = payload.get("metrics")
+            if isinstance(raw_metrics, list) and len(raw_metrics) > 0:
+                metrics_list = [str(m).strip().lower() for m in raw_metrics]
+            else:
+                metrics_list = list(DEFAULT_HISTOGRAM_METRICS)
+
+            df = pd.read_parquet(parquet_path)
+            results = {}
+            for m in metrics_list:
+                if m not in ALLOWED_METRICS:
+                    results[m] = {"ok": False, "error": f"Unsupported metric: {m}"}
+                    continue
+                try:
+                    results[m] = compute_histogram_for_metric(df, parquet_path, m, bins)
+                except Exception as exc:
+                    results[m] = {"ok": False, "error": str(exc)}
+
+            out = {
+                "ok": True,
+                "batch": True,
+                "parquetPath": str(parquet_path),
+                "bins": bins,
+                "results": results,
+            }
             sys.stdout.write(json.dumps(out, ensure_ascii=False))
             return 0
-        if metric != "vertical_profile_g" and metric not in metric_to_columns:
-            raise RuntimeError(f"Unsupported metric: {metric}")
 
-        single_series = metric == "vertical_profile_g"
-        if single_series:
-            laser_col = "roi_profile_g_mean_by_y"
-            if laser_col not in df.columns:
-                raise RuntimeError(f"Parquet does not contain column: {laser_col}")
-            # ROI vertical profile is single-series by definition in current parquet schema.
-            laser = parse_values(df[laser_col].tolist())
-            bg = np.array([], dtype=np.float32)
-        else:
-            laser_col, bg_col = metric_to_columns[metric]
-            if laser_col not in df.columns or bg_col not in df.columns:
-                raise RuntimeError(f"Parquet does not contain columns: {laser_col}/{bg_col}")
-            laser = parse_values(df[laser_col].tolist())
-            bg = parse_values(df[bg_col].tolist())
-        all_vals = np.concatenate([x for x in [laser, bg] if x.size > 0]) if (laser.size > 0 or bg.size > 0) else np.array([], dtype=np.float32)
-
-        if all_vals.size == 0:
-            edges = np.linspace(-1.0, 1.0, bins + 1, dtype=np.float32)
-        else:
-            lo = float(np.min(all_vals))
-            hi = float(np.max(all_vals))
-            if not math.isfinite(lo) or not math.isfinite(hi):
-                lo, hi = -1.0, 1.0
-            if hi <= lo:
-                hi = lo + 1.0
-            edges = np.linspace(lo, hi, bins + 1, dtype=np.float32)
-
-        laser_counts = histogram_for(laser, edges)
-        bg_counts = histogram_for(bg, edges)
-
-        out = {
-            "ok": True,
-            "parquetPath": str(parquet_path),
-            "bins": bins,
-            "edges": edges.astype(np.float64).tolist(),
-            "laserCounts": laser_counts,
-            "bgCounts": bg_counts,
-            "laserN": int(laser.size),
-            "bgN": int(bg.size),
-            "minValue": float(edges[0]),
-            "maxValue": float(edges[-1]),
-            # Backward compatibility with existing UI fields.
-            "minExg": float(edges[0]),
-            "maxExg": float(edges[-1]),
-            "metric": metric,
-            "singleSeries": single_series,
-            "histogramAvailable": True,
-            "reason": "",
-        }
+        metric = str(payload.get("metric") or "exg").strip().lower()
+        df = pd.read_parquet(parquet_path)
+        out = compute_histogram_for_metric(df, parquet_path, metric, bins)
         sys.stdout.write(json.dumps(out, ensure_ascii=False))
         return 0
     except Exception as exc:

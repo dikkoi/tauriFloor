@@ -1,7 +1,7 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose, Engine as _};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -380,6 +380,42 @@ struct CvHistogramResponse {
     histogram_available: bool,
     single_series: bool,
     reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvParquetStatResponse {
+    path: String,
+    size_bytes: u64,
+    modified_ms: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvHistogramBatchRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    metrics: Option<Vec<String>>,
+    bins: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvHistogramBatchMetricResult {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<CvHistogramResponse>,
+    error: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvHistogramBatchResponse {
+    parquet_path: String,
+    bins: usize,
+    results: HashMap<String, CvHistogramBatchMetricResult>,
 }
 
 #[derive(Deserialize)]
@@ -2956,41 +2992,7 @@ fn export_cv_points_analysis_parquet(
     })
 }
 
-#[tauri::command]
-fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResponse, String> {
-    let cv_root = resolve_cv_root_dir()?;
-    let run_dir_str = request.run_dir.trim();
-    if run_dir_str.is_empty() {
-        return Err("Пустой runDir.".to_string());
-    }
-    let run_dir = PathBuf::from(run_dir_str);
-    if !run_dir.is_dir() {
-        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
-    }
-    if !path_is_under_dir(&run_dir, &cv_root) {
-        return Err("runDir должен быть внутри openCV/.".to_string());
-    }
-
-    let parquet_name = request
-        .parquet_file_name
-        .unwrap_or_else(|| "points_analysis.parquet".to_string());
-    let metric = request
-        .metric
-        .unwrap_or_else(|| "exg".to_string());
-    let bins = request.bins.unwrap_or(128).clamp(8, 1024);
-
-    let script_path = resolve_python_script("cv_parquet_histogram.py")?;
-    let payload = serde_json::to_string(&serde_json::json!({
-        "runDir": run_dir.to_string_lossy().to_string(),
-        "parquetFileName": parquet_name,
-        "metric": metric,
-        "bins": bins,
-    }))
-    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
-
-    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
-    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
-        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+fn parse_histogram_value(parsed: &serde_json::Value) -> Result<CvHistogramResponse, String> {
     let ok = parsed
         .get("ok")
         .and_then(|v| v.as_bool())
@@ -3062,7 +3064,7 @@ fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResp
         .unwrap_or("")
         .to_string();
 
-    let response = CvHistogramResponse {
+    Ok(CvHistogramResponse {
         parquet_path,
         bins,
         edges,
@@ -3077,8 +3079,213 @@ fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResp
         histogram_available,
         single_series,
         reason,
-    };
-    Ok(response)
+    })
+}
+
+#[tauri::command]
+fn stat_cv_parquet_file(
+    run_dir: String,
+    parquet_file_name: Option<String>,
+) -> Result<CvParquetStatResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+    let parquet_name = parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let parquet_path = run_dir.join(&parquet_name);
+    if !parquet_path.is_file() {
+        return Err(format!(
+            "Файл не найден: {}",
+            parquet_path.to_string_lossy()
+        ));
+    }
+    let meta = fs::metadata(&parquet_path)
+        .map_err(|e| format!("Не удалось прочитать метаданные: {}", e))?;
+    let size_bytes = meta.len();
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    Ok(CvParquetStatResponse {
+        path: parquet_path.to_string_lossy().to_string(),
+        size_bytes,
+        modified_ms,
+    })
+}
+
+#[tauri::command]
+fn build_cv_exg_histogram(request: CvHistogramRequest) -> Result<CvHistogramResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let metric = request
+        .metric
+        .unwrap_or_else(|| "exg".to_string());
+    let bins = request.bins.unwrap_or(128).clamp(8, 1024);
+
+    let script_path = resolve_python_script("cv_parquet_histogram.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "metric": metric,
+        "bins": bins,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let raw_len = raw.len();
+    if raw_len > 2_000_000 {
+        eprintln!(
+            "[build_cv_exg_histogram] большой ответ Python: {} байт",
+            raw_len
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    parse_histogram_value(&parsed)
+}
+
+#[tauri::command]
+fn build_cv_histograms_batch(request: CvHistogramBatchRequest) -> Result<CvHistogramBatchResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let bins = request.bins.unwrap_or(128).clamp(8, 1024);
+
+    let script_path = resolve_python_script("cv_parquet_histogram.py")?;
+    let metrics_json = serde_json::to_value(&request.metrics)
+        .map_err(|e| format!("metrics: {}", e))?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "bins": bins,
+        "batch": true,
+        "metrics": metrics_json,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let raw_len = raw.len();
+    if raw_len > 2_000_000 {
+        eprintln!(
+            "[build_cv_histograms_batch] большой ответ Python: {} байт",
+            raw_len
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка пакетного построения гистограмм.");
+        return Err(err.to_string());
+    }
+
+    let parquet_path = parsed
+        .get("parquetPath")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let bins_out = parsed
+        .get("bins")
+        .and_then(|v| v.as_u64())
+        .map(|x| x as usize)
+        .unwrap_or(bins as usize);
+
+    let mut results: HashMap<String, CvHistogramBatchMetricResult> = HashMap::new();
+    if let Some(map) = parsed.get("results").and_then(|v| v.as_object()) {
+        for (metric_key, val) in map.iter() {
+            let metric_lower = metric_key.to_lowercase();
+            let ok_m = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !ok_m {
+                let err = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ошибка метрики")
+                    .to_string();
+                results.insert(
+                    metric_lower,
+                    CvHistogramBatchMetricResult {
+                        ok: false,
+                        data: None,
+                        error: err,
+                    },
+                );
+                continue;
+            }
+            match parse_histogram_value(val) {
+                Ok(data) => {
+                    results.insert(
+                        metric_lower,
+                        CvHistogramBatchMetricResult {
+                            ok: true,
+                            data: Some(data),
+                            error: String::new(),
+                        },
+                    );
+                }
+                Err(e) => {
+                    results.insert(
+                        metric_lower,
+                        CvHistogramBatchMetricResult {
+                            ok: false,
+                            data: None,
+                            error: e,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(CvHistogramBatchResponse {
+        parquet_path,
+        bins: bins_out,
+        results,
+    })
 }
 
 #[tauri::command]
@@ -3481,6 +3688,8 @@ pub fn run() {
             save_cv_tuner_points_json,
             export_cv_points_analysis_parquet,
             build_cv_exg_histogram,
+            build_cv_histograms_batch,
+            stat_cv_parquet_file,
             build_cv_distribution_plot,
             build_cv_scatter2d,
             compute_supporting_plane,

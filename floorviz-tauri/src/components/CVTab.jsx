@@ -12,6 +12,14 @@ import {
 } from "recharts";
 import { useWorkspaceStore, emptyCvAnalysis } from "@/stores/workspaceStore";
 import { useUserPrefsStore } from "@/stores/userPrefsStore";
+import {
+  CV_HISTOGRAM_METRICS,
+  CV_HISTOGRAM_METRIC_VALUES,
+  buildHistogramCacheKey,
+  clampHistBins,
+  formatParquetSnapshotId,
+  getHistogramRunKey,
+} from "@/cvHistogramMetrics";
 
 const Plot = React.lazy(() => import("./PlotlyLazy"));
 const ReactECharts = React.lazy(() => import("./EChartsLazy"));
@@ -311,6 +319,25 @@ export function CVTab() {
     [setStatus]
   );
 
+  const refreshParquetStat = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setParquetStat(null);
+      return;
+    }
+    try {
+      const s = await invoke("stat_cv_parquet_file", {
+        runDir: lastAnalyzeOutDir,
+        parquetFileName: "points_analysis.parquet",
+      });
+      setParquetStat({
+        modifiedMs: Number(s.modifiedMs),
+        sizeBytes: Number(s.sizeBytes),
+      });
+    } catch {
+      setParquetStat(null);
+    }
+  }, [lastAnalyzeOutDir]);
+
   const [busy, setBusy] = useState(false);
   const [bulkActive, setBulkActive] = useState(false);
   const analyzeBusy = cvAnalysisJob?.phase === "running";
@@ -405,13 +432,33 @@ export function CVTab() {
   const [runRowsStatus, setRunRowsStatus] = useState("idle");
   const [savedRoiHint, setSavedRoiHint] = useState(null); // {centerWidthPercent,yStartPercent,yEndPercent}
   const [histLoading, setHistLoading] = useState(false);
+  const [histBatchLoading, setHistBatchLoading] = useState(false);
   const [histBins, setHistBins] = useState(128);
   const [histMetric, setHistMetric] = useState("exg");
   const [histShowLaser, setHistShowLaser] = useState(true);
   const [histShowBg, setHistShowBg] = useState(true);
   const [histNormalize, setHistNormalize] = useState(true);
-  const [histResult, setHistResult] = useState(null);
-  const [histError, setHistError] = useState("");
+  /** Кеш гистограмм: ключ buildHistogramCacheKey → { status, data?, error? } */
+  const [histCache, setHistCache] = useState(() => ({}));
+  const [parquetStat, setParquetStat] = useState(null);
+
+  const runKey = useMemo(
+    () => getHistogramRunKey(lastAnalyzeRunId, lastAnalyzeOutDir),
+    [lastAnalyzeRunId, lastAnalyzeOutDir]
+  );
+  const snapshotId = useMemo(
+    () => formatParquetSnapshotId(parquetStat?.modifiedMs, parquetStat?.sizeBytes),
+    [parquetStat]
+  );
+  const histBinsClamped = useMemo(() => clampHistBins(histBins), [histBins]);
+  const histFullKey = useMemo(
+    () => buildHistogramCacheKey(runKey, snapshotId, histMetric, histBinsClamped),
+    [runKey, snapshotId, histMetric, histBinsClamped]
+  );
+  const histCacheEntry = histCache[histFullKey];
+  const histResult = histCacheEntry?.status === "success" ? histCacheEntry.data : null;
+  const histError = histCacheEntry?.status === "error" ? histCacheEntry.error : "";
+
   const [distExpanded, setDistExpanded] = useState(false);
   const [distLoading, setDistLoading] = useState(false);
   const [distMetric, setDistMetric] = useState("exg");
@@ -445,6 +492,26 @@ export function CVTab() {
   const polylineHistoryRef = useRef({}); // { [frameKey]: { undo: [...], redo: [...] } }
   const autoSaveDirtyRef = useRef(false);
   const autoSaveTimerRef = useRef(null);
+  const histCacheRef = useRef({});
+  const histReqGenRef = useRef(0);
+  const histBatchReqGenRef = useRef(0);
+  const histViewKeyRef = useRef("");
+
+  useEffect(() => {
+    histCacheRef.current = histCache;
+  }, [histCache]);
+
+  useEffect(() => {
+    histViewKeyRef.current = histFullKey;
+  }, [histFullKey]);
+
+  useEffect(() => {
+    void refreshParquetStat();
+  }, [refreshParquetStat]);
+
+  useEffect(() => {
+    setHistCache({});
+  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
 
   useEffect(() => {
     if (!frames.length) {
@@ -1342,46 +1409,146 @@ export function CVTab() {
       setStatusLine(
         `Анализ точек: готово • кадров: ${total} (лазер: ${laser}, фон: ${bg})${outPath ? ` • ${outPath}` : ""}`
       );
+      await refreshParquetStat();
     } catch (e) {
       setStatusLine(`Анализ точек: ошибка • ${String(e?.message ?? e)}`);
     }
-  }, [lastAnalyzeOutDir, lastAnalyzeRunId, setStatusLine]);
+  }, [lastAnalyzeOutDir, lastAnalyzeRunId, refreshParquetStat, setStatusLine]);
 
-  const handleBuildHistogram = useCallback(async () => {
+  const buildHistogramSingle = useCallback(
+    async (forceRecalculate) => {
+      if (!lastAnalyzeOutDir) {
+        setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+        return;
+      }
+      if (!snapshotId) {
+        setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+        return;
+      }
+      const key = buildHistogramCacheKey(runKey, snapshotId, histMetric, histBinsClamped);
+      if (!forceRecalculate && histCacheRef.current[key]?.status === "success") {
+        setStatusLine(
+          `Гистограмма ${String(histMetric).toUpperCase()}: уже в кеше • bins=${histBinsClamped}`
+        );
+        return;
+      }
+      const gen = ++histReqGenRef.current;
+      setHistLoading(true);
+      try {
+        setHistCache((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: читаю Parquet и считаю бины…`);
+        const result = await invoke("build_cv_exg_histogram", {
+          request: {
+            runDir: lastAnalyzeOutDir,
+            parquetFileName: "points_analysis.parquet",
+            metric: histMetric,
+            bins: histBinsClamped,
+          },
+        });
+        if (gen !== histReqGenRef.current) return;
+        setHistCache((prev) => ({
+          ...prev,
+          [key]: { status: "success", data: result },
+        }));
+        if (histViewKeyRef.current !== key) return;
+        if (result?.histogramAvailable === false) {
+          setStatusLine(
+            `Гистограмма ${String(histMetric).toUpperCase()}: n/a • ${String(result?.reason || "метрика не поддерживает гистограмму")}`
+          );
+        } else {
+          const laserN = Number(result?.laserN ?? 0);
+          const bgN = Number(result?.bgN ?? 0);
+          const binsOut = Number(result?.bins ?? histBinsClamped);
+          setStatusLine(
+            `Гистограмма ${String(histMetric).toUpperCase()}: готово • bins=${binsOut} • laser=${laserN} • bg=${bgN}`
+          );
+        }
+      } catch (e) {
+        if (gen !== histReqGenRef.current) return;
+        const msg = String(e?.message ?? e);
+        setHistCache((prev) => ({
+          ...prev,
+          [key]: { status: "error", error: msg },
+        }));
+        if (histViewKeyRef.current === key) {
+          setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: ошибка • ${msg}`);
+        }
+      } finally {
+        if (gen === histReqGenRef.current) setHistLoading(false);
+      }
+    },
+    [
+      lastAnalyzeOutDir,
+      runKey,
+      snapshotId,
+      histMetric,
+      histBinsClamped,
+      setStatusLine,
+    ]
+  );
+
+  const handleBuildHistogram = useCallback(() => buildHistogramSingle(false), [buildHistogramSingle]);
+
+  const handleRecalculateHistogram = useCallback(() => buildHistogramSingle(true), [buildHistogramSingle]);
+
+  const handleBuildAllHistograms = useCallback(async () => {
     if (!lastAnalyzeOutDir) {
       setStatusLine("Нет папки run: сначала открой или запусти прогон.");
       return;
     }
-    setHistLoading(true);
-    setHistError("");
+    if (!snapshotId) {
+      setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+      return;
+    }
+    const gen = ++histBatchReqGenRef.current;
+    setHistBatchLoading(true);
     try {
-      setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: читаю Parquet и считаю бины…`);
-      const result = await invoke("build_cv_exg_histogram", {
+      setStatusLine("Гистограммы: пакетный расчёт…");
+      const batch = await invoke("build_cv_histograms_batch", {
         request: {
           runDir: lastAnalyzeOutDir,
           parquetFileName: "points_analysis.parquet",
-          metric: histMetric,
-          bins: Math.max(8, Math.min(1024, Number(histBins) || 128)),
+          bins: histBinsClamped,
+          metrics: CV_HISTOGRAM_METRIC_VALUES,
         },
       });
-      setHistResult(result);
-      if (result?.histogramAvailable === false) {
-        setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: n/a • ${String(result?.reason || "метрика не поддерживает гистограмму")}`);
-        return;
+      if (gen !== histBatchReqGenRef.current) return;
+      const results = batch?.results || {};
+      const updates = {};
+      let okN = 0;
+      let errN = 0;
+      for (const metric of CV_HISTOGRAM_METRIC_VALUES) {
+        const r = results[metric];
+        if (!r) continue;
+        const k = buildHistogramCacheKey(runKey, snapshotId, metric, histBinsClamped);
+        if (r.ok && r.data) {
+          updates[k] = { status: "success", data: r.data };
+          okN += 1;
+        } else {
+          const err =
+            typeof r.error === "string" && r.error.length
+              ? r.error
+              : "ошибка метрики";
+          updates[k] = { status: "error", error: err };
+          errN += 1;
+        }
       }
-      const laserN = Number(result?.laserN ?? 0);
-      const bgN = Number(result?.bgN ?? 0);
-      const binsOut = Number(result?.bins ?? histBins);
-      setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: готово • bins=${binsOut} • laser=${laserN} • bg=${bgN}`);
+      setHistCache((prev) => ({ ...prev, ...updates }));
+      setStatusLine(
+        `Гистограммы (пакет): готово ${okN}, ошибок ${errN} • bins=${histBinsClamped}`
+      );
     } catch (e) {
+      if (gen !== histBatchReqGenRef.current) return;
       const msg = String(e?.message ?? e);
-      setHistResult(null);
-      setHistError(msg);
-      setStatusLine(`Гистограмма ${String(histMetric).toUpperCase()}: ошибка • ${msg}`);
+      setStatusLine(`Гистограммы (пакет): ошибка • ${msg}`);
     } finally {
-      setHistLoading(false);
+      if (gen === histBatchReqGenRef.current) setHistBatchLoading(false);
     }
-  }, [histBins, histMetric, lastAnalyzeOutDir, setStatusLine]);
+  }, [lastAnalyzeOutDir, runKey, snapshotId, histBinsClamped, setStatusLine]);
 
   const handleBuildDistribution = useCallback(async () => {
     if (!lastAnalyzeOutDir) {
@@ -1475,11 +1642,6 @@ export function CVTab() {
       setHistShowBg(false);
     }
   }, [histResult]);
-
-  useEffect(() => {
-    setHistResult(null);
-    setHistError("");
-  }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
 
   useEffect(() => {
     setDistResult(null);
@@ -3296,19 +3458,11 @@ export function CVTab() {
                 <label className="cvField cvHistogramMetric">
                   <span>Метрика</span>
                   <select value={histMetric} onChange={(e) => setHistMetric(e.target.value)}>
-                    <option value="exg">ExG</option>
-                    <option value="gmaxrb">G - max(R,B)</option>
-                    <option value="g">G (raw)</option>
-                    <option value="local_contrast_g">Локальный контраст G</option>
-                    <option value="local_contrast_exg">Локальный контраст ExG</option>
-                    <option value="hue">HSV Hue</option>
-                    <option value="g_norm">Нормализованный G</option>
-                    <option value="lab_a">LAB a*</option>
-                    <option value="intensity">Intensity (R+G+B)</option>
-                    <option value="grad_mag">Gradient magnitude (Sobel)</option>
-                    <option value="component_aspect_ratio">Соотношение сторон компоненты (n/a)</option>
-                    <option value="fwhm_vertical_profile_g">FWHM вертикального профиля (n/a)</option>
-                    <option value="vertical_profile_g">Вертикальный профиль G</option>
+                    {CV_HISTOGRAM_METRICS.map((m) => (
+                      <option key={m.value} value={m.value}>
+                        {m.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label className="cvToggle">
@@ -3344,16 +3498,39 @@ export function CVTab() {
                     max={1024}
                     step={8}
                     value={histBins}
-                    onChange={(e) => setHistBins(Math.max(8, Math.min(1024, Number(e.target.value) || 128)))}
+                    onChange={(e) => setHistBins(clampHistBins(e.target.value))}
                   />
                 </label>
                 <button
                   type="button"
                   className="actionBtn actionBtn--ghost"
                   onClick={handleBuildHistogram}
-                  disabled={histLoading || !lastAnalyzeOutDir}
+                  disabled={
+                    histLoading || histBatchLoading || !lastAnalyzeOutDir || !snapshotId
+                  }
                 >
                   {histLoading ? "Строю…" : "Гистограмма"}
+                </button>
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={handleRecalculateHistogram}
+                  disabled={
+                    histLoading || histBatchLoading || !lastAnalyzeOutDir || !snapshotId
+                  }
+                  title="Пересчитать текущую метрику и bins, не используя кеш"
+                >
+                  Пересчитать
+                </button>
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={handleBuildAllHistograms}
+                  disabled={
+                    histLoading || histBatchLoading || !lastAnalyzeOutDir || !snapshotId
+                  }
+                >
+                  {histBatchLoading ? "Пакет…" : "Все метрики"}
                 </button>
               </div>
             </div>
@@ -3369,7 +3546,9 @@ export function CVTab() {
                       ? `N/A: ${String(histResult?.reason || "Для этой метрики гистограмма не поддерживается.")}`
                     : histError
                       ? `Ошибка: ${histError}`
-                      : "Нажми «Гистограмма», чтобы построить распределение выбранной метрики."}
+                      : !snapshotId
+                        ? "Нет points_analysis.parquet — сначала выполни «Анализ точек»."
+                        : "Нажми «Гистограмма», чтобы построить распределение выбранной метрики (или «Все метрики»)."}
                 </div>
               ) : (
                 <ResponsiveContainer width="100%" height={360}>
