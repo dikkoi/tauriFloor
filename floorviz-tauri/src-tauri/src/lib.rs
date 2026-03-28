@@ -573,6 +573,96 @@ struct CvMetricsRocPrResponse {
     max_samples_per_class: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDecisionTreeRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    seed: Option<u32>,
+    metrics: Vec<String>,
+    #[serde(default)]
+    max_depth: Option<u32>,
+    #[serde(default)]
+    min_samples_leaf: Option<u32>,
+    #[serde(default)]
+    max_samples_per_class: Option<u32>,
+    #[serde(default)]
+    class_weight: Option<String>,
+    #[serde(default)]
+    min_leaf_precision: Option<f64>,
+    #[serde(default)]
+    min_leaf_support: Option<u32>,
+    #[serde(default)]
+    max_rules: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDecisionTreeCondition {
+    metric: String,
+    op: String,
+    threshold: f64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDecisionTreeRule {
+    rule_index: i32,
+    text: String,
+    conditions: Vec<CvDecisionTreeCondition>,
+    leaf_precision: f64,
+    leaf_recall: f64,
+    support: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvDecisionTreeResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    parquet_path: Option<String>,
+    #[serde(default)]
+    metrics: Vec<String>,
+    #[serde(default)]
+    max_depth_used: Option<i32>,
+    #[serde(default)]
+    min_samples_leaf_used: Option<i32>,
+    #[serde(default)]
+    class_weight: Option<String>,
+    #[serde(default)]
+    n_train: Option<i64>,
+    #[serde(default)]
+    n_test: Option<i64>,
+    #[serde(default)]
+    eval_split: Option<String>,
+    #[serde(default)]
+    accuracy: Option<f64>,
+    #[serde(default)]
+    precision: Option<f64>,
+    #[serde(default)]
+    recall: Option<f64>,
+    #[serde(default)]
+    f1: Option<f64>,
+    #[serde(default)]
+    length_mismatch_frames: Option<i32>,
+    #[serde(default)]
+    aligned_rows: Option<i64>,
+    #[serde(default)]
+    skipped_empty_segments: Option<i32>,
+    #[serde(default)]
+    subsampled: Option<bool>,
+    #[serde(default)]
+    max_samples_per_class: Option<i64>,
+    #[serde(default)]
+    rules: Vec<CvDecisionTreeRule>,
+    #[serde(default)]
+    rules_dropped_count: Option<i32>,
+}
+
 #[tauri::command]
 fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
     let path = Path::new(folder_path);
@@ -3857,6 +3947,68 @@ fn build_cv_metrics_roc_pr(request: CvMetricsRocPrRequest) -> Result<CvMetricsRo
 }
 
 #[tauri::command]
+fn build_cv_decision_tree(request: CvDecisionTreeRequest) -> Result<CvDecisionTreeResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let seed = request.seed.unwrap_or(42);
+
+    let script_path = resolve_python_script("cv_parquet_decision_tree.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "seed": seed,
+        "metrics": request.metrics,
+        "maxDepth": request.max_depth,
+        "minSamplesLeaf": request.min_samples_leaf,
+        "maxSamplesPerClass": request.max_samples_per_class,
+        "classWeight": request.class_weight,
+        "minLeafPrecision": request.min_leaf_precision,
+        "minLeafSupport": request.min_leaf_support,
+        "maxRules": request.max_rules,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let raw_len = raw.len();
+    if raw_len > 2_000_000 {
+        eprintln!(
+            "[build_cv_decision_tree] большой ответ Python: {} байт",
+            raw_len
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка дерева решений.");
+        return Err(err.to_string());
+    }
+
+    serde_json::from_value(parsed)
+        .map_err(|e| format!("Не удалось разобрать структуру дерева решений: {}", e))
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -3972,6 +4124,7 @@ pub fn run() {
             build_cv_distribution_batch,
             build_cv_scatter2d,
             build_cv_metrics_roc_pr,
+            build_cv_decision_tree,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

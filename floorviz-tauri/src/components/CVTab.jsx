@@ -530,6 +530,20 @@ export function CVTab() {
   /** metric value -> показывать ли кривую PR на графике */
   const [prSeriesVisible, setPrSeriesVisible] = useState(() => ({}));
 
+  const [dtreeExpanded, setDtreeExpanded] = useState(false);
+  const [dtreeLoading, setDtreeLoading] = useState(false);
+  const [dtreeResult, setDtreeResult] = useState(null);
+  const [dtreeMaxDepth, setDtreeMaxDepth] = useState(3);
+  const [dtreeMinLeaf, setDtreeMinLeaf] = useState(100);
+  const [dtreeBalanced, setDtreeBalanced] = useState(false);
+  const [dtreeMetricSelected, setDtreeMetricSelected] = useState(() => {
+    const o = {};
+    for (const m of CV_SCATTER_PIXEL_METRICS) {
+      o[m.value] = true;
+    }
+    return o;
+  });
+
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
   const previewImgRef = useRef(null);
@@ -590,6 +604,7 @@ export function CVTab() {
     setScatterCache({});
     setRocPrResult(null);
     setPrSeriesVisible({});
+    setDtreeResult(null);
   }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
 
   /** Очистка status при смене ключа dist/scatter, если для нового ключа нет успешной записи в кеше. */
@@ -1936,6 +1951,52 @@ export function CVTab() {
       setRocPrLoading(false);
     }
   }, [lastAnalyzeOutDir, snapshotId, setStatusLine]);
+
+  const handleBuildDecisionTree = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+      return;
+    }
+    if (!snapshotId) {
+      setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+      return;
+    }
+    const metrics = CV_SCATTER_PIXEL_METRICS.filter((m) => dtreeMetricSelected[m.value]).map((m) => m.value);
+    if (metrics.length < 2) {
+      setStatusLine("Дерево решений: выбери минимум 2 метрики.");
+      return;
+    }
+    setDtreeLoading(true);
+    try {
+      const r = await invoke("build_cv_decision_tree", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          parquetFileName: "points_analysis.parquet",
+          seed: 42,
+          metrics,
+          maxDepth: dtreeMaxDepth,
+          minSamplesLeaf: dtreeMinLeaf,
+          classWeight: dtreeBalanced ? "balanced" : "none",
+        },
+      });
+      setDtreeResult(r);
+      const acc = r?.accuracy != null && Number.isFinite(Number(r.accuracy)) ? Number(r.accuracy).toFixed(4) : "—";
+      setStatusLine(`Дерево решений: готово • accuracy (test) ${acc}`);
+    } catch (e) {
+      setDtreeResult(null);
+      setStatusLine(`Дерево решений: ошибка • ${String(e?.message ?? e)}`);
+    } finally {
+      setDtreeLoading(false);
+    }
+  }, [
+    lastAnalyzeOutDir,
+    snapshotId,
+    dtreeMetricSelected,
+    dtreeMaxDepth,
+    dtreeMinLeaf,
+    dtreeBalanced,
+    setStatusLine,
+  ]);
 
   const rocPrEchartsOption = useMemo(() => {
     if (!rocPrResult?.metrics?.length) return null;
@@ -4086,6 +4147,161 @@ export function CVTab() {
                           <span>{metricLabelFromHistogram(r.metric)}</span>
                         </label>
                       ))}
+                  </div>
+                ) : null}
+              </>
+            )}
+          </div>
+
+          <div className="cvHistogramPanel">
+            <div className="cvHistogramHeader">
+              <div className="cvThumbsTitle">Дерево решений (лазер vs фон)</div>
+              <div className="cvHistogramControls">
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={() => setDtreeExpanded((v) => !v)}
+                >
+                  {dtreeExpanded ? "Свернуть" : "Развернуть"}
+                </button>
+              </div>
+            </div>
+            {dtreeExpanded && (
+              <>
+                <div
+                  className="cvHistogramControls"
+                  style={{ marginTop: 8, flexWrap: "wrap", gap: "8px 12px", alignItems: "flex-end" }}
+                >
+                  <label className="cvField cvHistogramBins">
+                    <span>max depth</span>
+                    <select
+                      value={dtreeMaxDepth}
+                      onChange={(e) => setDtreeMaxDepth(Number(e.target.value))}
+                    >
+                      <option value={2}>2</option>
+                      <option value={3}>3</option>
+                      <option value={4}>4</option>
+                    </select>
+                  </label>
+                  <label className="cvField cvHistogramBins">
+                    <span>min samples leaf</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100000}
+                      step={1}
+                      value={dtreeMinLeaf}
+                      onChange={(e) =>
+                        setDtreeMinLeaf(Math.max(1, Math.min(100000, Number(e.target.value) || 100)))
+                      }
+                    />
+                  </label>
+                  <label className="cvToggle">
+                    <input
+                      type="checkbox"
+                      checked={dtreeBalanced}
+                      onChange={(e) => setDtreeBalanced(e.target.checked)}
+                    />
+                    <span>Сбалансировать классы (balanced)</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleBuildDecisionTree}
+                    disabled={
+                      dtreeLoading ||
+                      !lastAnalyzeOutDir ||
+                      !snapshotId ||
+                      CV_SCATTER_PIXEL_METRICS.filter((m) => dtreeMetricSelected[m.value]).length < 2
+                    }
+                  >
+                    {dtreeLoading ? "Считаю…" : "Обучить дерево"}
+                  </button>
+                </div>
+                <div className="cvHistogramStatus" style={{ marginTop: 6 }}>
+                  Многомерные признаки по выбранным метрикам; метрики качества на отложенной выборке (test).
+                  {dtreeBalanced
+                    ? " Включён class_weight=balanced (может сместить precision/recall)."
+                    : ""}
+                </div>
+                <div style={{ marginTop: 8, fontSize: 12, opacity: 0.9 }}>
+                  <span style={{ display: "block", marginBottom: 6 }}>Метрики (минимум 2):</span>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "6px 12px" }}>
+                    {CV_SCATTER_PIXEL_METRICS.map((m) => (
+                      <label key={m.value} className="cvToggle">
+                        <input
+                          type="checkbox"
+                          checked={dtreeMetricSelected[m.value] !== false}
+                          onChange={() =>
+                            setDtreeMetricSelected((p) => ({ ...p, [m.value]: !(p[m.value] !== false) }))
+                          }
+                        />
+                        <span>{m.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                {dtreeResult?.ok !== false && dtreeResult?.accuracy != null ? (
+                  <div style={{ marginTop: 10, fontSize: 13 }}>
+                    <div>
+                      Глубина: {dtreeResult.maxDepthUsed ?? "—"} • min leaf:{" "}
+                      {dtreeResult.minSamplesLeafUsed ?? "—"} • classWeight:{" "}
+                      {dtreeResult.classWeight ?? "—"}
+                      {dtreeResult.subsampled && dtreeResult.maxSamplesPerClass
+                        ? ` • субсэмпл до ${Number(dtreeResult.maxSamplesPerClass).toLocaleString("ru-RU")} точек/класс`
+                        : ""}
+                    </div>
+                    <div style={{ marginTop: 6 }}>
+                      n_train={dtreeResult.nTrain ?? "—"} • n_test={dtreeResult.nTest ?? "—"} • eval:{" "}
+                      {dtreeResult.evalSplit ?? "—"}
+                    </div>
+                    <div style={{ marginTop: 6 }}>
+                      Accuracy: {formatMetric(dtreeResult.accuracy, 4)} • Precision:{" "}
+                      {formatMetric(dtreeResult.precision, 4)} • Recall: {formatMetric(dtreeResult.recall, 4)} • F1:{" "}
+                      {formatMetric(dtreeResult.f1, 4)}
+                    </div>
+                    {typeof dtreeResult.lengthMismatchFrames === "number" && dtreeResult.lengthMismatchFrames > 0 ? (
+                      <div style={{ marginTop: 4, opacity: 0.85 }}>
+                        Предупреждение: длины списков метрик по кадрам не совпали в {dtreeResult.lengthMismatchFrames}{" "}
+                        случаях (см. stderr Python).
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+                {Array.isArray(dtreeResult?.rules) && dtreeResult.rules.length > 0 ? (
+                  <div style={{ marginTop: 12 }}>
+                    {dtreeResult.rules.map((rule) => (
+                      <div
+                        key={rule.ruleIndex}
+                        style={{
+                          marginBottom: 12,
+                          padding: "8px 10px",
+                          border: "1px solid rgba(0,0,0,0.12)",
+                          borderRadius: 6,
+                          fontSize: 13,
+                        }}
+                      >
+                        <div style={{ fontWeight: 600 }}>Rule {rule.ruleIndex}</div>
+                        <pre
+                          style={{
+                            margin: "6px 0 0",
+                            whiteSpace: "pre-wrap",
+                            fontFamily: "inherit",
+                            fontSize: 13,
+                          }}
+                        >
+                          IF {rule.text}
+                        </pre>
+                        <div style={{ marginTop: 6, opacity: 0.9 }}>
+                          Precision: {formatMetric(rule.leafPrecision, 4)} | Recall:{" "}
+                          {formatMetric(rule.leafRecall, 4)} • support: {rule.support ?? "—"}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : dtreeResult && !dtreeLoading ? (
+                  <div className="cvThumbsPlaceholder" style={{ marginTop: 10 }}>
+                    Нет правил, прошедших фильтр precision/support, или ещё не обучали.
                   </div>
                 ) : null}
               </>
