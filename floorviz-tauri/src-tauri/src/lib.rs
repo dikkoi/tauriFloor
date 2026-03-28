@@ -517,6 +517,62 @@ struct CvScatter2dResponse {
     bg_n_sampled: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CvMetricsRocPrRequest {
+    run_dir: String,
+    #[serde(default)]
+    parquet_file_name: Option<String>,
+    #[serde(default)]
+    seed: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvMetricRocPrRow {
+    metric: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    auc: Option<f64>,
+    #[serde(default)]
+    auc_raw: Option<f64>,
+    #[serde(default)]
+    youden_threshold: Option<f64>,
+    #[serde(default)]
+    otsu_threshold: Option<f64>,
+    #[serde(default)]
+    polarity: String,
+    #[serde(default)]
+    subsampled: Option<bool>,
+    #[serde(default)]
+    n_laser: Option<usize>,
+    #[serde(default)]
+    n_bg: Option<usize>,
+    #[serde(default)]
+    precision: Vec<f64>,
+    #[serde(default)]
+    recall: Vec<f64>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CvMetricsRocPrResponse {
+    ok: bool,
+    #[serde(default)]
+    parquet_path: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    metrics: Vec<CvMetricRocPrRow>,
+    #[serde(default)]
+    subsampled_global: Option<bool>,
+    #[serde(default)]
+    max_samples_per_class: Option<usize>,
+}
+
 #[tauri::command]
 fn list_media_files(folder_path: &str) -> Result<Vec<MediaFileEntry>, String> {
     let path = Path::new(folder_path);
@@ -3747,6 +3803,60 @@ fn build_cv_scatter2d(request: CvScatter2dRequest) -> Result<CvScatter2dResponse
 }
 
 #[tauri::command]
+fn build_cv_metrics_roc_pr(request: CvMetricsRocPrRequest) -> Result<CvMetricsRocPrResponse, String> {
+    let cv_root = resolve_cv_root_dir()?;
+    let run_dir_str = request.run_dir.trim();
+    if run_dir_str.is_empty() {
+        return Err("Пустой runDir.".to_string());
+    }
+    let run_dir = PathBuf::from(run_dir_str);
+    if !run_dir.is_dir() {
+        return Err(format!("Папка runDir не найдена: {}", run_dir.to_string_lossy()));
+    }
+    if !path_is_under_dir(&run_dir, &cv_root) {
+        return Err("runDir должен быть внутри openCV/.".to_string());
+    }
+
+    let parquet_name = request
+        .parquet_file_name
+        .unwrap_or_else(|| "points_analysis.parquet".to_string());
+    let seed = request.seed.unwrap_or(42);
+
+    let script_path = resolve_python_script("cv_parquet_metrics_roc_pr.py")?;
+    let payload = serde_json::to_string(&serde_json::json!({
+        "runDir": run_dir.to_string_lossy().to_string(),
+        "parquetFileName": parquet_name,
+        "seed": seed,
+    }))
+    .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
+
+    let raw = run_python_script_in_dir(&script_path, &payload, &run_dir)?;
+    let raw_len = raw.len();
+    if raw_len > 2_000_000 {
+        eprintln!(
+            "[build_cv_metrics_roc_pr] большой ответ Python: {} байт",
+            raw_len
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("Не удалось разобрать ответ python: {} | raw={}", e, raw.trim()))?;
+    let ok = parsed
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let err = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Неизвестная ошибка ROC/PR.");
+        return Err(err.to_string());
+    }
+
+    serde_json::from_value(parsed)
+        .map_err(|e| format!("Не удалось разобрать структуру ROC/PR: {}", e))
+}
+
+#[tauri::command]
 fn compute_supporting_plane(request: SupportingPlaneRequest) -> Result<SupportingPlaneResult, String> {
     if request.xs.len() < 2 || request.ys.len() < 2 {
         return Err("Нужно минимум 2 значения X и 2 значения Y.".to_string());
@@ -3861,6 +3971,7 @@ pub fn run() {
             build_cv_distribution_plot,
             build_cv_distribution_batch,
             build_cv_scatter2d,
+            build_cv_metrics_roc_pr,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
             load_project_file,

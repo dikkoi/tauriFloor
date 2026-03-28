@@ -33,6 +33,22 @@ import {
 const Plot = React.lazy(() => import("./PlotlyLazy"));
 const ReactECharts = React.lazy(() => import("./EChartsLazy"));
 
+const PR_ECHARTS_COLORS = [
+  "#ef4444",
+  "#2563eb",
+  "#16a34a",
+  "#ca8a04",
+  "#9333ea",
+  "#0891b2",
+  "#ea580c",
+  "#db2777",
+  "#4f46e5",
+  "#0d9488",
+  "#65a30d",
+  "#c2410c",
+  "#7c3aed",
+];
+
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return "";
   if (bytes < 1024) return `${bytes} B`;
@@ -508,6 +524,12 @@ export function CVTab() {
   const scatterResult = scatterCacheEntry?.status === "success" ? scatterCacheEntry.data : null;
   const scatterError = scatterCacheEntry?.status === "error" ? scatterCacheEntry.error : "";
 
+  const [rocPrExpanded, setRocPrExpanded] = useState(false);
+  const [rocPrLoading, setRocPrLoading] = useState(false);
+  const [rocPrResult, setRocPrResult] = useState(null);
+  /** metric value -> показывать ли кривую PR на графике */
+  const [prSeriesVisible, setPrSeriesVisible] = useState(() => ({}));
+
   const shellRef = useRef(null);
   const previewFrameRef = useRef(null);
   const previewImgRef = useRef(null);
@@ -566,6 +588,8 @@ export function CVTab() {
     setHistCache({});
     setDistCache({});
     setScatterCache({});
+    setRocPrResult(null);
+    setPrSeriesVisible({});
   }, [lastAnalyzeOutDir, lastAnalyzeRunId]);
 
   /** Очистка status при смене ключа dist/scatter, если для нового ключа нет успешной записи в кеше. */
@@ -1871,6 +1895,93 @@ export function CVTab() {
   const handleBuildScatter = useCallback(() => buildScatterSingle(false), [buildScatterSingle]);
 
   const handleRecalculateScatter = useCallback(() => buildScatterSingle(true), [buildScatterSingle]);
+
+  const metricLabelFromHistogram = useCallback((value) => {
+    const m = CV_HISTOGRAM_METRICS.find((x) => x.value === value);
+    return m?.label ?? value;
+  }, []);
+
+  const handleComputeRocPr = useCallback(async () => {
+    if (!lastAnalyzeOutDir) {
+      setStatusLine("Нет папки run: сначала открой или запусти прогон.");
+      return;
+    }
+    if (!snapshotId) {
+      setStatusLine("Нет points_analysis.parquet в папке run — сначала «Анализ точек».");
+      return;
+    }
+    setRocPrLoading(true);
+    try {
+      const r = await invoke("build_cv_metrics_roc_pr", {
+        request: {
+          runDir: lastAnalyzeOutDir,
+          parquetFileName: "points_analysis.parquet",
+        },
+      });
+      setRocPrResult(r);
+      const vis = {};
+      const rows = Array.isArray(r?.metrics) ? r.metrics : [];
+      for (const row of rows) {
+        if (row?.ok && Array.isArray(row.precision) && row.precision.length > 0) {
+          vis[row.metric] = true;
+        }
+      }
+      setPrSeriesVisible(vis);
+      setStatusLine(`ROC / PR: готово • строк: ${rows.length}`);
+    } catch (e) {
+      setRocPrResult(null);
+      setPrSeriesVisible({});
+      setStatusLine(`ROC / PR: ошибка • ${String(e?.message ?? e)}`);
+    } finally {
+      setRocPrLoading(false);
+    }
+  }, [lastAnalyzeOutDir, snapshotId, setStatusLine]);
+
+  const rocPrEchartsOption = useMemo(() => {
+    if (!rocPrResult?.metrics?.length) return null;
+    const series = [];
+    let colorIdx = 0;
+    for (const row of rocPrResult.metrics) {
+      if (!row?.ok || !Array.isArray(row.recall) || !Array.isArray(row.precision)) continue;
+      if (prSeriesVisible[row.metric] === false) continue;
+      const r = row.recall;
+      const p = row.precision;
+      if (r.length !== p.length || r.length === 0) continue;
+      const data = r.map((rv, i) => [Number(rv), Number(p[i])]);
+      series.push({
+        name: metricLabelFromHistogram(row.metric),
+        type: "line",
+        smooth: false,
+        showSymbol: false,
+        data,
+        lineStyle: { width: 1.5 },
+        itemStyle: { color: PR_ECHARTS_COLORS[colorIdx % PR_ECHARTS_COLORS.length] },
+      });
+      colorIdx += 1;
+    }
+    if (series.length === 0) return null;
+    return {
+      grid: { left: 56, right: 24, top: 32, bottom: 72 },
+      tooltip: { trigger: "axis" },
+      legend: { show: false },
+      xAxis: {
+        type: "value",
+        name: "Recall",
+        min: 0,
+        max: 1,
+        nameLocation: "middle",
+        nameGap: 28,
+      },
+      yAxis: {
+        type: "value",
+        name: "Precision",
+        min: 0,
+        max: 1,
+        nameLocation: "middle",
+      },
+      series,
+    };
+  }, [rocPrResult, prSeriesVisible, metricLabelFromHistogram]);
 
   useEffect(() => {
     if (Boolean(histResult?.singleSeries)) {
@@ -3865,6 +3976,120 @@ export function CVTab() {
               laserN={Number(histResult?.laserN ?? 0).toLocaleString("ru-RU")} • bgN={Number(histResult?.bgN ?? 0).toLocaleString("ru-RU")} •
               режим: {histNormalize ? "нормализованный (% от своей выборки)" : "абсолютные counts"} • диапазон: {Number.isFinite(Number(histResult?.minValue ?? histResult?.minExg)) ? Number(histResult?.minValue ?? histResult?.minExg).toFixed(2) : "—"}..{Number.isFinite(Number(histResult?.maxValue ?? histResult?.maxExg)) ? Number(histResult?.maxValue ?? histResult?.maxExg).toFixed(2) : "—"}
             </div>
+          </div>
+
+          <div className="cvHistogramPanel">
+            <div className="cvHistogramHeader">
+              <div className="cvThumbsTitle">ROC / PR по метрикам (лазер vs фон)</div>
+              <div className="cvHistogramControls">
+                <button
+                  type="button"
+                  className="actionBtn actionBtn--ghost"
+                  onClick={() => setRocPrExpanded((v) => !v)}
+                >
+                  {rocPrExpanded ? "Свернуть" : "Развернуть"}
+                </button>
+              </div>
+            </div>
+            {rocPrExpanded && (
+              <>
+                <div className="cvHistogramControls" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="actionBtn actionBtn--ghost"
+                    onClick={handleComputeRocPr}
+                    disabled={rocPrLoading || !lastAnalyzeOutDir || !snapshotId}
+                  >
+                    {rocPrLoading ? "Считаю…" : "Вычислить ROC / пороги / PR"}
+                  </button>
+                </div>
+                <div className="cvHistogramStatus" style={{ marginTop: 6 }}>
+                  AUC после выравнивания полярности (max(auc, 1−auc)); пороги Youden/Otsu в исходных единицах метрики.
+                  {rocPrResult?.subsampledGlobal && rocPrResult?.maxSamplesPerClass
+                    ? ` • субсэмпл до ${Number(rocPrResult.maxSamplesPerClass).toLocaleString("ru-RU")} точек на класс`
+                    : ""}
+                </div>
+                {Array.isArray(rocPrResult?.metrics) && rocPrResult.metrics.length > 0 ? (
+                  <div style={{ marginTop: 10, overflowX: "auto" }}>
+                    <table className="cvTable" style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                      <thead>
+                        <tr>
+                          <th style={{ textAlign: "left", padding: "4px 8px" }}>Метрика</th>
+                          <th style={{ textAlign: "right", padding: "4px 8px" }}>AUC</th>
+                          <th style={{ textAlign: "right", padding: "4px 8px" }}>Youden_thr</th>
+                          <th style={{ textAlign: "right", padding: "4px 8px" }}>Otsu_thr</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rocPrResult.metrics.map((row) => (
+                          <tr key={row.metric}>
+                            <td style={{ padding: "4px 8px" }}>{metricLabelFromHistogram(row.metric)}</td>
+                            <td style={{ textAlign: "right", padding: "4px 8px" }}>
+                              {row.ok && row.auc != null && Number.isFinite(Number(row.auc))
+                                ? Number(row.auc).toFixed(4)
+                                : "—"}
+                            </td>
+                            <td style={{ textAlign: "right", padding: "4px 8px" }}>
+                              {row.ok && row.youdenThreshold != null && Number.isFinite(Number(row.youdenThreshold))
+                                ? Number(row.youdenThreshold).toFixed(4)
+                                : "—"}
+                            </td>
+                            <td style={{ textAlign: "right", padding: "4px 8px" }}>
+                              {row.ok && row.otsuThreshold != null && Number.isFinite(Number(row.otsuThreshold))
+                                ? Number(row.otsuThreshold).toFixed(4)
+                                : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : null}
+                <div className="cvHistogramChart" style={{ marginTop: 12 }}>
+                  {!rocPrEchartsOption ? (
+                    <div className="cvThumbsPlaceholder">
+                      {rocPrLoading
+                        ? "Считаю ROC и PR-кривые…"
+                        : "Нажми «Вычислить», чтобы построить Precision–Recall для метрик с валидной парой laser/bg."}
+                    </div>
+                  ) : (
+                    <Suspense fallback={<div className="cvThumbsPlaceholder">Загрузка ECharts…</div>}>
+                      <ReactECharts
+                        option={rocPrEchartsOption}
+                        notMerge
+                        lazyUpdate
+                        style={{ width: "100%", height: "380px" }}
+                      />
+                    </Suspense>
+                  )}
+                </div>
+                {Array.isArray(rocPrResult?.metrics) && rocPrResult.metrics.some((r) => r?.ok && r?.precision?.length) ? (
+                  <div
+                    className="cvHistogramControls"
+                    style={{ marginTop: 8, flexWrap: "wrap", gap: "6px 12px", alignItems: "flex-start" }}
+                  >
+                    <span style={{ width: "100%", fontSize: 12, opacity: 0.85 }}>Кривые PR на графике:</span>
+                    {rocPrResult.metrics
+                      .filter((r) => r?.ok && Array.isArray(r.precision) && r.precision.length > 0)
+                      .map((r) => (
+                        <label key={r.metric} className="cvToggle" style={{ marginRight: 8 }}>
+                          <input
+                            type="checkbox"
+                            checked={prSeriesVisible[r.metric] !== false}
+                            onChange={() => {
+                              setPrSeriesVisible((p) => ({
+                                ...p,
+                                [r.metric]: !(p[r.metric] !== false),
+                              }));
+                            }}
+                          />
+                          <span>{metricLabelFromHistogram(r.metric)}</span>
+                        </label>
+                      ))}
+                  </div>
+                ) : null}
+              </>
+            )}
           </div>
 
           <div className="cvHistogramPanel">
