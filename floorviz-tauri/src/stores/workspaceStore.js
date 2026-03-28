@@ -55,6 +55,8 @@ export function defaultImportDraft() {
 export function defaultCvAnalysisJob() {
   return {
     phase: "idle",
+    /** Какой сценарий запущен: только он подсвечивается «занятым» в UI. */
+    jobKind: null,
     runId: null,
     outDir: null,
     progress: null,
@@ -358,6 +360,13 @@ export const useWorkspaceStore = create((set, get) => ({
       typeof payload.runId === "string" &&
       payload.runId !== prevJob.runId
     ) {
+      if (isDev) {
+        console.warn("[floorviz] cv-analysis-progress: игнор (runId ≠ job.runId)", {
+          prevRunId: prevJob.runId,
+          payloadRunId: payload.runId,
+          status,
+        });
+      }
       return;
     }
 
@@ -378,6 +387,7 @@ export const useWorkspaceStore = create((set, get) => ({
       exitCode: payload.exitCode != null ? payload.exitCode : null,
       error: payload.error && typeof payload.error === "object" ? payload.error : null,
       stderrTail: typeof payload.stderrTail === "string" ? payload.stderrTail : null,
+      jobKind: prevJob.jobKind ?? null,
     };
 
     if (status === "completed") {

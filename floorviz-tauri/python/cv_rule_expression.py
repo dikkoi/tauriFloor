@@ -93,6 +93,8 @@ def normalize_human_rule_text(s: str) -> str:
         return ""
     if t.upper().startswith("IF "):
         t = t[3:].strip()
+    # UTF-8 «≤»/«≥» (E2 89 A4 / E2 89 A5), ошибочно прочитанные как Windows-1252 → «â‰¤»/«â‰¥».
+    t = t.replace("â‰¤", "≤").replace("â‰¥", "≥")
     t = t.replace("≤", "<=").replace("≥", ">=")
     for phrase, repl in HUMAN_LABEL_REPLACEMENTS:
         t = re.sub(re.escape(phrase), repl, t, flags=re.IGNORECASE)

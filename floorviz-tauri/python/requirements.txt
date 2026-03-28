@@ -1,0 +1,4 @@
+# Зависимости для cv_analyze_selected.py и связанных скриптов (Tauri вызывает python из PATH).
+numpy>=1.26,<3
+opencv-python>=4.10,<5
+jsonschema>=4.0

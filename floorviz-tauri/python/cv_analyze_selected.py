@@ -596,17 +596,39 @@ def _resolve_manifest_schema_path() -> Path:
     raise FileNotFoundError("Не найден contracts/analysis_manifest.schema.json")
 
 
+def _validate_manifest_v2_minimal(manifest_obj: dict) -> None:
+    """Проверка структуры v2 без jsonschema (если пакет не установлен)."""
+    if not isinstance(manifest_obj, dict):
+        raise ValueError("analysis_manifest: ожидается объект JSON")
+    mv = manifest_obj.get("manifestVersion")
+    if mv is None or str(mv).strip() == "":
+        raise ValueError("analysis_manifest: нет manifestVersion")
+    if str(mv) not in ("2", "2.0"):
+        raise ValueError(f"analysis_manifest: неподдерживаемый manifestVersion: {mv!r}")
+    if not isinstance(manifest_obj.get("runMeta"), dict):
+        raise ValueError("analysis_manifest: runMeta должен быть объектом")
+    if not isinstance(manifest_obj.get("calibration"), dict):
+        raise ValueError("analysis_manifest: calibration должен быть объектом")
+    ev = manifest_obj.get("events")
+    if not isinstance(ev, list):
+        raise ValueError("analysis_manifest: events должен быть массивом")
+
+
 def validate_manifest_v2_or_raise(manifest_obj: dict) -> None:
+    try:
+        import jsonschema
+    except Exception:
+        _validate_manifest_v2_minimal(manifest_obj)
+        print(
+            "[cv_analyze] пакет jsonschema не найден — выполнена минимальная проверка manifest. "
+            "Полная проверка по JSON Schema: pip install jsonschema "
+            "(см. floorviz-tauri/python/requirements.txt или openCV/requirements.txt).",
+            file=sys.stderr,
+        )
+        return
     schema_path = _resolve_manifest_schema_path()
     schema_raw = schema_path.read_text(encoding="utf-8")
     schema = json.loads(schema_raw)
-    try:
-        import jsonschema
-    except Exception as exc:
-        raise RuntimeError(
-            "Для валидации analysis_manifest нужен пакет jsonschema. "
-            "Установите зависимости из openCV/requirements.txt."
-        ) from exc
     validator = jsonschema.Draft202012Validator(schema)
     errors = sorted(validator.iter_errors(manifest_obj), key=lambda e: list(e.path))
     if not errors:

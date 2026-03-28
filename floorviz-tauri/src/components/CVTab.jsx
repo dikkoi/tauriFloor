@@ -366,6 +366,9 @@ export function CVTab() {
   const [busy, setBusy] = useState(false);
   const [bulkActive, setBulkActive] = useState(false);
   const analyzeBusy = cvAnalysisJob?.phase === "running";
+  /** Подсветка «занято» только у кнопки, которая запустила прогон (Тюнер vs Анализ). */
+  const tunerRunBusy = analyzeBusy && cvAnalysisJob?.jobKind === "tuner";
+  const analyzeRunBusy = analyzeBusy && !tunerRunBusy;
   const [, setAnalyzeUiTick] = useState(0);
   /** Параметры `cv_analyze_selected.py` (camelCase); персистятся в userPrefsStore. */
   const analyzeSettings = useUserPrefsStore((s) => s.cvAnalyzeSettings);
@@ -1309,6 +1312,7 @@ export function CVTab() {
       const started = await invoke("start_cv_analysis", { request });
       setCvAnalysisJob({
         phase: "running",
+        jobKind: "analyze",
         runId: typeof started?.runId === "string" ? started.runId : null,
         outDir: typeof started?.outDir === "string" ? started.outDir : null,
         message: "Ожидание процесса Python…",
@@ -1407,6 +1411,7 @@ export function CVTab() {
       const started = await invoke("start_cv_tuner", { request });
       setCvAnalysisJob({
         phase: "running",
+        jobKind: "tuner",
         runId: typeof started?.runId === "string" ? started.runId : null,
         outDir: typeof started?.outDir === "string" ? started.outDir : null,
         message: "Ожидание процесса Python…",
@@ -2557,9 +2562,10 @@ export function CVTab() {
   useEffect(() => {
     const handler = (e) => {
       const tag = e.target?.tagName;
+      const mod = e.ctrlKey || e.metaKey;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-      if (e.ctrlKey && e.key === "c") {
+      if (mod && e.code === "KeyC") {
         if (!activeFrameKey) return;
         const poly = (cv.catalog?.manualPolylines || {})[activeFrameKey];
         if (poly && Array.isArray(poly.points) && poly.points.length > 0) {
@@ -2569,7 +2575,7 @@ export function CVTab() {
         return;
       }
 
-      if (e.ctrlKey && e.key === "v") {
+      if (mod && e.code === "KeyV") {
         if (!activeFrameKey || !polylineClipboardRef.current) return;
         const clip = polylineClipboardRef.current;
         if (!Array.isArray(clip.points) || !clip.points.length) return;
@@ -2582,7 +2588,7 @@ export function CVTab() {
         return;
       }
 
-      if (e.ctrlKey && !e.shiftKey && e.key === "z") {
+      if (mod && !e.shiftKey && e.code === "KeyZ") {
         if (!activeFrameKey) return;
         const h = polylineHistoryRef.current[activeFrameKey];
         if (!h || !h.undo.length) return;
@@ -2596,7 +2602,7 @@ export function CVTab() {
         return;
       }
 
-      if (e.ctrlKey && e.shiftKey && (e.key === "z" || e.key === "Z")) {
+      if (mod && e.shiftKey && e.code === "KeyZ") {
         if (!activeFrameKey) return;
         const h = polylineHistoryRef.current[activeFrameKey];
         if (!h || !h.redo.length) return;
@@ -2942,21 +2948,25 @@ export function CVTab() {
           </button>
           <button
             type="button"
-            className={analyzeBusy ? "actionBtn actionBtn--primary" : "actionBtn"}
+            className={
+              analyzeRunBusy ? "actionBtn actionBtn--ghost actionBtn--cvBusy" : "actionBtn actionBtn--ghost"
+            }
             onClick={handleAnalyze}
             disabled={analyzeBusy || busy || selectedCount === 0}
             title={selectedCount === 0 ? "Сначала выдели видео слева" : "Запустить анализ выделенных видео"}
           >
-            {analyzeBusy ? "Анализ…" : "Анализ"}
+            {analyzeRunBusy ? "Анализ…" : "Анализ"}
           </button>
           <button
             type="button"
-            className={analyzeBusy ? "actionBtn actionBtn--primary" : "actionBtn"}
+            className={
+              tunerRunBusy ? "actionBtn actionBtn--ghost actionBtn--cvBusy" : "actionBtn actionBtn--ghost"
+            }
             onClick={handleTuner}
             disabled={analyzeBusy || busy || selectedCount === 0}
             title={selectedCount === 0 ? "Сначала выдели видео слева" : "Разложить выбранные видео на кадры"}
           >
-            {analyzeBusy ? "Тюнер…" : "Тюнер"}
+            {tunerRunBusy ? "Тюнер…" : "Тюнер"}
           </button>
           <button
             type="button"

@@ -48,9 +48,23 @@ export const DEFAULT_CV_ANALYZE_SETTINGS = {
   maxMeanAbsErrorCenterDistanceMm: 0.01,
 };
 
+/** UTF-8 байты «≤»/«≥», ошибочно прочитанные как Windows-1252 (â + ‰ + ¤/¥). */
+function fixLaserRuleUtf8Mojibake(s) {
+  if (typeof s !== "string" || !s) return s;
+  return s
+    .replace(/\u00e2\u2030\u00a4/g, "\u2264")
+    .replace(/\u00e2\u2030\u00a5/g, "\u2265");
+}
+
 /** Слияние с дефолтами: пустое основное правило в localStorage → строка по умолчанию (миграция v3 не повторяется при version 3). */
 function normalizeCvAnalyzeSettings(persisted) {
   const m = { ...DEFAULT_CV_ANALYZE_SETTINGS, ...(persisted || {}) };
+  if (m.laserPixelRule != null) {
+    m.laserPixelRule = fixLaserRuleUtf8Mojibake(String(m.laserPixelRule));
+  }
+  if (m.laserFallbackRule != null) {
+    m.laserFallbackRule = fixLaserRuleUtf8Mojibake(String(m.laserFallbackRule));
+  }
   if (!String(m.laserPixelRule ?? "").trim()) {
     m.laserPixelRule = DEFAULT_CV_ANALYZE_SETTINGS.laserPixelRule;
   }

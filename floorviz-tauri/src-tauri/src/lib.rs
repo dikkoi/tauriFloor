@@ -1732,6 +1732,7 @@ fn run_cv_analysis_job_worker(
             .current_dir(&out_dir)
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
+            .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1792,12 +1793,11 @@ fn run_cv_analysis_job_worker(
             }
             if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(trimmed) {
                 if let Some(obj) = v.as_object_mut() {
-                    if !obj.contains_key("runId") {
-                        obj.insert(
-                            "runId".to_string(),
-                            serde_json::Value::String(run_id.clone()),
-                        );
-                    }
+                    // Всегда подставляем runId потока — иначе рассинхрон с JS срывает completed/failed.
+                    obj.insert(
+                        "runId".to_string(),
+                        serde_json::Value::String(run_id.clone()),
+                    );
                 }
                 emit(v);
             }
@@ -2460,6 +2460,7 @@ fn run_python_script_in_dir(script_path: &Path, payload: &str, work_dir: &Path) 
             .current_dir(work_dir)
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUTF8", "1")
+            .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
