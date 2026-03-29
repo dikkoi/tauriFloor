@@ -16,6 +16,9 @@
   * bg_*: ROI вне полигона (+5 px отступ от полигона)
 - пишет Parquet в папку прогона (батчами, чтобы не держать все строки в RAM)
 
+Сериализация: значения в списках метрик готовятся как float32 в to_py_list(), в Parquet для стабильности схемы
+хранятся как list<float64> (расширение типа, смысл чисел тот же).
+
 Payload (stdin JSON, опционально):
 - writeBatchSize / parquetBatchSize: int >= 1, размер батча записи (по умолчанию 64)
 - includeBackgroundOnlyFrames: bool, по умолчанию True. Если False — кадры без полигона лазера
@@ -28,12 +31,123 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 POLYGON_DILATE_PX = 5
 LOCAL_CONTRAST_BLUR_K = 31
 MAX_LASER_SAMPLES_PER_FRAME = 20_000
 MAX_BG_SAMPLES_PER_FRAME = 30_000
 PARQUET_WRITE_BATCH_SIZE = 64
+
+# Порядок колонок совпадает с build_row(); используется для DataFrame и фиксированной Arrow-схемы.
+POINTS_ANALYSIS_COLUMN_ORDER: tuple[str, ...] = (
+    "run_id",
+    "frame_id",
+    "frame_key",
+    "raw_frame_path",
+    "has_laser",
+    "roi_x0",
+    "roi_y0",
+    "roi_x1",
+    "roi_y1",
+    "roi_width",
+    "roi_height",
+    "roi_count",
+    "laser_count_raw",
+    "bg_count_raw",
+    "laser_count_sampled",
+    "bg_count_sampled",
+    "laser_count",
+    "bg_count",
+    "laser_exg_values",
+    "bg_exg_values",
+    "laser_gmaxrb_values",
+    "bg_gmaxrb_values",
+    "laser_g_values",
+    "bg_g_values",
+    "laser_local_contrast_g_values",
+    "bg_local_contrast_g_values",
+    "laser_local_contrast_exg_values",
+    "bg_local_contrast_exg_values",
+    "laser_hue_values",
+    "bg_hue_values",
+    "laser_gnorm_values",
+    "bg_gnorm_values",
+    "laser_laba_values",
+    "bg_laba_values",
+    "laser_intensity_values",
+    "bg_intensity_values",
+    "laser_gradmag_values",
+    "bg_gradmag_values",
+    "roi_profile_g_mean_by_y",
+    "component_aspect_ratio_max",
+    "fwhm_vertical_profile_g_value",
+)
+
+_POINTS_STRING_COLS = frozenset({"run_id", "frame_key", "raw_frame_path"})
+_POINTS_INT_COLS = frozenset(
+    {
+        "frame_id",
+        "roi_x0",
+        "roi_y0",
+        "roi_x1",
+        "roi_y1",
+        "roi_width",
+        "roi_height",
+        "roi_count",
+        "laser_count_raw",
+        "bg_count_raw",
+        "laser_count_sampled",
+        "bg_count_sampled",
+        "laser_count",
+        "bg_count",
+    }
+)
+_POINTS_NULLABLE_FLOAT_COLS = frozenset({"component_aspect_ratio_max", "fwhm_vertical_profile_g_value"})
+_POINTS_LIST_FLOAT_COLS = frozenset(
+    c
+    for c in POINTS_ANALYSIS_COLUMN_ORDER
+    if c.endswith("_values") or c == "roi_profile_g_mean_by_y"
+)
+
+
+def _field_for_points_analysis_column(name: str) -> pa.Field:
+    if name in _POINTS_STRING_COLS:
+        return pa.field(name, pa.large_string(), nullable=False)
+    if name in _POINTS_INT_COLS:
+        return pa.field(name, pa.int64(), nullable=False)
+    if name == "has_laser":
+        return pa.field(name, pa.bool_(), nullable=False)
+    if name in _POINTS_NULLABLE_FLOAT_COLS:
+        return pa.field(name, pa.float64(), nullable=True)
+    if name in _POINTS_LIST_FLOAT_COLS:
+        return pa.field(name, pa.list_(pa.float64()), nullable=False)
+    raise ValueError(f"Неизвестная колонка points_analysis: {name!r}")
+
+
+def points_analysis_parquet_schema() -> pa.Schema:
+    """Фиксированная схема Parquet: list-колонки всегда list<float64> (входные значения из float32 в to_py_list — см. docstring модуля)."""
+    return pa.schema([_field_for_points_analysis_column(n) for n in POINTS_ANALYSIS_COLUMN_ORDER])
+
+
+def validate_points_analysis_dataframe_columns(df_columns: list[str]) -> None:
+    got = set(df_columns)
+    expected = set(POINTS_ANALYSIS_COLUMN_ORDER)
+    if got != expected:
+        missing = expected - got
+        extra = got - expected
+        raise RuntimeError(
+            "Колонки DataFrame не совпадают с POINTS_ANALYSIS_COLUMN_ORDER "
+            f"(проверьте build_row): missing={sorted(missing)} extra={sorted(extra)}"
+        )
+
+
+def write_empty_points_analysis_parquet(out_path: Path, schema: pa.Schema) -> None:
+    """Один способ: пустая таблица с полной схемой, запись через pq.write_table."""
+    arrays = {field.name: pa.array([], type=field.type) for field in schema}
+    empty = pa.table(arrays, schema=schema)
+    pq.write_table(empty, str(out_path), compression="snappy")
 
 
 def read_payload() -> dict:
@@ -510,14 +624,13 @@ def main() -> int:
 
         try:
             import pandas as pd
-            import pyarrow as pa
-            import pyarrow.parquet as pq
         except Exception as exc:
             raise RuntimeError(
                 "Для экспорта в Parquet нужен pandas + pyarrow. "
                 "Установите: pip install pandas pyarrow"
             ) from exc
 
+        parquet_schema = points_analysis_parquet_schema()
         writer: pq.ParquetWriter | None = None
 
         def flush_batch() -> None:
@@ -525,10 +638,12 @@ def main() -> int:
             if not batch_rows:
                 return
             df = pd.DataFrame(batch_rows)
-            table = pa.Table.from_pandas(df, preserve_index=False)
+            validate_points_analysis_dataframe_columns(list(df.columns))
+            df = df[list(POINTS_ANALYSIS_COLUMN_ORDER)]
+            table = pa.Table.from_pandas(df, schema=parquet_schema, preserve_index=False)
             if writer is None:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                writer = pq.ParquetWriter(str(out_path), table.schema, compression="snappy")
+                writer = pq.ParquetWriter(str(out_path), parquet_schema, compression="snappy")
             writer.write_table(table)
             rows_written += len(batch_rows)
             batch_rows = []
@@ -604,7 +719,7 @@ def main() -> int:
 
         if rows_written == 0:
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            pd.DataFrame().to_parquet(out_path, index=False, engine="pyarrow")
+            write_empty_points_analysis_parquet(out_path, parquet_schema)
 
         result = {
             "ok": True,
