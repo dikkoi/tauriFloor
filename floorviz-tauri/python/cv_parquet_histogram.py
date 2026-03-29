@@ -40,6 +40,40 @@ METRIC_TO_COLUMNS = {
 
 ALLOWED_METRICS = frozenset(DEFAULT_HISTOGRAM_METRICS)
 
+# Минимальная колонка для read_parquet, когда тяжёрые list-поля не нужны (N/A метрики).
+_PARQUET_STUB_COLUMN = "frame_id"
+
+
+def parquet_columns_for_metric(metric: str) -> list[str]:
+    """Имена колонок Parquet, нужные для гистограммы по метрике. Пусто — только scalar N/A."""
+    m = str(metric or "").strip().lower()
+    if m in ("component_aspect_ratio", "fwhm_vertical_profile_g"):
+        return []
+    if m == "vertical_profile_g":
+        return ["roi_profile_g_mean_by_y"]
+    if m in METRIC_TO_COLUMNS:
+        a, b = METRIC_TO_COLUMNS[m]
+        return [a, b]
+    return []
+
+
+def parquet_columns_union_for_metrics(metrics: list[str]) -> list[str]:
+    """Объединение колонок для batch; стабильный порядок для воспроизводимости."""
+    names: set[str] = set()
+    for raw in metrics:
+        m = str(raw or "").strip().lower()
+        if m not in ALLOWED_METRICS:
+            continue
+        names.update(parquet_columns_for_metric(m))
+    return sorted(names)
+
+
+def read_parquet_for_histogram(pd_module, parquet_path: Path, columns: list[str]):
+    """Читает только указанные колонки; при пустом списке — одна лёгкая колонка-заглушка."""
+    if columns:
+        return pd_module.read_parquet(parquet_path, columns=columns)
+    return pd_module.read_parquet(parquet_path, columns=[_PARQUET_STUB_COLUMN])
+
 
 def read_payload() -> dict:
     if sys.stdin is None or sys.stdin.isatty():
@@ -216,7 +250,8 @@ def main() -> int:
             else:
                 metrics_list = list(DEFAULT_HISTOGRAM_METRICS)
 
-            df = pd.read_parquet(parquet_path)
+            batch_cols = parquet_columns_union_for_metrics(metrics_list)
+            df = read_parquet_for_histogram(pd, parquet_path, batch_cols)
             results = {}
             for m in metrics_list:
                 if m not in ALLOWED_METRICS:
@@ -238,7 +273,8 @@ def main() -> int:
             return 0
 
         metric = str(payload.get("metric") or "exg").strip().lower()
-        df = pd.read_parquet(parquet_path)
+        single_cols = parquet_columns_for_metric(metric)
+        df = read_parquet_for_histogram(pd, parquet_path, single_cols)
         out = compute_histogram_for_metric(df, parquet_path, metric, bins)
         sys.stdout.write(json.dumps(out, ensure_ascii=False))
         return 0
