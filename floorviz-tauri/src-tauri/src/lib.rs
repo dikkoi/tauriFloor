@@ -344,6 +344,12 @@ struct CvPointsAnalysisRequest {
     annotations_file_name: Option<String>,
     #[serde(default)]
     output_file_name: Option<String>,
+    /// Размер батча записи Parquet для `cv_points_metrics_to_parquet.py` (None = дефолт в Python).
+    #[serde(default)]
+    write_batch_size: Option<i64>,
+    /// Если false — кадры без полигона не попадают в parquet (меняет выборку фона).
+    #[serde(default = "default_true")]
+    include_background_only_frames: bool,
 }
 
 #[derive(Serialize)]
@@ -3209,6 +3215,8 @@ fn export_cv_points_analysis_parquet(
         "runId": run_id,
         "annotationsFileName": annotations_name,
         "outputFileName": output_name,
+        "writeBatchSize": request.write_batch_size,
+        "includeBackgroundOnlyFrames": request.include_background_only_frames,
     }))
     .map_err(|e| format!("Не удалось сериализовать запрос к python: {}", e))?;
 

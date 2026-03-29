@@ -3,7 +3,7 @@
 """
 Анализ точек (multi-metric):
 - читает tuner_points_annotations.json в папке прогона
-- проходит ВСЕ кадры из annotations.frames
+- проходит кадры из annotations.frames (опционально без «только фон» — см. includeBackgroundOnlyFrames в payload)
 - внутри ROI считает наборы пикселей для:
   * ExG = 2*G-R-B
   * G - max(R,B)
@@ -14,7 +14,12 @@
 - разделение по зонам:
   * laser_*: внутри полигона (если есть)
   * bg_*: ROI вне полигона (+5 px отступ от полигона)
-- пишет Parquet в папку прогона
+- пишет Parquet в папку прогона (батчами, чтобы не держать все строки в RAM)
+
+Payload (stdin JSON, опционально):
+- writeBatchSize / parquetBatchSize: int >= 1, размер батча записи (по умолчанию 64)
+- includeBackgroundOnlyFrames: bool, по умолчанию True. Если False — кадры без полигона лазера
+  не экспортируются (меняет долю негативного класса в выборке).
 """
 
 import json
@@ -28,6 +33,7 @@ POLYGON_DILATE_PX = 5
 LOCAL_CONTRAST_BLUR_K = 31
 MAX_LASER_SAMPLES_PER_FRAME = 20_000
 MAX_BG_SAMPLES_PER_FRAME = 30_000
+PARQUET_WRITE_BATCH_SIZE = 64
 
 
 def read_payload() -> dict:
@@ -188,6 +194,27 @@ def resolve_frame_path(raw_path: str, run_dir: Path) -> Path:
     if p.is_absolute():
         return p
     return (run_dir / p).resolve()
+
+
+def parse_write_batch_size(payload: dict) -> int:
+    raw = payload.get("writeBatchSize")
+    if raw is None:
+        raw = payload.get("parquetBatchSize")
+    if raw is None:
+        return PARQUET_WRITE_BATCH_SIZE
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return PARQUET_WRITE_BATCH_SIZE
+    return max(1, n)
+
+
+def parse_include_background_only_frames(payload: dict) -> bool:
+    """If True (default), export rows for frames without laser polygon (full ROI as bg). If False, skip those frames (changes negative-class statistics)."""
+    v = payload.get("includeBackgroundOnlyFrames")
+    if v is None:
+        return True
+    return bool(v)
 
 
 def extract_frame_metric_sets(
@@ -472,80 +499,122 @@ def main() -> int:
                 if len(pts) >= 3:
                     poly_by_frame_id.setdefault(int(fid), []).append(pts)
 
-        rows: list[dict] = []
+        batch_size = parse_write_batch_size(payload)
+        include_bg_only_frames = parse_include_background_only_frames(payload)
+
         errors: list[str] = []
-
-        for frame_info in frames_list:
-            fid = frame_info.get("id")
-            if fid is None:
-                continue
-            fid = int(fid)
-            frame_key = frame_info.get("frameKey") or frame_info.get("label") or ""
-            raw_path = str(frame_info.get("rawFramePath") or "")
-            if not raw_path.strip():
-                errors.append(f"frame {fid}: пустой rawFramePath")
-                continue
-            resolved_raw_path = resolve_frame_path(raw_path, run_dir)
-            if not resolved_raw_path.is_file():
-                errors.append(
-                    f"frame {fid}: файл не найден: raw='{raw_path}' resolved='{resolved_raw_path}'"
-                )
-                continue
-
-            img = cv2.imread(str(resolved_raw_path), cv2.IMREAD_COLOR)
-            if img is None:
-                errors.append(
-                    f"frame {fid}: не удалось прочитать: raw='{raw_path}' resolved='{resolved_raw_path}'"
-                )
-                continue
-
-            h, w = img.shape[:2]
-            roi = compute_roi_rect(h, w, roi_meta)
-
-            polygon_points_list = poly_by_frame_id.get(fid)
-            has_laser = polygon_points_list is not None and len(polygon_points_list) > 0
-
-            if has_laser:
-                combined_mask = np.zeros((h, w), dtype=np.uint8)
-                for pts in polygon_points_list:
-                    m = build_polygon_mask(h, w, pts)
-                    combined_mask = cv2.bitwise_or(combined_mask, m)
-                metric_sets = extract_frame_metric_sets(img, roi, combined_mask)
-            else:
-                metric_sets = extract_frame_metric_sets(img, roi, None)
-
-            row = build_row(
-                run_id=run_id,
-                frame_id=fid,
-                frame_key=frame_key,
-                raw_path=str(resolved_raw_path),
-                roi=roi,
-                has_laser=has_laser,
-                metric_sets=metric_sets,
-            )
-            rows.append(row)
+        batch_rows: list[dict] = []
+        rows_written = 0
+        frames_with_laser_out = 0
+        frames_background_out = 0
 
         try:
             import pandas as pd
+            import pyarrow as pa
+            import pyarrow.parquet as pq
         except Exception as exc:
             raise RuntimeError(
                 "Для экспорта в Parquet нужен pandas + pyarrow. "
                 "Установите: pip install pandas pyarrow"
             ) from exc
 
-        df = pd.DataFrame(rows)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        df.to_parquet(out_path, index=False, engine="pyarrow")
+        writer: pq.ParquetWriter | None = None
+
+        def flush_batch() -> None:
+            nonlocal writer, batch_rows, rows_written
+            if not batch_rows:
+                return
+            df = pd.DataFrame(batch_rows)
+            table = pa.Table.from_pandas(df, preserve_index=False)
+            if writer is None:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                writer = pq.ParquetWriter(str(out_path), table.schema, compression="snappy")
+            writer.write_table(table)
+            rows_written += len(batch_rows)
+            batch_rows = []
+
+        try:
+            for frame_info in frames_list:
+                fid = frame_info.get("id")
+                if fid is None:
+                    continue
+                fid = int(fid)
+                frame_key = frame_info.get("frameKey") or frame_info.get("label") or ""
+                raw_path = str(frame_info.get("rawFramePath") or "")
+                if not raw_path.strip():
+                    errors.append(f"frame {fid}: пустой rawFramePath")
+                    continue
+                resolved_raw_path = resolve_frame_path(raw_path, run_dir)
+                if not resolved_raw_path.is_file():
+                    errors.append(
+                        f"frame {fid}: файл не найден: raw='{raw_path}' resolved='{resolved_raw_path}'"
+                    )
+                    continue
+
+                polygon_points_list = poly_by_frame_id.get(fid)
+                has_laser = polygon_points_list is not None and len(polygon_points_list) > 0
+                if not include_bg_only_frames and not has_laser:
+                    continue
+
+                img = cv2.imread(str(resolved_raw_path), cv2.IMREAD_COLOR)
+                if img is None:
+                    errors.append(
+                        f"frame {fid}: не удалось прочитать: raw='{raw_path}' resolved='{resolved_raw_path}'"
+                    )
+                    continue
+
+                h, w = img.shape[:2]
+                roi = compute_roi_rect(h, w, roi_meta)
+
+                if has_laser:
+                    combined_mask = np.zeros((h, w), dtype=np.uint8)
+                    for pts in polygon_points_list:
+                        m = build_polygon_mask(h, w, pts)
+                        combined_mask = cv2.bitwise_or(combined_mask, m)
+                    metric_sets = extract_frame_metric_sets(img, roi, combined_mask)
+                    del combined_mask
+                else:
+                    metric_sets = extract_frame_metric_sets(img, roi, None)
+
+                row = build_row(
+                    run_id=run_id,
+                    frame_id=fid,
+                    frame_key=frame_key,
+                    raw_path=str(resolved_raw_path),
+                    roi=roi,
+                    has_laser=has_laser,
+                    metric_sets=metric_sets,
+                )
+                del img
+                del metric_sets
+
+                if row.get("has_laser"):
+                    frames_with_laser_out += 1
+                else:
+                    frames_background_out += 1
+
+                batch_rows.append(row)
+                if len(batch_rows) >= batch_size:
+                    flush_batch()
+
+            flush_batch()
+        finally:
+            if writer is not None:
+                writer.close()
+
+        if rows_written == 0:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame().to_parquet(out_path, index=False, engine="pyarrow")
 
         result = {
             "ok": True,
             "runId": run_id,
             "annotationsPath": str(ann_path),
             "outputPath": str(out_path),
-            "rowsCount": len(rows),
+            "rowsCount": rows_written,
             "framesTotal": len(frames_list),
-            "framesWithLaser": sum(1 for r in rows if r.get("has_laser")),
-            "framesBackground": sum(1 for r in rows if not r.get("has_laser")),
+            "framesWithLaser": frames_with_laser_out,
+            "framesBackground": frames_background_out,
         }
         if errors:
             result["warnings"] = errors[:20]
