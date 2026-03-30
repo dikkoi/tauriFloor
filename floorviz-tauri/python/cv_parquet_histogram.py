@@ -57,17 +57,6 @@ def parquet_columns_for_metric(metric: str) -> list[str]:
     return []
 
 
-def parquet_columns_union_for_metrics(metrics: list[str]) -> list[str]:
-    """Объединение колонок для batch; стабильный порядок для воспроизводимости."""
-    names: set[str] = set()
-    for raw in metrics:
-        m = str(raw or "").strip().lower()
-        if m not in ALLOWED_METRICS:
-            continue
-        names.update(parquet_columns_for_metric(m))
-    return sorted(names)
-
-
 def read_parquet_for_histogram(pd_module, parquet_path: Path, columns: list[str]):
     """Читает только указанные колонки; при пустом списке — одна лёгкая колонка-заглушка."""
     if columns:
@@ -250,15 +239,18 @@ def main() -> int:
             else:
                 metrics_list = list(DEFAULT_HISTOGRAM_METRICS)
 
-            batch_cols = parquet_columns_union_for_metrics(metrics_list)
-            df = read_parquet_for_histogram(pd, parquet_path, batch_cols)
             results = {}
             for m in metrics_list:
                 if m not in ALLOWED_METRICS:
                     results[m] = {"ok": False, "error": f"Unsupported metric: {m}"}
                     continue
                 try:
-                    results[m] = compute_histogram_for_metric(df, parquet_path, m, bins)
+                    cols = parquet_columns_for_metric(m)
+                    df = read_parquet_for_histogram(pd, parquet_path, cols)
+                    try:
+                        results[m] = compute_histogram_for_metric(df, parquet_path, m, bins)
+                    finally:
+                        del df
                 except Exception as exc:
                     results[m] = {"ok": False, "error": str(exc)}
 

@@ -17,8 +17,8 @@ from cv_parquet_pixel_features import (
     DEFAULT_MAX_SAMPLES_PER_CLASS,
     METRIC_TO_COLUMNS,
     build_xy_from_parquet,
+    read_parquet_for_xy_metrics,
     stratified_train_test_split,
-    subsample_xy,
 )
 from cv_rule_expression import (
     ParseError,
@@ -77,11 +77,11 @@ def main() -> int:
         if not parquet_path.is_file():
             raise RuntimeError(f"Parquet not found: {parquet_path}")
 
-        df = pd.read_parquet(parquet_path)
-        if len(df) == 0:
-            raise RuntimeError("Parquet пуст: нет строк.")
+        df = read_parquet_for_xy_metrics(parquet_path, metrics, pd)
 
-        X, y, length_mismatch_frames, aligned_rows, skipped_empty = build_xy_from_parquet(df, metrics)
+        X, y, length_mismatch_frames, aligned_rows, skipped_empty, subsampled = build_xy_from_parquet(
+            df, metrics, max_per_class=max_samples, reservoir_seed=seed
+        )
         if X.shape[0] < 2:
             raise RuntimeError(
                 f"Слишком мало точек после сборки: {X.shape[0]}. "
@@ -93,9 +93,6 @@ def main() -> int:
         y = y[mask]
         if X.shape[0] < 2:
             raise RuntimeError("После удаления NaN/Inf слишком мало точек.")
-
-        subsampled = False
-        X, y, subsampled = subsample_xy(X, y, max_samples, seed)
 
         n0 = int(np.sum(y == 0))
         n1 = int(np.sum(y == 1))

@@ -108,7 +108,7 @@ export function ProjectEditor({
 
   const importDraftRows = useMemo(() => {
     if (!project.sources.length) return [];
-    return project.sources.slice(-8).reverse().map((source, idx) => {
+    return [...project.sources].reverse().map((source, idx) => {
       const sourcePoints = project.points.filter((pt) => pt.sourceId === source.id);
       const appliedPoints = sourcePoints.length;
       const xs = sourcePoints.map((pt) => pt.x).filter(Number.isFinite);
@@ -648,7 +648,10 @@ export function ProjectEditor({
               </select>
             </label>
           </div>
-          <div className="reviewTableWrap reviewTableWrap--compact">
+          <div
+            className="reviewTableWrap reviewTableWrap--compact"
+            style={{ maxHeight: 'min(70vh, 560px)', overflow: 'auto' }}
+          >
             <table className="reviewTable reviewTable--draft reviewTable--draftImport">
               <thead>
                 <tr>

@@ -504,11 +504,18 @@ export function useProject() {
       setImportSummary("Импорт CV: нет данных для добавления.");
       return;
     }
+    const prepared = normalizedRows.map((row) => {
+      const values = Array.isArray(row?.values)
+        ? row.values.filter((v) => Number.isFinite(Number(v))).map(Number)
+        : [];
+      return { row, values };
+    });
+    const skippedNoValues = prepared.filter((p) => !p.values.length).length;
+    const addedSources = prepared.length - skippedNoValues;
     const nowIso = new Date().toISOString();
     setProject((prev) => {
       let next = { ...prev, updatedAt: nowIso };
-      normalizedRows.forEach((row, idx) => {
-        const values = Array.isArray(row?.values) ? row.values.filter((v) => Number.isFinite(Number(v))).map(Number) : [];
+      prepared.forEach(({ row, values }, idx) => {
         if (!values.length) return;
         const xs = values.map((_, i) => i);
         const ys = [0];
@@ -552,8 +559,12 @@ export function useProject() {
       });
       return rebuildProjectPointsFromSources(next);
     });
+    const skipPart =
+      skippedNoValues > 0
+        ? ` Пропущено строк без данных по выбранному типу замера: ${skippedNoValues}.`
+        : "";
     setImportSummary(
-      `CV импорт: добавлено источников ${normalizedRows.length}, тип замера ${measureType || "—"}. Настрой координаты и нажми «Применить».`
+      `CV импорт: добавлено источников ${addedSources} из ${normalizedRows.length}.${skipPart} Тип замера: ${measureType || "—"}. Настрой координаты и нажми «Применить».`
     );
   }, []);
 

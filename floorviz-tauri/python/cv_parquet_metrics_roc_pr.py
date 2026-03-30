@@ -146,15 +146,9 @@ def auc_mann_whitney(y: np.ndarray, s: np.ndarray) -> float:
     return (s_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
-def otsu_threshold(values: np.ndarray, n_bins: int = OTSU_BINS) -> float:
-    v = values[np.isfinite(values)]
-    if v.size < 2:
-        return float("nan")
-    lo, hi = float(np.min(v)), float(np.max(v))
-    if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
-        return float(lo)
-    hist, bin_edges = np.histogram(v, bins=n_bins, range=(lo, hi))
-    hist = hist.astype(np.float64)
+def otsu_threshold_from_histogram(hist: np.ndarray, bin_edges: np.ndarray) -> float:
+    """Порог Оцу по уже посчитанной гистограмме (как в otsu_threshold после np.histogram)."""
+    hist = np.asarray(hist, dtype=np.float64)
     total = hist.sum()
     if total <= 0:
         return float("nan")
@@ -168,6 +162,47 @@ def otsu_threshold(values: np.ndarray, n_bins: int = OTSU_BINS) -> float:
     idx = int(np.argmax(sigma_b2))
     t = 0.5 * (float(bin_edges[idx]) + float(bin_edges[idx + 1]))
     return t
+
+
+def otsu_threshold_from_laser_bg(
+    laser: np.ndarray,
+    bg: np.ndarray,
+    *,
+    inverted: bool,
+    n_bins: int = OTSU_BINS,
+) -> float:
+    """
+    Оцу на объединении laser/bg без np.concatenate: сумма гистограмм с общими границами.
+    inverted=True соответствует otsu_threshold(np.concatenate([-laser, -bg])).
+    """
+    laser = laser[np.isfinite(laser)]
+    bg = bg[np.isfinite(bg)]
+    if laser.size == 0 or bg.size == 0:
+        return float("nan")
+    lo_o = min(float(np.min(laser)), float(np.min(bg)))
+    hi_o = max(float(np.max(laser)), float(np.max(bg)))
+    if not math.isfinite(lo_o) or not math.isfinite(hi_o) or hi_o <= lo_o:
+        return float(lo_o)
+    if inverted:
+        lo_r, hi_r = -hi_o, -lo_o
+        hist_l, edges = np.histogram(-laser, bins=n_bins, range=(lo_r, hi_r))
+        hist_b, _ = np.histogram(-bg, bins=n_bins, range=(lo_r, hi_r))
+    else:
+        hist_l, edges = np.histogram(laser, bins=n_bins, range=(lo_o, hi_o))
+        hist_b, _ = np.histogram(bg, bins=n_bins, range=(lo_o, hi_o))
+    hist = hist_l.astype(np.float64) + hist_b.astype(np.float64)
+    return otsu_threshold_from_histogram(hist, edges)
+
+
+def otsu_threshold(values: np.ndarray, n_bins: int = OTSU_BINS) -> float:
+    v = values[np.isfinite(values)]
+    if v.size < 2:
+        return float("nan")
+    lo, hi = float(np.min(v)), float(np.max(v))
+    if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
+        return float(lo)
+    hist, bin_edges = np.histogram(v, bins=n_bins, range=(lo, hi))
+    return otsu_threshold_from_histogram(hist, bin_edges)
 
 
 def roc_youden_pr_at_unique_thresholds(
@@ -309,17 +344,17 @@ def compute_one_metric(
         auc_rep = None
         polarity = "none"
         score_eff = score
-        otsu_vals = np.concatenate([laser, bg])
+        otsu_inverted = False
     else:
         auc_rep = float(max(auc_raw, 1.0 - auc_raw))
         if auc_raw < 0.5:
             polarity = "inverted"
             score_eff = -score
-            otsu_vals = np.concatenate([-laser, -bg])
+            otsu_inverted = True
         else:
             polarity = "normal"
             score_eff = score
-            otsu_vals = np.concatenate([laser, bg])
+            otsu_inverted = False
 
     youden_eff, precision, recall = roc_youden_pr_at_unique_thresholds(y, score_eff)
     precision, recall = downsample_pr_by_recall(precision, recall, PR_DOWNSAMPLE)
@@ -329,7 +364,7 @@ def compute_one_metric(
     else:
         youden_thr = float(youden_eff) if math.isfinite(youden_eff) else float("nan")
 
-    otsu_t = otsu_threshold(otsu_vals)
+    otsu_t = otsu_threshold_from_laser_bg(laser, bg, inverted=otsu_inverted)
     if polarity == "inverted":
         otsu_thr = float(-otsu_t) if math.isfinite(otsu_t) else None
     else:
@@ -372,33 +407,67 @@ def main() -> int:
             raise RuntimeError(f"Parquet not found: {parquet_path}")
 
         import pandas as pd  # type: ignore
+        import pyarrow.parquet as pq  # type: ignore
 
-        df = pd.read_parquet(parquet_path)
-        if len(df) == 0:
+        if pq.ParquetFile(parquet_path).metadata.num_rows == 0:
             raise RuntimeError("Parquet пуст: нет строк.")
 
+        err_row = {
+            "auc": None,
+            "youdenThreshold": None,
+            "otsuThreshold": None,
+            "polarity": "none",
+            "precision": [],
+            "recall": [],
+        }
         rows: List[Dict[str, Any]] = []
         for metric in DEFAULT_METRICS:
-            laser, bg, err = extract_laser_bg(df, metric)
-            if err is not None or laser is None:
+            if metric in ("component_aspect_ratio", "fwhm_vertical_profile_g"):
                 rows.append(
                     {
+                        **err_row,
                         "metric": metric,
                         "ok": False,
-                        "error": err or "n/a",
-                        "auc": None,
-                        "youdenThreshold": None,
-                        "otsuThreshold": None,
-                        "polarity": "none",
-                        "precision": [],
-                        "recall": [],
+                        "error": "scalar-only: нет пары laser/bg в parquet для ROC",
                     }
                 )
                 continue
-            s0, s1 = subsample_seeds_for_metric(seed, metric)
-            one = compute_one_metric(laser, bg, s0)
-            one["metric"] = metric
-            rows.append(one)
+            if metric not in METRIC_TO_COLUMNS:
+                rows.append(
+                    {
+                        **err_row,
+                        "metric": metric,
+                        "ok": False,
+                        "error": f"неподдерживаемая метрика: {metric}",
+                    }
+                )
+                continue
+
+            lc, bc = METRIC_TO_COLUMNS[metric]
+            df = pd.read_parquet(parquet_path, columns=[lc, bc])
+            try:
+                laser, bg, err = extract_laser_bg(df, metric)
+                if err is not None or laser is None:
+                    rows.append(
+                        {
+                            "metric": metric,
+                            "ok": False,
+                            "error": err or "n/a",
+                            "auc": None,
+                            "youdenThreshold": None,
+                            "otsuThreshold": None,
+                            "polarity": "none",
+                            "precision": [],
+                            "recall": [],
+                        }
+                    )
+                    continue
+                s0, _s1 = subsample_seeds_for_metric(seed, metric)
+                one = compute_one_metric(laser, bg, s0)
+                one["metric"] = metric
+                rows.append(one)
+            finally:
+                del df
 
         def sort_key(r: Dict[str, Any]) -> Tuple[float, str]:
             a = r.get("auc")
