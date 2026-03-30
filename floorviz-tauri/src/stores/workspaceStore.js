@@ -212,6 +212,19 @@ export const useWorkspaceStore = create((set, get) => ({
         },
       },
     })),
+  resetCvTransientCatalog: () =>
+    set((state) => ({
+      lastCvAnalysis: {
+        ...emptyCvAnalysis(),
+        ...(state.lastCvAnalysis || {}),
+        catalog: {
+          ...emptyCvAnalysis().catalog,
+          ...(state.lastCvAnalysis?.catalog || {}),
+          manualCenters: {},
+          manualPolylines: {},
+        },
+      },
+    })),
   setManualCenters: (manualCenters) =>
     set((state) => ({
       lastCvAnalysis: {

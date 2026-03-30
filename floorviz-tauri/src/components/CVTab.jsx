@@ -301,6 +301,7 @@ export function CVTab() {
   const setVideoCatalog = useWorkspaceStore((state) => state.setVideoCatalog);
   const setSelectedVideoPaths = useWorkspaceStore((state) => state.setSelectedVideoPaths);
   const setThumbStripMode = useWorkspaceStore((state) => state.setThumbStripMode);
+  const resetCvTransientCatalog = useWorkspaceStore((state) => state.resetCvTransientCatalog);
   const setManualPolylines = useWorkspaceStore((state) => state.setManualPolylines);
   const setManualCenters = useWorkspaceStore((state) => state.setManualCenters);
   const setArucoResultByFrame = useWorkspaceStore((state) => state.setArucoResultByFrame);
@@ -582,6 +583,31 @@ export function CVTab() {
   const scatterReqGenRef = useRef(0);
   const scatterViewKeyRef = useRef("");
 
+  const toFrameBaseKey = useCallback(
+    (frame, fallback = "") => frame?.label || frame?.rawFramePath || frame?.debugFramePath || fallback,
+    []
+  );
+
+  const toRunScopedFrameKey = useCallback((frameBaseKey, runIdHint) => {
+    const base = typeof frameBaseKey === "string" ? frameBaseKey : "";
+    if (!base) return "";
+    const rid = typeof runIdHint === "string" ? runIdHint.trim() : "";
+    if (!rid) return base;
+    const prefix = `${rid}::`;
+    return base.startsWith(prefix) ? base : `${prefix}${base}`;
+  }, []);
+
+  const resetTransientViewerState = useCallback(() => {
+    resetCvTransientCatalog();
+    autoSaveDirtyRef.current = false;
+    polylineHistoryRef.current = {};
+    polylineClipboardRef.current = null;
+    setManualActivePointIdx(null);
+    setCtrlHover(null);
+    setSvgOverlayOn(false);
+    setSvgArucoOverlayOn(false);
+  }, [resetCvTransientCatalog]);
+
   useEffect(() => {
     histCacheRef.current = histCache;
   }, [histCache]);
@@ -646,8 +672,8 @@ export function CVTab() {
 
   const selectedCount = selected.size;
   const activeFrame = frames?.[activeFrameIdx] ?? null;
-  const activeFrameKey =
-    activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
+  const activeFrameBaseKey = toFrameBaseKey(activeFrame, String(activeFrameIdx));
+  const activeFrameKey = toRunScopedFrameKey(activeFrameBaseKey, lastAnalyzeRunId);
   const activeEventId =
     typeof activeFrame?.eventId === "string" && activeFrame.eventId.trim().length > 0
       ? activeFrame.eventId.trim()
@@ -1284,6 +1310,7 @@ export function CVTab() {
         arucoVideoSampleResult: null,
       },
     });
+    resetTransientViewerState();
     setSavedRoiHint({
       centerWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
       yStartPercent: analyzeSettings.roiYStartPercent ?? 0,
@@ -1351,6 +1378,7 @@ export function CVTab() {
     selected,
     analyzeSettings,
     patchCvSession,
+    resetTransientViewerState,
     resetCvAnalysisJob,
     setActiveRunId,
     setActiveFrameIdx,
@@ -1383,6 +1411,7 @@ export function CVTab() {
         arucoVideoSampleResult: null,
       },
     });
+    resetTransientViewerState();
     setSavedRoiHint({
       centerWidthPercent: analyzeSettings.roiCenterWidthPercent ?? 40,
       yStartPercent: analyzeSettings.roiYStartPercent ?? 0,
@@ -1450,6 +1479,7 @@ export function CVTab() {
     selected,
     analyzeSettings,
     patchCvSession,
+    resetTransientViewerState,
     resetCvAnalysisJob,
     setActiveRunId,
     setActiveFrameIdx,
@@ -1485,7 +1515,7 @@ export function CVTab() {
       return;
     }
     const framesPayload = frames.map((f) => ({
-      frameKey: f?.label || f?.rawFramePath || f?.debugFramePath || "",
+      frameKey: toRunScopedFrameKey(toFrameBaseKey(f, ""), lastAnalyzeRunId),
       label: f?.label || "",
       rawFramePath: f?.rawFramePath || "",
       videoFile: f?.videoFile || null,
@@ -1514,7 +1544,17 @@ export function CVTab() {
     } catch (e) {
       setStatusLine(`Ошибка сохранения точек: ${String(e?.message ?? e)}`);
     }
-  }, [analyzeSettings.frameStride, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines, setStatusLine]);
+  }, [
+    analyzeSettings.frameStride,
+    frames,
+    lastAnalyzeOutDir,
+    lastAnalyzeRunId,
+    lastAnalyzeVideoPaths,
+    manualPolylines,
+    setStatusLine,
+    toFrameBaseKey,
+    toRunScopedFrameKey,
+  ]);
 
   useEffect(() => {
     if (!autoSaveDirtyRef.current) return;
@@ -1543,7 +1583,7 @@ export function CVTab() {
             roiYEndPercent: analyzeSettings.roiYEndPercent ?? 100,
             videoPaths: lastAnalyzeVideoPaths,
             frames: frames.map((f) => ({
-              frameKey: f?.label || f?.rawFramePath || f?.debugFramePath || "",
+              frameKey: toRunScopedFrameKey(toFrameBaseKey(f, ""), lastAnalyzeRunId),
               label: f?.label || "",
               rawFramePath: f?.rawFramePath || "",
               videoFile: f?.videoFile || null,
@@ -1555,7 +1595,7 @@ export function CVTab() {
       } catch { /* silent */ }
     }, 3000);
     return () => clearTimeout(autoSaveTimerRef.current);
-  }, [analyzeSettings, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines]);
+  }, [analyzeSettings, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines, toFrameBaseKey, toRunScopedFrameKey]);
 
   const handlePointsAnalysis = useCallback(async () => {
     if (!lastAnalyzeOutDir) {
@@ -2361,6 +2401,7 @@ export function CVTab() {
       dispatchPreviewTransform({ type: "reset" });
       imageCacheRef.current = new Map();
       setThumbVersion((v) => v + 1);
+      resetTransientViewerState();
 
       const restoredPolylines = {};
       let nextSavedRoiHint = null;
@@ -2383,7 +2424,8 @@ export function CVTab() {
         for (const f of savedAnnotations.frames) {
           if (!f || typeof f !== "object") continue;
           const id = Number(f.id);
-          const frameKey = typeof f.frameKey === "string" ? f.frameKey : "";
+          const rawFrameKey = typeof f.frameKey === "string" ? f.frameKey : "";
+          const frameKey = toRunScopedFrameKey(rawFrameKey, runId);
           if (Number.isFinite(id) && frameKey) {
             frameKeyById.set(id, frameKey);
           }
@@ -2417,6 +2459,7 @@ export function CVTab() {
     }
   }, [
     patchCvSession,
+    resetTransientViewerState,
     runPickerId,
     setActiveFrameIdx,
     setActiveRunId,
@@ -2425,6 +2468,7 @@ export function CVTab() {
     setManualPolylines,
     setSavedRoiHint,
     setStatusLine,
+    toRunScopedFrameKey,
   ]);
 
   /** После правки manifest: перезагрузка кадров и выбор индекса по eventId либо fallback. */
@@ -2456,6 +2500,10 @@ export function CVTab() {
             cvAnalysisStatus: "ready",
             cvAnalysisError: null,
           },
+          catalog: {
+            manualCenters: {},
+            manualPolylines: {},
+          },
           ui: {
             statusLine: loadedFrames.length
               ? `Прогон ${runId} • кадров: ${loadedFrames.length}`
@@ -2478,6 +2526,7 @@ export function CVTab() {
         setPreviewSrc("");
         imageCacheRef.current = new Map();
         setThumbVersion((v) => v + 1);
+        resetTransientViewerState();
       } catch (e) {
         const msg = String(e?.message ?? e);
         setCvAnalysisStatus("error");
@@ -4205,7 +4254,7 @@ export function CVTab() {
                       const title = frame?.label ? String(frame.label) : `#${idx + 1}`;
                       const cached = framePath ? imageCacheRef.current.get(framePath) : "";
                       const thumbKey = framePath || `idx-${idx}`;
-                      const fk = frame?.label || frame?.rawFramePath || frame?.debugFramePath || String(idx);
+                      const fk = toRunScopedFrameKey(toFrameBaseKey(frame, String(idx)), lastAnalyzeRunId);
                       const thumbPoly = manualPolylines?.[fk];
                       const thumbHasAnnotation = thumbPoly && Array.isArray(thumbPoly.points) && thumbPoly.points.length > 0;
                       return (
