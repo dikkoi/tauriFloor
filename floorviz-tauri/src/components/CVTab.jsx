@@ -302,6 +302,7 @@ export function CVTab() {
   const setSelectedVideoPaths = useWorkspaceStore((state) => state.setSelectedVideoPaths);
   const setThumbStripMode = useWorkspaceStore((state) => state.setThumbStripMode);
   const setManualPolylines = useWorkspaceStore((state) => state.setManualPolylines);
+  const setManualCenters = useWorkspaceStore((state) => state.setManualCenters);
   const setArucoResultByFrame = useWorkspaceStore((state) => state.setArucoResultByFrame);
   const setArucoVideoSampleResult = useWorkspaceStore((state) => state.setArucoVideoSampleResult);
   const setCvAnalysisStatus = useWorkspaceStore((state) => state.setCvAnalysisStatus);
@@ -459,6 +460,8 @@ export function CVTab() {
   const [runRows, setRunRows] = useState([]);
   const [runRowsStatus, setRunRowsStatus] = useState("idle");
   const [savedRoiHint, setSavedRoiHint] = useState(null); // {centerWidthPercent,yStartPercent,yEndPercent}
+  /** analysis: Ctrl+ЛКМ — manual center по eventId; tuner: Ctrl+ЛКМ — полигон */
+  const [cvPointerMode, setCvPointerMode] = useState("analysis");
   const [histLoading, setHistLoading] = useState(false);
   const [histBatchLoading, setHistBatchLoading] = useState(false);
   const [histBins, setHistBins] = useState(128);
@@ -645,7 +648,14 @@ export function CVTab() {
   const activeFrame = frames?.[activeFrameIdx] ?? null;
   const activeFrameKey =
     activeFrame?.label || activeFrame?.rawFramePath || activeFrame?.debugFramePath || String(activeFrameIdx);
-  const manualCenter = manualCenters?.[activeFrameKey] ?? null;
+  const activeEventId =
+    typeof activeFrame?.eventId === "string" && activeFrame.eventId.trim().length > 0
+      ? activeFrame.eventId.trim()
+      : "";
+  const manualCenter =
+    activeEventId && manualCenters?.[activeEventId] != null
+      ? manualCenters[activeEventId]
+      : null;
   const manualPolyline = manualPolylines?.[activeFrameKey] ?? null;
   const manualPolylinePoints = Array.isArray(manualPolyline?.points) ? manualPolyline.points : [];
   const hasManualPolyline = manualPolylinePoints.length > 0;
@@ -2417,6 +2427,141 @@ export function CVTab() {
     setStatusLine,
   ]);
 
+  /** После правки manifest: перезагрузка кадров и выбор индекса по eventId либо fallback. */
+  const reloadRunPreserveSelection = useCallback(
+    async (preferredEventId, fallbackFrameIdx) => {
+      const rid = (lastAnalyzeRunId || "").trim();
+      if (!rid) {
+        setStatusLine("Нет открытого прогона для перезагрузки.");
+        return;
+      }
+      setCvAnalysisStatus("loading");
+      setCvAnalysisError(null);
+      try {
+        const result = await invoke("load_cv_run_frames", { runId: rid });
+        const loadedFrames = Array.isArray(result?.frames) ? result.frames : [];
+        const outDir = typeof result?.outDir === "string" ? result.outDir : "";
+        const runId = typeof result?.runId === "string" ? result.runId : rid;
+        const videoPaths = [
+          ...new Set(
+            loadedFrames.map((f) => f?.videoFile).filter((v) => typeof v === "string" && v.length)
+          ),
+        ];
+        patchCvSession({
+          data: {
+            frames: loadedFrames,
+            runId,
+            outDir,
+            lastAnalyzeVideoPaths: videoPaths,
+            cvAnalysisStatus: "ready",
+            cvAnalysisError: null,
+          },
+          ui: {
+            statusLine: loadedFrames.length
+              ? `Прогон ${runId} • кадров: ${loadedFrames.length}`
+              : `Прогон ${runId}, кадры не найдены`,
+          },
+        });
+        let nextIdx = 0;
+        if (preferredEventId) {
+          const i = loadedFrames.findIndex((f) => f?.eventId === preferredEventId);
+          if (i >= 0) nextIdx = i;
+          else if (Number.isFinite(fallbackFrameIdx)) {
+            const fb = Math.floor(fallbackFrameIdx);
+            nextIdx = Math.min(Math.max(0, fb), Math.max(0, loadedFrames.length - 1));
+          }
+        } else if (Number.isFinite(fallbackFrameIdx)) {
+          const fb = Math.floor(fallbackFrameIdx);
+          nextIdx = Math.min(Math.max(0, fb), Math.max(0, loadedFrames.length - 1));
+        }
+        setActiveFrameIdx(nextIdx);
+        setPreviewSrc("");
+        imageCacheRef.current = new Map();
+        setThumbVersion((v) => v + 1);
+      } catch (e) {
+        const msg = String(e?.message ?? e);
+        setCvAnalysisStatus("error");
+        setCvAnalysisError(msg);
+        setStatusLine(`Ошибка перезагрузки прогона: ${msg}`);
+      }
+    },
+    [
+      lastAnalyzeRunId,
+      patchCvSession,
+      setActiveFrameIdx,
+      setCvAnalysisError,
+      setCvAnalysisStatus,
+      setStatusLine,
+    ]
+  );
+
+  const handleApplyManualCenterToManifest = useCallback(async () => {
+    const rid = (lastAnalyzeRunId || "").trim();
+    if (!rid || !activeEventId || !manualCenter || !Number.isFinite(Number(manualCenter.y))) {
+      setStatusLine("Нужны прогон, событие и manual center (Y).");
+      return;
+    }
+    const y = Number(manualCenter.y);
+    const idxBefore = activeFrameIdx;
+    try {
+      await invoke("patch_cv_manifest_event_center_y", {
+        runId: rid,
+        eventId: activeEventId,
+        manualYpx: y,
+      });
+      await reloadRunPreserveSelection(activeEventId, idxBefore);
+      setStatusLine("Манифест: Y перезаписан (weightedExg, maskMedian, lineCenter).");
+    } catch (e) {
+      setStatusLine(`Ошибка: ${String(e?.message ?? e)}`);
+    }
+  }, [
+    activeEventId,
+    activeFrameIdx,
+    lastAnalyzeRunId,
+    manualCenter,
+    reloadRunPreserveSelection,
+    setStatusLine,
+  ]);
+
+  const handlePatchEventStatus = useCallback(
+    async (status) => {
+      const rid = (lastAnalyzeRunId || "").trim();
+      if (!rid || !activeEventId) {
+        setStatusLine("Нужны прогон и событие.");
+        return;
+      }
+      const idxBefore = activeFrameIdx;
+      try {
+        await invoke("patch_cv_manifest_event_status", {
+          runId: rid,
+          eventId: activeEventId,
+          status,
+        });
+        await reloadRunPreserveSelection(activeEventId, idxBefore);
+        setStatusLine(`Статус события: ${status}.`);
+      } catch (e) {
+        setStatusLine(`Ошибка: ${String(e?.message ?? e)}`);
+      }
+    },
+    [activeEventId, activeFrameIdx, lastAnalyzeRunId, reloadRunPreserveSelection, setStatusLine]
+  );
+
+  const handleDeleteManifestEvent = useCallback(async () => {
+    const rid = (lastAnalyzeRunId || "").trim();
+    if (!rid || !activeEventId) {
+      setStatusLine("Нужны прогон и событие.");
+      return;
+    }
+    const idxBefore = activeFrameIdx;
+    try {
+      await invoke("delete_cv_manifest_event", { runId: rid, eventId: activeEventId });
+      await reloadRunPreserveSelection(null, idxBefore);
+      setStatusLine("Событие удалено из манифеста.");
+    } catch (e) {
+      setStatusLine(`Ошибка: ${String(e?.message ?? e)}`);
+    }
+  }, [activeEventId, activeFrameIdx, lastAnalyzeRunId, reloadRunPreserveSelection, setStatusLine]);
+
   const arucoParamsBase = useMemo(
     () => ({
       markerSizeMm: analyzeSettings.markerSizeMm,
@@ -2646,6 +2791,18 @@ export function CVTab() {
     (e) => {
       if (!previewSrc) return;
       if (e.ctrlKey) {
+        if (cvPointerMode === "analysis") {
+          if (e.button !== 0) return;
+          const coords = getImageCoordsFromPointer(e);
+          if (!coords || !activeEventId) return;
+          e.preventDefault();
+          const prevMc = cv.catalog?.manualCenters || {};
+          setManualCenters({
+            ...prevMc,
+            [activeEventId]: { x: coords.x, y: coords.y },
+          });
+          return;
+        }
         const coords = getImageCoordsFromPointer(e);
         if (!coords) return;
         e.preventDefault();
@@ -2719,8 +2876,11 @@ export function CVTab() {
       setPreviewPanning(true);
     },
     [
+      activeEventId,
       activeFrameKey,
+      cv.catalog?.manualCenters,
       cv.catalog?.manualPolylines,
+      cvPointerMode,
       getImageCoordsFromPointer,
       previewFit.baseScale,
       pushPolylineUndoSnapshot,
@@ -2729,6 +2889,7 @@ export function CVTab() {
       previewTransform.pan.y,
       previewTransform.zoom,
       setManualActivePointIdx,
+      setManualCenters,
       setManualPolylines,
     ]
   );
@@ -3371,6 +3532,25 @@ export function CVTab() {
               >
                 Mask
               </button>
+              <span className="cvPointerModeSep" aria-hidden="true" />
+              <button
+                type="button"
+                className={cvPointerMode === "analysis" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={() => setCvPointerMode("analysis")}
+                disabled={frames.length === 0}
+                title="Ctrl+ЛКМ: черновик manual center (по eventId)"
+              >
+                Центр
+              </button>
+              <button
+                type="button"
+                className={cvPointerMode === "tuner" ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
+                onClick={() => setCvPointerMode("tuner")}
+                disabled={frames.length === 0}
+                title="Ctrl+ЛКМ: полигон тюнера"
+              >
+                Тюнер
+              </button>
               <button
                 type="button"
                 className={arucoBusy ? "miniModeBtn miniModeBtn--active" : "miniModeBtn"}
@@ -3392,6 +3572,7 @@ export function CVTab() {
             </div>
           )}
           <div className="cvPreviewRow">
+            <div className="cvPreviewCol">
             <div
               className="cvPreviewFrame"
               aria-label="Окно предпросмотра"
@@ -3414,6 +3595,14 @@ export function CVTab() {
             >
               {previewSrc ? (
                 <>
+                  {Number.isFinite(activeFrame?.videoTimeS) &&
+                    (previewMode === "overlay" ||
+                      previewMode === "mask" ||
+                      (previewMode === "raw" && !activeFrame?.rawFramePath)) && (
+                      <div className="cvVideoTimeBadge" title="Время в хронологии исходного видео">
+                        t = {Number(activeFrame.videoTimeS).toFixed(3)} s
+                      </div>
+                    )}
                   {frames.length > 1 && (
                     <>
                       <button
@@ -3473,37 +3662,37 @@ export function CVTab() {
                       {arucoOverlaySvg}
                     </div>
                   )}
-                  {ctrlHover && manualActionAnchor && (
-                    <>
-                      <div className="cvCursorReadout" style={{ left: ctrlHover.cx + 12, top: ctrlHover.cy - 10 }}>
-                        y={formatMetric(ctrlHover.y, 1)} x={formatMetric(ctrlHover.x, 1)}
-                      </div>
-                      <button
-                        type="button"
-                        className="miniModeBtn miniModeBtn--active"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={handleCompleteManualPolyline}
-                        title="Завершить выделение (замкнуть контур)"
-                        style={{
-                          position: "absolute",
-                          left: manualActionAnchor.cx + 12,
-                          top: manualActionAnchor.cy - 10,
-                          zIndex: 20,
-                          width: 24,
-                          minWidth: 24,
-                          maxWidth: 24,
-                          height: 24,
-                          padding: 0,
-                          lineHeight: "22px",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
-                        disabled={manualPolylinePoints.length < 2}
-                      >
-                        ✓
-                      </button>
-                    </>
+                  {ctrlHover && (
+                    <div className="cvCursorReadout" style={{ left: ctrlHover.cx + 12, top: ctrlHover.cy - 10 }}>
+                      y={formatMetric(ctrlHover.y, 1)} x={formatMetric(ctrlHover.x, 1)}
+                    </div>
+                  )}
+                  {ctrlHover && manualActionAnchor && cvPointerMode === "tuner" && (
+                    <button
+                      type="button"
+                      className="miniModeBtn miniModeBtn--active"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={handleCompleteManualPolyline}
+                      title="Завершить выделение (замкнуть контур)"
+                      style={{
+                        position: "absolute",
+                        left: manualActionAnchor.cx + 12,
+                        top: manualActionAnchor.cy - 10,
+                        zIndex: 20,
+                        width: 24,
+                        minWidth: 24,
+                        maxWidth: 24,
+                        height: 24,
+                        padding: 0,
+                        lineHeight: "22px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                      disabled={manualPolylinePoints.length < 2}
+                    >
+                      ✓
+                    </button>
                   )}
                 </>
               ) : (
@@ -3513,6 +3702,39 @@ export function CVTab() {
                     : "Нажми «Анализ», чтобы получить кадры и увидеть предпросмотр."}
                 </div>
               )}
+            </div>
+            {frames.length > 0 && (
+              <div className="cvEventActionsBar" role="group" aria-label="Событие в манифесте">
+                <span className="cvEventActionsMeta" title="eventId и статус из analysis_manifest.json">
+                  {activeEventId ? activeEventId : "—"}
+                  {activeFrame?.eventStatus ? ` • ${activeFrame.eventStatus}` : ""}
+                </span>
+                <button
+                  type="button"
+                  className="miniModeBtn"
+                  disabled={!activeEventId || !lastAnalyzeRunId}
+                  onClick={() => handlePatchEventStatus("ok")}
+                >
+                  OK
+                </button>
+                <button
+                  type="button"
+                  className="miniModeBtn"
+                  disabled={!activeEventId || !lastAnalyzeRunId}
+                  onClick={() => handlePatchEventStatus("bad")}
+                >
+                  BAD
+                </button>
+                <button
+                  type="button"
+                  className="miniModeBtn"
+                  disabled={!activeEventId || !lastAnalyzeRunId}
+                  onClick={handleDeleteManifestEvent}
+                >
+                  Удалить
+                </button>
+              </div>
+            )}
             </div>
             <div className="cvFrameMetaColumns" aria-label="Метрики кадра и ArUco">
               <div className="cvFrameMeta cvFrameMeta--laser" aria-label="Метрики лазера">
@@ -3659,11 +3881,22 @@ export function CVTab() {
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">manual center</span>
-                  <span className="cvFrameMetaVal">
-                    {manualCenter
-                      ? formatManualCenterWithMm(manualCenter, homographyH, homographyOk, floorPlane)
-                      : "—"}
-                  </span>
+                  <div className="cvFrameMetaVal cvFrameMetaVal--split">
+                    <span className="cvFrameMetaValText">
+                      {manualCenter
+                        ? formatManualCenterWithMm(manualCenter, homographyH, homographyOk, floorPlane)
+                        : "—"}
+                    </span>
+                    <button
+                      type="button"
+                      className="miniModeBtn"
+                      disabled={!manualCenter || !activeEventId || !lastAnalyzeRunId}
+                      onClick={handleApplyManualCenterToManifest}
+                      title="Перезаписать Y в result.weightedExg, maskMedian, lineCenter"
+                    >
+                      В манифест
+                    </button>
+                  </div>
                 </div>
                 <div className="cvFrameMetaRow">
                   <span className="cvFrameMetaKey">manual polygon</span>

@@ -362,6 +362,84 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
   text-align: center;
 }
 
+.cvPointerModeSep {
+  width: 1px;
+  align-self: stretch;
+  margin: 2px 4px;
+  background: rgba(148, 163, 184, 0.45);
+}
+
+.cvPreviewCol {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cvVideoTimeBadge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 9;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 8px;
+  padding: 4px 8px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.cvEventActionsBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #d8e0eb;
+  border-radius: 12px;
+  background: #f8fafc;
+}
+
+.cvEventActionsBar .miniModeBtn {
+  width: auto;
+  padding: 6px 10px;
+}
+
+.cvEventActionsMeta {
+  font-size: 11px;
+  color: #64748b;
+  margin-right: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cvFrameMetaVal--split {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cvFrameMetaVal--split .cvFrameMetaValText {
+  min-width: 0;
+  text-align: right;
+}
+
+.cvFrameMetaVal--split .miniModeBtn {
+  flex: 0 0 auto;
+  width: auto;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
 .cvPreviewRow {
   display: grid;
   /* Метрики (лазер + ArUco) шире за счёт вьювера; внутри метрик колонки равные — см. .cvFrameMetaColumns */

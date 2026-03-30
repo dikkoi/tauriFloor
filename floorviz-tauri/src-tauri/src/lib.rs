@@ -1374,6 +1374,13 @@ struct CvAnalyzeFrameRaw {
     bbox_x1: Option<f64>,
     #[serde(default, alias = "bboxY1")]
     bbox_y1: Option<f64>,
+    #[serde(default, alias = "eventId")]
+    event_id: String,
+    #[serde(default, alias = "eventStatus")]
+    event_status: String,
+    /// Среднее между startTimeS и endTimeS в tech.timing (секунды по видео), если есть.
+    #[serde(default, alias = "videoTimeS")]
+    video_time_s: Option<f64>,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -1455,6 +1462,12 @@ struct CvAnalyzeFrameDto {
     bbox_x1: Option<f64>,
     #[serde(default)]
     bbox_y1: Option<f64>,
+    #[serde(default)]
+    event_id: String,
+    #[serde(default)]
+    event_status: String,
+    #[serde(default)]
+    video_time_s: Option<f64>,
 }
 
 impl From<CvAnalyzeFrameRaw> for CvAnalyzeFrameDto {
@@ -1498,6 +1511,9 @@ impl From<CvAnalyzeFrameRaw> for CvAnalyzeFrameDto {
             bbox_y0: raw.bbox_y0,
             bbox_x1: raw.bbox_x1,
             bbox_y1: raw.bbox_y1,
+            event_id: raw.event_id,
+            event_status: raw.event_status,
+            video_time_s: raw.video_time_s,
         }
     }
 }
@@ -1562,6 +1578,15 @@ fn parse_manifest_v2_frames(value: &serde_json::Value) -> Vec<CvAnalyzeFrameRaw>
         let roi = tech.and_then(|t| t.get("roi"));
         let bbox = tech.and_then(|t| t.get("bbox"));
         let line = tech.and_then(|t| t.get("line"));
+        let timing = tech.and_then(|t| t.get("timing"));
+        let start_ts = as_f64_opt(timing.and_then(|t| t.get("startTimeS")));
+        let end_ts = as_f64_opt(timing.and_then(|t| t.get("endTimeS")));
+        let video_time_s = match (start_ts, end_ts) {
+            (Some(s), Some(e)) if s.is_finite() && e.is_finite() => Some(0.5 * (s + e)),
+            (Some(s), _) if s.is_finite() => Some(s),
+            (_, Some(e)) if e.is_finite() => Some(e),
+            _ => None,
+        };
 
         let weighted = result.and_then(|r| r.get("weightedExg"));
         let mask_median = result.and_then(|r| r.get("maskMedian"));
@@ -1609,6 +1634,9 @@ fn parse_manifest_v2_frames(value: &serde_json::Value) -> Vec<CvAnalyzeFrameRaw>
             bbox_y0: as_f64_opt(bbox.and_then(|b| b.get("y0"))),
             bbox_x1: as_f64_opt(bbox.and_then(|b| b.get("x1"))),
             bbox_y1: as_f64_opt(bbox.and_then(|b| b.get("y1"))),
+            event_id: event_id.clone(),
+            event_status: status.clone(),
+            video_time_s,
         });
     }
     out
@@ -2674,9 +2702,334 @@ fn list_debug_frames(out_dir: &Path) -> Result<Vec<CvAnalyzeFrameDto>, String> {
             bbox_y0: None,
             bbox_x1: None,
             bbox_y1: None,
+            event_id: String::new(),
+            event_status: String::new(),
+            video_time_s: None,
         });
     }
     Ok(frames)
+}
+
+/// Пиксели → мм в плоскости мишени (как cv2.perspectiveTransform с H image→world).
+fn cv_pixel_to_world_mm(h: &[[f64; 3]; 3], x: f64, y: f64) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let xp = h[0][0] * x + h[0][1] * y + h[0][2];
+    let yp = h[1][0] * x + h[1][1] * y + h[1][2];
+    let wp = h[2][0] * x + h[2][1] * y + h[2][2];
+    if !wp.is_finite() || wp.abs() < 1e-12 {
+        return None;
+    }
+    Some((xp / wp, yp / wp))
+}
+
+fn homography_to_mat3(h: &Vec<Vec<f64>>) -> Option<[[f64; 3]; 3]> {
+    if h.len() != 3 {
+        return None;
+    }
+    let mut m = [[0f64; 3]; 3];
+    for i in 0..3 {
+        let row = h.get(i)?.as_slice();
+        if row.len() != 3 {
+            return None;
+        }
+        for j in 0..3 {
+            m[i][j] = row[j];
+        }
+    }
+    Some(m)
+}
+
+fn floor_height_mm_plane(a: f64, b: f64, c: f64, x_mm: f64, y_mm: f64) -> Option<f64> {
+    if !x_mm.is_finite() || !y_mm.is_finite() {
+        return None;
+    }
+    let h = a * x_mm + b * y_mm + c;
+    if h.is_finite() {
+        Some(h)
+    } else {
+        None
+    }
+}
+
+fn backup_analysis_manifest(manifest_path: &std::path::Path) -> Result<(), String> {
+    if !manifest_path.is_file() {
+        return Ok(());
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let backup = manifest_path.with_file_name(format!(
+        "analysis_manifest.backup.{}.json",
+        ts
+    ));
+    fs::copy(manifest_path, &backup).map_err(|e| format!("Не удалось создать backup manifest: {}", e))?;
+    Ok(())
+}
+
+fn write_json_atomic(path: &std::path::Path, value: &serde_json::Value) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(value).map_err(|e| format!("JSON: {}", e))?;
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serialized).map_err(|e| format!("Запись tmp: {}", e))?;
+    #[cfg(unix)]
+    {
+        fs::rename(&tmp, path).map_err(|e| format!("rename: {}", e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        if path.exists() {
+            fs::remove_file(path).map_err(|e| format!("remove old: {}", e))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("rename: {}", e))?;
+    }
+    Ok(())
+}
+
+fn patch_result_block_y_world_floor(
+    block: &mut serde_json::Value,
+    y_new: f64,
+    h3: Option<&[[f64; 3]; 3]>,
+    floor_abc: Option<(f64, f64, f64)>,
+) {
+    let Some(pixel) = block.get_mut("pixel").and_then(|p| p.as_object_mut()) else {
+        return;
+    };
+    let x = pixel.get("x").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+    if !x.is_finite() || !y_new.is_finite() {
+        return;
+    }
+    pixel.insert("y".to_string(), serde_json::json!(y_new));
+
+    let world = match h3 {
+        Some(h) => match cv_pixel_to_world_mm(h, x, y_new) {
+            Some((xmm, ymm)) => serde_json::json!({ "x": xmm, "y": ymm }),
+            None => serde_json::json!({ "x": serde_json::Value::Null, "y": serde_json::Value::Null }),
+        },
+        None => serde_json::json!({ "x": serde_json::Value::Null, "y": serde_json::Value::Null }),
+    };
+    if let Some(o) = block.as_object_mut() {
+        o.insert("worldMm".to_string(), world);
+    }
+
+    let floor_v = match (h3, floor_abc) {
+        (Some(h), Some((a, b, c))) => {
+            if let Some((xmm, ymm)) = cv_pixel_to_world_mm(h, x, y_new) {
+                floor_height_mm_plane(a, b, c, xmm, ymm)
+                    .map(serde_json::Value::from)
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        _ => serde_json::Value::Null,
+    };
+    if let Some(o) = block.as_object_mut() {
+        o.insert("floorMm".to_string(), floor_v);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchCvEventCenterYRequest {
+    run_id: String,
+    event_id: String,
+    /// JS: manualYpx
+    #[serde(rename = "manualYpx")]
+    manual_y_px: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PatchCvEventStatusRequest {
+    run_id: String,
+    event_id: String,
+    /// "ok" | "bad" (как в manifest)
+    status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteCvEventRequest {
+    run_id: String,
+    event_id: String,
+}
+
+#[tauri::command]
+fn patch_cv_manifest_event_center_y(request: PatchCvEventCenterYRequest) -> Result<(), String> {
+    let rid = request.run_id.trim();
+    let eid = request.event_id.trim();
+    if rid.is_empty() || eid.is_empty() {
+        return Err("Пустой runId или eventId.".to_string());
+    }
+    if !request.manual_y_px.is_finite() {
+        return Err("manualY_px должно быть конечным числом.".to_string());
+    }
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    let out_dir = runs_dir.join(rid);
+    if !is_path_inside_dir(&out_dir, &runs_dir) {
+        return Err("Некорректный прогон.".to_string());
+    }
+    let manifest_path = out_dir.join("analysis_manifest.json");
+    if !manifest_path.is_file() {
+        return Err("analysis_manifest.json не найден.".to_string());
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let mut root: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("manifest JSON: {}", e))?;
+    let calibration = root.get("calibration");
+    let h_mat = calibration
+        .and_then(|c| c.get("homographyImageToWorld"))
+        .and_then(|v| v.as_array())
+        .and_then(|rows| {
+            let mut v = Vec::new();
+            for r in rows {
+                let row = r.as_array()?;
+                let mut rr = Vec::new();
+                for x in row {
+                    rr.push(x.as_f64()?);
+                }
+                v.push(rr);
+            }
+            Some(v)
+        });
+    let h3 = h_mat.as_ref().and_then(|m| homography_to_mat3(m));
+
+    let floor_plane = calibration.and_then(|c| c.get("floorPlane"));
+    let floor_abc = floor_plane.and_then(|fp| {
+        let a = fp.get("a")?.as_f64()?;
+        let b = fp.get("b")?.as_f64()?;
+        let c = fp.get("c")?.as_f64()?;
+        Some((a, b, c))
+    });
+
+    let Some(events) = root.get_mut("events").and_then(|e| e.as_array_mut()) else {
+        return Err("manifest: нет events[].".to_string());
+    };
+
+    let mut found = false;
+    for ev in events.iter_mut() {
+        let ev_id = ev
+            .get("eventId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if ev_id != eid {
+            continue;
+        }
+        found = true;
+        let Some(result) = ev.get_mut("result").and_then(|r| r.as_object_mut()) else {
+            return Err("Событие без result.".to_string());
+        };
+        for key in ["weightedExg", "maskMedian", "lineCenter"] {
+            if let Some(block) = result.get_mut(key) {
+                patch_result_block_y_world_floor(
+                    block,
+                    request.manual_y_px,
+                    h3.as_ref(),
+                    floor_abc,
+                );
+            }
+        }
+        break;
+    }
+    if !found {
+        return Err(format!("Событие {} не найдено.", eid));
+    }
+
+    backup_analysis_manifest(&manifest_path)?;
+    write_json_atomic(&manifest_path, &root)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn patch_cv_manifest_event_status(request: PatchCvEventStatusRequest) -> Result<(), String> {
+    let rid = request.run_id.trim();
+    let eid = request.event_id.trim();
+    if rid.is_empty() || eid.is_empty() {
+        return Err("Пустой runId или eventId.".to_string());
+    }
+    let st = request.status.trim().to_lowercase();
+    if st != "ok" && st != "bad" {
+        return Err("status должен быть ok или bad.".to_string());
+    }
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    let out_dir = runs_dir.join(rid);
+    if !is_path_inside_dir(&out_dir, &runs_dir) {
+        return Err("Некорректный прогон.".to_string());
+    }
+    let manifest_path = out_dir.join("analysis_manifest.json");
+    if !manifest_path.is_file() {
+        return Err("analysis_manifest.json не найден.".to_string());
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let mut root: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("manifest JSON: {}", e))?;
+    let Some(events) = root.get_mut("events").and_then(|e| e.as_array_mut()) else {
+        return Err("manifest: нет events[].".to_string());
+    };
+    let mut found = false;
+    for ev in events.iter_mut() {
+        let ev_id = ev
+            .get("eventId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if ev_id != eid {
+            continue;
+        }
+        found = true;
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("status".to_string(), serde_json::json!(st));
+        }
+        break;
+    }
+    if !found {
+        return Err(format!("Событие {} не найдено.", eid));
+    }
+    backup_analysis_manifest(&manifest_path)?;
+    write_json_atomic(&manifest_path, &root)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_cv_manifest_event(request: DeleteCvEventRequest) -> Result<(), String> {
+    let rid = request.run_id.trim();
+    let eid = request.event_id.trim();
+    if rid.is_empty() || eid.is_empty() {
+        return Err("Пустой runId или eventId.".to_string());
+    }
+    let cv_root = resolve_cv_root_dir()?;
+    let runs_dir = cv_root.join(".runs").join("cv");
+    let out_dir = runs_dir.join(rid);
+    if !is_path_inside_dir(&out_dir, &runs_dir) {
+        return Err("Некорректный прогон.".to_string());
+    }
+    let manifest_path = out_dir.join("analysis_manifest.json");
+    if !manifest_path.is_file() {
+        return Err("analysis_manifest.json не найден.".to_string());
+    }
+    let raw = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    let mut root: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("manifest JSON: {}", e))?;
+    let Some(events) = root.get_mut("events").and_then(|e| e.as_array_mut()) else {
+        return Err("manifest: нет events[].".to_string());
+    };
+    let before = events.len();
+    events.retain(|ev| {
+        ev.get("eventId")
+            .and_then(|v| v.as_str())
+            .map(|s| s != eid)
+            .unwrap_or(true)
+    });
+    if events.len() == before {
+        return Err(format!("Событие {} не найдено.", eid));
+    }
+    backup_analysis_manifest(&manifest_path)?;
+    write_json_atomic(&manifest_path, &root)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -4302,6 +4655,9 @@ pub fn run() {
             build_cv_manifest_import_rows,
             analyze_cv_videos,
             load_cv_run_frames,
+            patch_cv_manifest_event_center_y,
+            patch_cv_manifest_event_status,
+            delete_cv_manifest_event,
             start_cv_analysis,
             start_cv_tuner,
             read_image_data_url,
