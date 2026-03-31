@@ -292,6 +292,19 @@ function getFrameVideoFile(frame) {
   return typeof v === "string" && v.length ? v : "";
 }
 
+function toFrameBaseKey(frame, fallback = "") {
+  return frame?.label || frame?.rawFramePath || frame?.debugFramePath || fallback;
+}
+
+function toRunScopedFrameKey(frameBaseKey, runIdHint) {
+  const base = typeof frameBaseKey === "string" ? frameBaseKey : "";
+  if (!base) return "";
+  const rid = typeof runIdHint === "string" ? runIdHint.trim() : "";
+  if (!rid) return base;
+  const prefix = `${rid}::`;
+  return base.startsWith(prefix) ? base : `${prefix}${base}`;
+}
+
 export function CVTab() {
   const lastCvAnalysis = useWorkspaceStore((state) => state.lastCvAnalysis);
   const patchCvSession = useWorkspaceStore((state) => state.patchCvSession);
@@ -582,20 +595,6 @@ export function CVTab() {
   const scatterCacheRef = useRef({});
   const scatterReqGenRef = useRef(0);
   const scatterViewKeyRef = useRef("");
-
-  const toFrameBaseKey = useCallback(
-    (frame, fallback = "") => frame?.label || frame?.rawFramePath || frame?.debugFramePath || fallback,
-    []
-  );
-
-  const toRunScopedFrameKey = useCallback((frameBaseKey, runIdHint) => {
-    const base = typeof frameBaseKey === "string" ? frameBaseKey : "";
-    if (!base) return "";
-    const rid = typeof runIdHint === "string" ? runIdHint.trim() : "";
-    if (!rid) return base;
-    const prefix = `${rid}::`;
-    return base.startsWith(prefix) ? base : `${prefix}${base}`;
-  }, []);
 
   const resetTransientViewerState = useCallback(() => {
     resetCvTransientCatalog();
@@ -1552,8 +1551,6 @@ export function CVTab() {
     lastAnalyzeVideoPaths,
     manualPolylines,
     setStatusLine,
-    toFrameBaseKey,
-    toRunScopedFrameKey,
   ]);
 
   useEffect(() => {
@@ -1595,7 +1592,7 @@ export function CVTab() {
       } catch { /* silent */ }
     }, 3000);
     return () => clearTimeout(autoSaveTimerRef.current);
-  }, [analyzeSettings, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines, toFrameBaseKey, toRunScopedFrameKey]);
+  }, [analyzeSettings, frames, lastAnalyzeOutDir, lastAnalyzeRunId, lastAnalyzeVideoPaths, manualPolylines]);
 
   const handlePointsAnalysis = useCallback(async () => {
     if (!lastAnalyzeOutDir) {
@@ -2468,7 +2465,6 @@ export function CVTab() {
     setManualPolylines,
     setSavedRoiHint,
     setStatusLine,
-    toRunScopedFrameKey,
   ]);
 
   /** После правки manifest: перезагрузка кадров и выбор индекса по eventId либо fallback. */
@@ -2537,6 +2533,7 @@ export function CVTab() {
     [
       lastAnalyzeRunId,
       patchCvSession,
+      resetTransientViewerState,
       setActiveFrameIdx,
       setCvAnalysisError,
       setCvAnalysisStatus,
@@ -2554,9 +2551,11 @@ export function CVTab() {
     const idxBefore = activeFrameIdx;
     try {
       await invoke("patch_cv_manifest_event_center_y", {
-        runId: rid,
-        eventId: activeEventId,
-        manualYpx: y,
+        request: {
+          runId: rid,
+          eventId: activeEventId,
+          manualYpx: y,
+        },
       });
       await reloadRunPreserveSelection(activeEventId, idxBefore);
       setStatusLine("Манифест: Y перезаписан (weightedExg, maskMedian, lineCenter).");
@@ -2582,9 +2581,11 @@ export function CVTab() {
       const idxBefore = activeFrameIdx;
       try {
         await invoke("patch_cv_manifest_event_status", {
-          runId: rid,
-          eventId: activeEventId,
-          status,
+          request: {
+            runId: rid,
+            eventId: activeEventId,
+            status,
+          },
         });
         await reloadRunPreserveSelection(activeEventId, idxBefore);
         setStatusLine(`Статус события: ${status}.`);
@@ -2603,7 +2604,9 @@ export function CVTab() {
     }
     const idxBefore = activeFrameIdx;
     try {
-      await invoke("delete_cv_manifest_event", { runId: rid, eventId: activeEventId });
+      await invoke("delete_cv_manifest_event", {
+        request: { runId: rid, eventId: activeEventId },
+      });
       await reloadRunPreserveSelection(null, idxBefore);
       setStatusLine("Событие удалено из манифеста.");
     } catch (e) {
