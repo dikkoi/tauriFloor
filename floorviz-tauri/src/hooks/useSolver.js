@@ -30,6 +30,7 @@ import {
   getLevelingToleranceMm,
   getLevelingCutCost,
   getLevelingFillCost,
+  getLevelingLowerOnlyTolerance,
   buildLevelingWorkSummary,
 } from "@/logic";
 import { diagnostic } from "@/utils/diagnostic.js";
@@ -104,11 +105,13 @@ export function useSolver(project, grid, effectiveInvertZ, effectiveInvertDelta,
     }
 
     let cancelled = false;
+    const toleranceMode = getLevelingLowerOnlyTolerance(project.surface) ? "lower_only" : "symmetric";
     diagnostic.log("solver", "optimal leveling: запуск", {
       gridSize: `${targetGrid.xs.length}×${targetGrid.ys.length}`,
       toleranceMm: getLevelingToleranceMm(project.surface),
       cutCost: getLevelingCutCost(project.surface),
       fillCost: getLevelingFillCost(project.surface),
+      toleranceMode,
     });
     const run = async () => {
       setOptimalLevelingBusy(true);
@@ -133,6 +136,7 @@ export function useSolver(project, grid, effectiveInvertZ, effectiveInvertDelta,
             toleranceMm: getLevelingToleranceMm(project.surface),
             cutCost: getLevelingCutCost(project.surface),
             fillCost: getLevelingFillCost(project.surface),
+            toleranceMode,
           },
         });
         diagnostic.timeEnd("solver", "optimal leveling solve");
@@ -145,6 +149,7 @@ export function useSolver(project, grid, effectiveInvertZ, effectiveInvertDelta,
           totalCutMm: result?.totalCutMm,
           totalFillMm: result?.totalFillMm,
           objectiveCost: result?.objectiveCost,
+          toleranceMode: result?.toleranceMode ?? toleranceMode,
         });
         setOptimalLevelingPlane(result);
       } catch (e) {

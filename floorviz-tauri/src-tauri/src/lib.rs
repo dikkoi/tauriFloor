@@ -110,6 +110,8 @@ struct OptimalLevelingPlaneRequest {
     tolerance_mm: f64,
     cut_cost: f64,
     fill_cost: f64,
+    #[serde(default = "default_optimal_tolerance_mode")]
+    tolerance_mode: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -123,6 +125,7 @@ struct OptimalLevelingPlaneResult {
     center_z: f64,
     point_count: usize,
     tolerance_mm: f64,
+    tolerance_mode: String,
     cut_cost: f64,
     fill_cost: f64,
     objective_cost: f64,
@@ -132,6 +135,10 @@ struct OptimalLevelingPlaneResult {
     max_fill_mm: f64,
     cut_grid_mm: Vec<Vec<Option<f64>>>,
     fill_grid_mm: Vec<Vec<Option<f64>>>,
+}
+
+fn default_optimal_tolerance_mode() -> String {
+    "symmetric".to_string()
 }
 
 #[derive(Deserialize)]

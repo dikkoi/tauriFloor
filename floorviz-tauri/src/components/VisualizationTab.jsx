@@ -6,6 +6,7 @@ import {
   getLevelingToleranceMm,
   getLevelingCutCost,
   getLevelingFillCost,
+  getLevelingLowerOnlyTolerance,
 } from "@/logic";
 import { SurfaceView, ViewControls, ProfileSliceView } from "@/components/ThreeView";
 import { Heatmap2DDiscrete } from "@/components/Heatmap";
@@ -230,11 +231,29 @@ export function VisualizationTab({
                       }
                     />
                   </div>
+                  <label className="check check--nowrap" style={{ alignSelf: "end" }}>
+                    <input
+                      type="checkbox"
+                      checked={getLevelingLowerOnlyTolerance(project.surface)}
+                      onChange={(e) =>
+                        patchProject((prev) => ({
+                          ...prev,
+                          surface: {
+                            ...prev.surface,
+                            levelingLowerOnlyTolerance: e.target.checked,
+                          },
+                        }))
+                      }
+                    />
+                    Только ниже плоскости
+                  </label>
                 </div>
                 <div className="smallInfo" style={{ marginTop: 0 }}>
                   {optimalLevelingBusy
                     ? "Пересчитываю оптимальную плоскость и план работ..."
-                    : "Solver минимизирует взвешенную стоимость cut/fill с учетом допуска."}
+                    : getLevelingLowerOnlyTolerance(project.surface)
+                      ? "Если включено: итоговая поверхность не может быть выше оптимальной плоскости; ниже — не более чем на допуск."
+                      : "Solver минимизирует взвешенную стоимость cut/fill с учетом допуска."}
                 </div>
               </div>
             )}
@@ -449,7 +468,12 @@ export function VisualizationTab({
             <div>Ref: {refPack.refInfo}</div>
             {refMode === "optimal-leveling-plane" && optimalLevelingPlane && (
               <div>
-                Допуск: ±{optimalLevelingPlane.toleranceMm.toFixed(2)} мм
+                Допуск:{" "}
+                {(optimalLevelingPlane.toleranceMode ??
+                  (getLevelingLowerOnlyTolerance(project.surface) ? "lower_only" : "symmetric")) ===
+                "lower_only"
+                  ? `[-${optimalLevelingPlane.toleranceMm.toFixed(2)}, 0] мм`
+                  : `±${optimalLevelingPlane.toleranceMm.toFixed(2)} мм`}
                 {` • cost cut=${optimalLevelingPlane.cutCost.toFixed(2)}`}
                 {` • cost fill=${optimalLevelingPlane.fillCost.toFixed(2)}`}
               </div>

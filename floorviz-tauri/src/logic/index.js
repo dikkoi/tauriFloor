@@ -10,6 +10,7 @@ export {
   getLevelingToleranceMm,
   getLevelingCutCost,
   getLevelingFillCost,
+  getLevelingLowerOnlyTolerance,
   PROJECT_SCHEMA_VERSION,
   SUPPORTED_PROJECT_SCHEMA_VERSION,
   makeProject,

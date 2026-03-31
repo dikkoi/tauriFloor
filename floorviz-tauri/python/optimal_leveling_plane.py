@@ -39,6 +39,9 @@ def main() -> None:
     tolerance_mm = float(raw.get("toleranceMm", 0.0))
     cut_cost = float(raw.get("cutCost", 1.0))
     fill_cost = float(raw.get("fillCost", 1.0))
+    tolerance_mode = str(raw.get("toleranceMode", "symmetric"))
+    if tolerance_mode not in ("symmetric", "lower_only"):
+        fail(f"Некорректный toleranceMode: {tolerance_mode}")
 
     if not isinstance(xs, list) or not isinstance(ys, list) or not isinstance(z_rows, list):
         fail("Ожидались поля xs, ys и z в формате массивов.")
@@ -90,7 +93,9 @@ def main() -> None:
         a_ub[2 * idx, 2] = -1.0
         a_ub[2 * idx, 3 + idx] = -1.0
         a_ub[2 * idx, 3 + n + idx] = 1.0
-        b_ub[2 * idx] = tolerance_mm - pz[idx]
+        # lower_only keeps corrected surface at or below plane: residual <= 0.
+        upper_tolerance = tolerance_mm if tolerance_mode == "symmetric" else 0.0
+        b_ub[2 * idx] = upper_tolerance - pz[idx]
 
         a_ub[2 * idx + 1, 0] = px_centered[idx]
         a_ub[2 * idx + 1, 1] = py_centered[idx]
@@ -134,6 +139,7 @@ def main() -> None:
         "centerZ": c_center,
         "pointCount": n,
         "toleranceMm": tolerance_mm,
+        "toleranceMode": tolerance_mode,
         "cutCost": cut_cost,
         "fillCost": fill_cost,
         "objectiveCost": float(np.sum(cuts) * cut_cost + np.sum(fills) * fill_cost),

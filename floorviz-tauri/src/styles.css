@@ -977,6 +977,7 @@ body { margin: 0; background: #eef2f6; color: #0f172a; }
 .rowInline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .check { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; color: #0f172a; }
+.check--nowrap { white-space: nowrap; }
 
 .unit { font-size: 12px; color: #64748b; }
 

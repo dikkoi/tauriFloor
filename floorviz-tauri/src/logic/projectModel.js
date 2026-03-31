@@ -49,6 +49,10 @@ function getLevelingFillCost(surface) {
   return Number.isFinite(value) && value >= 0 ? value : 1;
 }
 
+function getLevelingLowerOnlyTolerance(surface) {
+  return surface?.levelingLowerOnlyTolerance === true;
+}
+
 const PROJECT_SCHEMA_VERSION = 1;
 const SUPPORTED_PROJECT_SCHEMA_VERSION = PROJECT_SCHEMA_VERSION;
 const SOURCE_KINDS = ["cv_run", "csv", "manual"];
@@ -103,6 +107,7 @@ function makeProject(name = "Новый проект") {
       levelingToleranceMm: 2,
       levelingCutCost: 1,
       levelingFillCost: 1,
+      levelingLowerOnlyTolerance: false,
     },
     sources: [],
     points: [],
@@ -347,6 +352,7 @@ function projectFromObject(raw) {
     levelingToleranceMm: getLevelingToleranceMm(legacySurface),
     levelingCutCost: getLevelingCutCost(legacySurface),
     levelingFillCost: getLevelingFillCost(legacySurface),
+    levelingLowerOnlyTolerance: getLevelingLowerOnlyTolerance(legacySurface),
   };
   return {
     ...base,
@@ -428,6 +434,7 @@ export {
   getLevelingToleranceMm,
   getLevelingCutCost,
   getLevelingFillCost,
+  getLevelingLowerOnlyTolerance,
   PROJECT_SCHEMA_VERSION,
   SUPPORTED_PROJECT_SCHEMA_VERSION,
   makeProject,
