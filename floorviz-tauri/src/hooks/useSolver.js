@@ -319,6 +319,76 @@ export function useSolver(project, grid, effectiveInvertZ, effectiveInvertDelta,
     );
   }, [optimalLevelingPlane, grid]);
 
+  const levelingExportPayload = useMemo(() => {
+    const sourceGrid = gridWithOffset ?? grid;
+    if (
+      refMode !== "optimal-leveling-plane" ||
+      !sourceGrid?.xs?.length ||
+      !sourceGrid?.ys?.length ||
+      !optimalLevelingPlaneGrid?.z ||
+      !levelingWorkGrid
+    ) {
+      return null;
+    }
+
+    const keyOf = (x, y) => `${Number(x).toFixed(6)}|${Number(y).toFixed(6)}`;
+    const measuredCoords = new Set(
+      (Array.isArray(project?.points) ? project.points : [])
+        .filter((pt) => Number.isFinite(pt?.x) && Number.isFinite(pt?.y) && Number.isFinite(pt?.z))
+        .map((pt) => keyOf(pt.x, pt.y))
+    );
+    if (!measuredCoords.size) return null;
+
+    const currentMeasuredGrid = sourceGrid.ys.map((y, j) =>
+      sourceGrid.xs.map((x, i) => {
+        if (!measuredCoords.has(keyOf(x, y))) return null;
+        const value = sourceGrid.z?.[j]?.[i];
+        return Number.isFinite(value) ? Number(value) * unitToMm : null;
+      })
+    );
+
+    const idealPlaneGrid = sourceGrid.ys.map((y, j) =>
+      sourceGrid.xs.map((x, i) => {
+        if (!measuredCoords.has(keyOf(x, y))) return null;
+        const value = optimalLevelingPlaneGrid?.z?.[j]?.[i];
+        return Number.isFinite(value) ? Number(value) * unitToMm : null;
+      })
+    );
+
+    const workPlanGrid = sourceGrid.ys.map((y, j) =>
+      sourceGrid.xs.map((x, i) => {
+        if (!measuredCoords.has(keyOf(x, y))) return null;
+        const value = levelingWorkGrid?.[j]?.[i];
+        return Number.isFinite(value) ? Number(value) : null;
+      })
+    );
+
+    return {
+      projectName: project?.name || "project",
+      refMode,
+      toleranceMode:
+        optimalLevelingPlane?.toleranceMode ??
+        (getLevelingLowerOnlyTolerance(project?.surface) ? "lower_only" : "symmetric"),
+      toleranceMm: Number(optimalLevelingPlane?.toleranceMm ?? getLevelingToleranceMm(project?.surface)),
+      xs: sourceGrid.xs,
+      ys: sourceGrid.ys,
+      currentMeasuredGrid,
+      idealPlaneGrid,
+      workPlanGrid,
+      zUnits: project?.zUnits || "mm",
+      valueUnit: "mm",
+    };
+  }, [
+    grid,
+    gridWithOffset,
+    refMode,
+    optimalLevelingPlaneGrid,
+    levelingWorkGrid,
+    project,
+    unitToMm,
+    optimalLevelingPlane,
+  ]);
+
   const deviationFromOptimalGrid = useMemo(() => {
     if (!gridWithOffset?.z || !optimalLevelingPlaneGrid?.z || !grid?.xs?.length || !grid?.ys?.length)
       return null;
@@ -511,6 +581,7 @@ export function useSolver(project, grid, effectiveInvertZ, effectiveInvertDelta,
     displayResidualGrid,
     levelingSummary,
     levelingWorkGrid,
+    levelingExportPayload,
     supportPlane,
     setSupportPlane,
     supportPlaneBusy,

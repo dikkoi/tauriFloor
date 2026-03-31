@@ -2,6 +2,8 @@
  * Visualization tab: sidebar controls + 3D/2D views and profile.
  */
 import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import {
   getLevelingToleranceMm,
   getLevelingCutCost,
@@ -11,6 +13,7 @@ import {
 import { SurfaceView, ViewControls, ProfileSliceView } from "@/components/ThreeView";
 import { Heatmap2DDiscrete } from "@/components/Heatmap";
 import { getTooltipStyle } from "@/components/Heatmap/heatmapUtils.js";
+import { diagnostic } from "@/utils/diagnostic.js";
 
 const SLIDER_DEBOUNCE_MS = 300;
 
@@ -41,6 +44,7 @@ export function VisualizationTab({
     optimalLevelingBusy,
     optimalPlaneError,
     levelingSummary,
+    levelingExportPayload,
     diffTitle,
     heatmapTitle,
     legendLabel,
@@ -136,6 +140,49 @@ export function VisualizationTab({
     }
     setLiveCameraPanSpeed(v);
     setCameraPanSpeed(v);
+  };
+
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportMessage, setExportMessage] = useState("");
+  const [exportError, setExportError] = useState("");
+
+  const handleExportLevelingTables = async () => {
+    if (!levelingExportPayload) {
+      setExportError("Экспорт доступен после расчета optimal leveling plane.");
+      return;
+    }
+    const sanitize = (value) => String(value || "project").replace(/[\\/:*?"<>|]/g, "_");
+    const defaultName = `${sanitize(project?.name)}_leveling_tables.xlsx`;
+    setExportError("");
+    setExportMessage("");
+    try {
+      const picked = await saveDialog({
+        title: "Экспорт таблиц выравнивания",
+        filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }],
+        defaultPath: defaultName,
+      });
+      const targetPath = typeof picked === "string" ? picked.trim() : "";
+      if (!targetPath) {
+        setExportMessage("Экспорт отменен.");
+        return;
+      }
+      setExportBusy(true);
+      diagnostic.log("solver", "export leveling tables: запуск", {
+        gridSize: `${levelingExportPayload.xs.length}×${levelingExportPayload.ys.length}`,
+        path: targetPath,
+      });
+      await invoke("export_leveling_tables_xlsx", {
+        request: { ...levelingExportPayload, path: targetPath },
+      });
+      setExportMessage(`Экспорт сохранен: ${targetPath}`);
+      diagnostic.log("solver", "export leveling tables: готово", { path: targetPath });
+    } catch (e) {
+      const message = String(e?.message ?? e);
+      setExportError(`Не удалось экспортировать таблицы: ${message}`);
+      diagnostic.log("solver", "export leveling tables: ошибка", { error: message });
+    } finally {
+      setExportBusy(false);
+    }
   };
 
   return (
@@ -590,6 +637,16 @@ export function VisualizationTab({
         {refMode === "optimal-leveling-plane" && levelingSummary && (
           <div className="panel" style={{ marginTop: 12 }}>
             <div className="panelTitle">План выравнивания</div>
+            <div className="rowInline" style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className="actionBtn actionBtn--ghost"
+                onClick={handleExportLevelingTables}
+                disabled={exportBusy || !levelingExportPayload}
+              >
+                {exportBusy ? "Экспортирую XLSX..." : "Экспорт таблиц (XLSX)"}
+              </button>
+            </div>
             <div className="toleranceStats">
               <div className="toleranceStat">
                 <span>Срезать всего</span>
@@ -618,6 +675,9 @@ export function VisualizationTab({
                 ? ` • objective=${optimalLevelingPlane.objectiveCost.toFixed(2)}`
                 : ""}
             </div>
+            <div className="smallInfo">Экспорт замеров включает только реально измеренные точки.</div>
+            {exportMessage ? <div className="smallInfo">{exportMessage}</div> : null}
+            {exportError ? <div className="error" style={{ marginTop: 8 }}>{exportError}</div> : null}
           </div>
         )}
 

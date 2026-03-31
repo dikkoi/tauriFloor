@@ -1,6 +1,7 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use base64::{engine::general_purpose, Engine as _};
+use rust_xlsxwriter::Workbook;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -137,8 +138,63 @@ struct OptimalLevelingPlaneResult {
     fill_grid_mm: Vec<Vec<Option<f64>>>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportLevelingTablesXlsxRequest {
+    path: String,
+    project_name: String,
+    ref_mode: String,
+    tolerance_mode: String,
+    tolerance_mm: f64,
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    current_measured_grid: Vec<Vec<Option<f64>>>,
+    ideal_plane_grid: Vec<Vec<Option<f64>>>,
+    work_plan_grid: Vec<Vec<Option<f64>>>,
+    z_units: String,
+    value_unit: String,
+}
+
 fn default_optimal_tolerance_mode() -> String {
     "symmetric".to_string()
+}
+
+fn write_leveling_sheet(
+    workbook: &mut Workbook,
+    sheet_name: &str,
+    xs: &[f64],
+    ys: &[f64],
+    grid: &[Vec<Option<f64>>],
+) -> Result<(), String> {
+    let worksheet = workbook.add_worksheet();
+    worksheet
+        .set_name(sheet_name)
+        .map_err(|e| format!("Не удалось задать имя листа {}: {}", sheet_name, e))?;
+
+    worksheet
+        .write_string(0, 0, "Y\\X")
+        .map_err(|e| format!("Не удалось записать заголовок листа {}: {}", sheet_name, e))?;
+
+    for (idx, x) in xs.iter().enumerate() {
+        worksheet
+            .write_number(0, (idx + 1) as u16, *x)
+            .map_err(|e| format!("Не удалось записать X на листе {}: {}", sheet_name, e))?;
+    }
+
+    for (j, y) in ys.iter().enumerate() {
+        let row_idx = (j + 1) as u32;
+        worksheet
+            .write_number(row_idx, 0, *y)
+            .map_err(|e| format!("Не удалось записать Y на листе {}: {}", sheet_name, e))?;
+        for (i, value) in grid[j].iter().enumerate() {
+            if let Some(v) = value {
+                worksheet
+                    .write_number(row_idx, (i + 1) as u16, *v)
+                    .map_err(|e| format!("Не удалось записать значение на листе {}: {}", sheet_name, e))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -4605,6 +4661,82 @@ fn compute_optimal_leveling_plane(
 }
 
 #[tauri::command]
+fn export_leveling_tables_xlsx(request: ExportLevelingTablesXlsxRequest) -> Result<(), String> {
+    let target_path = request.path.trim();
+    if target_path.is_empty() {
+        return Err("Пустой путь экспорта.".to_string());
+    }
+    if request.xs.is_empty() || request.ys.is_empty() {
+        return Err("Для экспорта нужны непустые оси xs/ys.".to_string());
+    }
+
+    let validate_grid = |name: &str, grid: &[Vec<Option<f64>>]| -> Result<(), String> {
+        if grid.len() != request.ys.len() {
+            return Err(format!("Таблица {}: количество строк не совпадает с ys.", name));
+        }
+        if grid.iter().any(|row| row.len() != request.xs.len()) {
+            return Err(format!("Таблица {}: длина строки не совпадает с xs.", name));
+        }
+        Ok(())
+    };
+    validate_grid("Текущие замеры", &request.current_measured_grid)?;
+    validate_grid("Идеальная плоскость", &request.ideal_plane_grid)?;
+    validate_grid("План работ", &request.work_plan_grid)?;
+
+    let out_path = PathBuf::from(target_path);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку экспорта: {}", e))?;
+    }
+
+    let mut workbook = Workbook::new();
+    write_leveling_sheet(
+        &mut workbook,
+        "Текущие замеры",
+        &request.xs,
+        &request.ys,
+        &request.current_measured_grid,
+    )?;
+    write_leveling_sheet(
+        &mut workbook,
+        "Идеальная плоскость",
+        &request.xs,
+        &request.ys,
+        &request.ideal_plane_grid,
+    )?;
+    write_leveling_sheet(
+        &mut workbook,
+        "План работ",
+        &request.xs,
+        &request.ys,
+        &request.work_plan_grid,
+    )?;
+
+    // Read fields to keep full request contract explicit and serialized from frontend.
+    let _meta = (
+        request.project_name,
+        request.ref_mode,
+        request.tolerance_mode,
+        request.tolerance_mm,
+        request.z_units,
+        request.value_unit,
+    );
+
+    let tmp_path = out_path.with_extension("tmp");
+    workbook
+        .save(&tmp_path)
+        .map_err(|e| format!("Не удалось записать XLSX: {}", e))?;
+    if out_path.exists() {
+        fs::remove_file(&out_path).map_err(|e| format!("Не удалось обновить файл XLSX: {}", e))?;
+    }
+    fs::rename(&tmp_path, &out_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Не удалось завершить экспорт XLSX: {}", e)
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
 fn load_project_file(path: String) -> Result<serde_json::Value, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -4684,6 +4816,7 @@ pub fn run() {
             validate_cv_laser_rule,
             compute_supporting_plane,
             compute_optimal_leveling_plane,
+            export_leveling_tables_xlsx,
             load_project_file,
             save_project_file
         ])
