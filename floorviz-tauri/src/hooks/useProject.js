@@ -33,6 +33,116 @@ function normalizeProjectPath(pathLike) {
   return typeof pathLike === "string" && pathLike.trim() ? pathLike.trim() : "";
 }
 
+/**
+ * Общее применение raw draft к источнику (одиночное «Применить» и массовый пересчёт applied).
+ * Возвращает следующий project или ошибку без вызова setImportSummary.
+ */
+function applyImportDraftFromRawDraft(prev, sourceId, rawDraft) {
+  const source = prev.sources.find((item) => item.id === sourceId);
+  if (!source) {
+    return { ok: false, error: "Источник не найден.", project: prev };
+  }
+
+  const draft = rawDraft && typeof rawDraft === "object" ? rawDraft : {};
+  const defaultStep = Math.max(0.1, Number(prev.surface?.gridStepCm) || 5);
+  const snappedStep = (() => {
+    const raw = Number(draft.step);
+    if (!Number.isFinite(raw)) return defaultStep;
+    const snapped = Math.round(raw / defaultStep) * defaultStep;
+    return Math.max(defaultStep, Number(snapped.toFixed(6)));
+  })();
+
+  const resolvedDraft = {
+    startX: Number.isFinite(Number(draft.startX)) ? Number(draft.startX) : 0,
+    startY: Number.isFinite(Number(draft.startY)) ? Number(draft.startY) : 0,
+    step: snappedStep,
+    startCorner: normalizeStartCorner(draft.startCorner),
+    fillMode: normalizeFillMode(draft.fillMode, draft.axis),
+  };
+
+  const sourceDataGrid =
+    source.grid || (source.data && typeof source.data === "object" ? source.data.grid : null);
+  const hasGrid = Boolean(
+    sourceDataGrid?.xs?.length && sourceDataGrid?.ys?.length && Array.isArray(sourceDataGrid?.z)
+  );
+  const hasRevokedSnapshot = Array.isArray(source.revokedPoints) && source.revokedPoints.length > 0;
+
+  if (!hasGrid && !hasRevokedSnapshot) {
+    return {
+      ok: false,
+      error:
+        "Не удалось применить " +
+        (source.name || sourceId) +
+        ": у источника нет исходной сетки/снимка точек.",
+      project: prev,
+    };
+  }
+
+  let sourceGridForApply = sourceDataGrid;
+  if (!hasGrid && hasRevokedSnapshot) {
+    const points = source.revokedPoints.filter(
+      (pt) => Number.isFinite(pt?.x) && Number.isFinite(pt?.y) && Number.isFinite(pt?.z)
+    );
+    const xs = [...new Set(points.map((pt) => pt.x))].sort((a, b) => a - b);
+    const ys = [...new Set(points.map((pt) => pt.y))].sort((a, b) => a - b);
+    const map = new Map(points.map((pt) => [`${pt.x}|${pt.y}`, pt.z]));
+    const z = ys.map((y) => xs.map((x) => map.get(`${x}|${y}`) ?? NaN));
+    sourceGridForApply = { xs, ys, z };
+  }
+
+  const nextPoints = transformGridPoints(sourceGridForApply, sourceId, resolvedDraft);
+  const appliedDraft = { ...resolvedDraft };
+
+  const summaryLine =
+    "Применен " +
+    (source.name || sourceId) +
+    ": " +
+    nextPoints.length +
+    " точек, шаг " +
+    resolvedDraft.step +
+    " см, X0=" +
+    resolvedDraft.startX +
+    ", Y0=" +
+    resolvedDraft.startY +
+    (hasGrid ? "." : ". (Восстановлено из снимка точек.)");
+
+  const next = {
+    ...prev,
+    sources: prev.sources.map((item) =>
+      item.id === sourceId
+        ? normalizeProjectSource({
+            ...item,
+            kind: item.kind || "csv",
+            status: "applied",
+            draftDirty: false,
+            draft: appliedDraft,
+            appliedDraft,
+            revokedPoints: item.revokedPoints,
+            projectPoints: nextPoints,
+            data:
+              item.data && typeof item.data === "object"
+                ? { ...item.data, grid: sourceGridForApply }
+                : { grid: sourceGridForApply },
+            updatedAt: new Date().toISOString(),
+          })
+        : item
+    ),
+    updatedAt: new Date().toISOString(),
+  };
+  return { ok: true, project: rebuildProjectPointsFromSources(next), summaryLine };
+}
+
+function seedGlobalImportFormAfterProjectOpen(project) {
+  const gridStep = Math.max(0.1, Number(project?.surface?.gridStepCm) || 5);
+  useWorkspaceStore.getState().patchImportDraft({
+    globalImportForm: {
+      step: gridStep,
+      startCorner: "TL",
+      fillMode: "rows",
+    },
+  });
+}
+
 export function useProject() {
   const setCurrentProjectPath = useWorkspaceStore((state) => state.setCurrentProjectPath);
   const [project, setProject] = useState(() => makeProject());
@@ -190,6 +300,8 @@ export function useProject() {
         const opened = normalizeProjectSchema(raw);
         useWorkspaceStore.getState().resetWorkspace();
         setProject(opened);
+        seedGlobalImportFormAfterProjectOpen(opened);
+        void useWorkspaceStore.getState().refreshCvRunList();
         const current = readRecentProjectPaths();
         const next = writeRecentProjectPaths([selectedPath, ...current]);
         setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
@@ -212,6 +324,8 @@ export function useProject() {
         const opened = normalizeProjectSchema(raw);
         useWorkspaceStore.getState().resetWorkspace();
         setProject(opened);
+        seedGlobalImportFormAfterProjectOpen(opened);
+        void useWorkspaceStore.getState().refreshCvRunList();
         const current = readRecentProjectPaths();
         const next = writeRecentProjectPaths([savedProjectIdVal, ...current]);
         setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
@@ -234,6 +348,8 @@ export function useProject() {
         const opened = normalizeProjectSchema(raw);
         useWorkspaceStore.getState().resetWorkspace();
         setProject(opened);
+        seedGlobalImportFormAfterProjectOpen(opened);
+        void useWorkspaceStore.getState().refreshCvRunList();
         const current = readRecentProjectPaths();
         const next = writeRecentProjectPaths([id, ...current]);
         setSavedProjects(next.map((path) => ({ id: path, path, name: path.split(/[/\\]/).pop() || path })));
@@ -298,97 +414,98 @@ export function useProject() {
   const handleApplyImportDraft = useCallback((sourceId) => {
     setProject((prev) => {
       const source = prev.sources.find((item) => item.id === sourceId);
-      if (!source) return prev;
-
-      const draft = source.draft || {};
-      const defaultStep = Math.max(0.1, Number(prev.surface?.gridStepCm) || 5);
-      const snappedStep = (() => {
-        const raw = Number(draft.step);
-        if (!Number.isFinite(raw)) return defaultStep;
-        const snapped = Math.round(raw / defaultStep) * defaultStep;
-        return Math.max(defaultStep, Number(snapped.toFixed(6)));
-      })();
-
-      const resolvedDraft = {
-        startX: Number.isFinite(Number(draft.startX)) ? Number(draft.startX) : 0,
-        startY: Number.isFinite(Number(draft.startY)) ? Number(draft.startY) : 0,
-        step: snappedStep,
-        startCorner: normalizeStartCorner(draft.startCorner),
-        fillMode: normalizeFillMode(draft.fillMode, draft.axis),
-      };
-      const sourceDataGrid =
-        source.grid ||
-        (source.data && typeof source.data === "object" ? source.data.grid : null);
-      const hasGrid = Boolean(
-        sourceDataGrid?.xs?.length && sourceDataGrid?.ys?.length && Array.isArray(sourceDataGrid?.z)
-      );
-      const hasRevokedSnapshot =
-        Array.isArray(source.revokedPoints) && source.revokedPoints.length > 0;
-
-      if (!hasGrid && !hasRevokedSnapshot) {
-        setImportSummary(
-          "Не удалось применить " +
-            (source.name || sourceId) +
-            ": у источника нет исходной сетки/снимка точек."
-        );
+      const draft = source?.draft || {};
+      const res = applyImportDraftFromRawDraft(prev, sourceId, draft);
+      if (!res.ok) {
+        setImportSummary(res.error);
         return prev;
       }
-
-      let sourceGridForApply = sourceDataGrid;
-      if (!hasGrid && hasRevokedSnapshot) {
-        const points = source.revokedPoints.filter(
-          (pt) => Number.isFinite(pt?.x) && Number.isFinite(pt?.y) && Number.isFinite(pt?.z)
-        );
-        const xs = [...new Set(points.map((pt) => pt.x))].sort((a, b) => a - b);
-        const ys = [...new Set(points.map((pt) => pt.y))].sort((a, b) => a - b);
-        const map = new Map(points.map((pt) => [`${pt.x}|${pt.y}`, pt.z]));
-        const z = ys.map((y) => xs.map((x) => map.get(`${x}|${y}`) ?? NaN));
-        sourceGridForApply = { xs, ys, z };
-      }
-
-      const nextPoints = transformGridPoints(sourceGridForApply, sourceId, resolvedDraft);
-      const appliedDraft = { ...resolvedDraft };
-
-      setImportSummary(
-        "Применен " +
-          (source.name || sourceId) +
-          ": " +
-          nextPoints.length +
-          " точек, шаг " +
-          resolvedDraft.step +
-          " см, X0=" +
-          resolvedDraft.startX +
-          ", Y0=" +
-          resolvedDraft.startY +
-          (hasGrid ? "." : ". (Восстановлено из снимка точек.)")
-      );
-
-      const next = {
-        ...prev,
-        sources: prev.sources.map((item) =>
-          item.id === sourceId
-            ? normalizeProjectSource({
-                ...item,
-                kind: item.kind || "csv",
-                status: "applied",
-                draftDirty: false,
-                draft: appliedDraft,
-                appliedDraft,
-                revokedPoints: item.revokedPoints,
-                projectPoints: nextPoints,
-                data:
-                  item.data && typeof item.data === "object"
-                    ? { ...item.data, grid: sourceGridForApply }
-                    : { grid: sourceGridForApply },
-                updatedAt: new Date().toISOString(),
-              })
-            : item
-        ),
-        updatedAt: new Date().toISOString(),
-      };
-      return rebuildProjectPointsFromSources(next);
+      setImportSummary(res.summaryLine);
+      return res.project;
     });
   }, []);
+
+  /**
+   * Правило C: записать глобальную форму только в draft-источники (без «Применить» по строкам).
+   */
+  const handleApplyGlobalFormToDraftSources = useCallback((form) => {
+    const patch = {
+      step: form.step,
+      startCorner: normalizeStartCorner(form.startCorner),
+      fillMode: normalizeFillMode(form.fillMode),
+    };
+    setProject((prev) => {
+      const nextSources = prev.sources.map((source) => {
+        if (source.status !== "draft") return source;
+        return normalizeProjectSource({
+          ...source,
+          draft: { ...source.draft, ...patch },
+          draftDirty: true,
+          status: "draft",
+          updatedAt: new Date().toISOString(),
+        });
+      });
+      return rebuildProjectPointsFromSources({
+        ...prev,
+        sources: nextSources,
+        updatedAt: new Date().toISOString(),
+      });
+    });
+    setImportSummary(
+      "Глобальные настройки (шаг/угол/заполнение) записаны в черновики источников. Чтобы обновить точки в проекте, нажми «Применить» у строки."
+    );
+  }, []);
+
+  const handleResetGlobalImportForm = useCallback(() => {
+    const gridStep = Math.max(0.1, Number(project.surface?.gridStepCm) || 5);
+    useWorkspaceStore.getState().patchImportDraft({
+      globalImportForm: {
+        step: gridStep,
+        startCorner: "TL",
+        fillMode: "rows",
+      },
+    });
+    setImportSummary("Глобальная форма сброшена к шагу проекта и значениям по умолчанию.");
+  }, [project.surface?.gridStepCm]);
+
+  /**
+   * Правило F: пересчитать все источники со status === "applied" параметрами текущей глобальной формы.
+   */
+  const handleRecalculateAppliedImportSources = useCallback((globalForm) => {
+    const appliedSources = project.sources.filter((s) => s.status === "applied");
+    if (!appliedSources.length) {
+      setImportSummary("Нет применённых источников для пересчёта.");
+      return;
+    }
+    const beforeCount = project.points.length;
+    const ok = window.confirm(
+      `Пересчитать все применённые источники (${appliedSources.length}) с параметрами глобальной формы? Итоговая таблица точек проекта изменится.`
+    );
+    if (!ok) return;
+
+    setProject((prev) => {
+      let next = prev;
+      for (const source of prev.sources) {
+        if (source.status !== "applied") continue;
+        const base = source.appliedDraft || source.draft || {};
+        const rawDraft = {
+          ...base,
+          step: globalForm.step,
+          startCorner: normalizeStartCorner(globalForm.startCorner),
+          fillMode: normalizeFillMode(globalForm.fillMode),
+        };
+        const res = applyImportDraftFromRawDraft(next, source.id, rawDraft);
+        if (!res.ok) {
+          setImportSummary(res.error);
+          return prev;
+        }
+        next = res.project;
+      }
+      const afterCount = next.points?.length ?? 0;
+      setImportSummary(`Пересчёт применённых: было ${beforeCount} точек в проекте, стало ${afterCount}.`);
+      return next;
+    });
+  }, [project]);
 
   const handleRevokeImportDraft = useCallback((sourceId) => {
     setProject((prev) => {
@@ -591,6 +708,9 @@ export function useProject() {
     handleImportCvManifestRows,
     handleUpdateImportDraft,
     handleApplyImportDraft,
+    handleApplyGlobalFormToDraftSources,
+    handleResetGlobalImportForm,
+    handleRecalculateAppliedImportSources,
     handleRevokeImportDraft,
     handleDeleteImportSource,
   };

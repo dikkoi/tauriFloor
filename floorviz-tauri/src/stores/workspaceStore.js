@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { invoke } from "@tauri-apps/api/core";
 
 /**
  * Снимок CV-сессии (не project.json).
@@ -48,6 +49,15 @@ export function defaultImportDraft() {
     selectedRunIds: [],
     measureType: "lineCenter.floorMm",
     activeSourceId: null,
+    /**
+     * Глобальная форма «Черновик импорта» (переживает размонтирование вкладки «Данные»).
+     * step — см, не ниже project.surface.gridStepCm; startCorner / fillMode — как в draft источника.
+     */
+    /** step задаётся при первом открытии вкладки / проекта из project.surface.gridStepCm */
+    globalImportForm: {
+      startCorner: "TL",
+      fillMode: "rows",
+    },
   };
 }
 
@@ -80,6 +90,8 @@ export const useWorkspaceStore = create((set, get) => ({
   cvRunList: [],
   cvRunListStatus: "idle",
   cvRunListError: null,
+  /** Сообщение для панели «Результаты анализа» после refreshCvRunList (единый источник). */
+  cvRunListMessage: null,
 
   // Выбранный run между вкладками.
   activeRunId: null,
@@ -103,6 +115,36 @@ export const useWorkspaceStore = create((set, get) => ({
   setCvRunList: (cvRunList) => set({ cvRunList: Array.isArray(cvRunList) ? cvRunList : [] }),
   setCvRunListStatus: (cvRunListStatus) => set({ cvRunListStatus }),
   setCvRunListError: (cvRunListError) => set({ cvRunListError }),
+  setCvRunListMessage: (cvRunListMessage) => set({ cvRunListMessage }),
+
+  /**
+   * Единственная реализация чтения списка прогонов (list_cv_run_manifests).
+   * Правило A: не трогает project — только session store.
+   */
+  refreshCvRunList: async () => {
+    set({ cvRunListStatus: "loading", cvRunListError: null });
+    try {
+      const rows = await invoke("list_cv_run_manifests");
+      const normalized = Array.isArray(rows) ? rows : [];
+      const message = normalized.length
+        ? `Найдено прогонов: ${normalized.length}`
+        : "Манифесты не найдены в openCV/.runs/cv";
+      set({
+        cvRunList: normalized,
+        cvRunListStatus: "ready",
+        cvRunListError: null,
+        cvRunListMessage: message,
+      });
+    } catch (e) {
+      const msg = String(e?.message ?? e);
+      set({
+        cvRunList: [],
+        cvRunListStatus: "error",
+        cvRunListError: msg,
+        cvRunListMessage: `Ошибка чтения .runs/cv: ${msg}`,
+      });
+    }
+  },
 
   setActiveRunId: (activeRunId) =>
     set({
@@ -512,6 +554,7 @@ export const useWorkspaceStore = create((set, get) => ({
       cvRunList: [],
       cvRunListStatus: "idle",
       cvRunListError: null,
+      cvRunListMessage: null,
       activeRunId: null,
       lastCvAnalysis: null,
       importDraft: null,

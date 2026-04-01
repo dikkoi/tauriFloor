@@ -193,6 +193,9 @@ export default function App() {
           onImportCvManifestRows={projectState.handleImportCvManifestRows}
           onUpdateImportDraft={projectState.handleUpdateImportDraft}
           onApplyImportDraft={projectState.handleApplyImportDraft}
+          onApplyGlobalFormToDraftSources={projectState.handleApplyGlobalFormToDraftSources}
+          onResetGlobalImportForm={projectState.handleResetGlobalImportForm}
+          onRecalculateAppliedImportSources={projectState.handleRecalculateAppliedImportSources}
           onRevokeImportDraft={projectState.handleRevokeImportDraft}
           onDeleteImportSource={projectState.handleDeleteImportSource}
         />
