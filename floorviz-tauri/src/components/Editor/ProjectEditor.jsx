@@ -642,12 +642,14 @@ export function ProjectEditor({
               <input
                 className="tableMiniInput tableMiniInput--num"
                 type="number"
-                step={Math.max(0.1, Number(project.surface.gridStepCm) || 1)}
-                value={globalDraftStep}
+                min={minProjectGridStep}
+                step={5}
+                value={effectiveGlobalStep}
                 onChange={(e) => {
                   const next = Number(e.target.value);
-                  setGlobalDraftStep(next);
-                  applyGlobalDraftPatch({ step: next });
+                  patchGlobalImportForm({
+                    step: Number.isFinite(next) ? Math.max(minProjectGridStep, next) : minProjectGridStep,
+                  });
                 }}
               />
             </label>
@@ -655,11 +657,9 @@ export function ProjectEditor({
               <div className="lbl">Общий угол</div>
               <select
                 className="tableMiniInput tableMiniInput--select"
-                value={globalDraftStartCorner}
+                value={globalForm.startCorner || 'TL'}
                 onChange={(e) => {
-                  const next = e.target.value;
-                  setGlobalDraftStartCorner(next);
-                  applyGlobalDraftPatch({ startCorner: next });
+                  patchGlobalImportForm({ startCorner: e.target.value });
                 }}
               >
                 <option value="TL">Top Left</option>
@@ -672,17 +672,58 @@ export function ProjectEditor({
               <div className="lbl">Общее заполнение</div>
               <select
                 className="tableMiniInput tableMiniInput--select"
-                value={globalDraftFillMode}
+                value={globalForm.fillMode || 'rows'}
                 onChange={(e) => {
-                  const next = e.target.value;
-                  setGlobalDraftFillMode(next);
-                  applyGlobalDraftPatch({ fillMode: next });
+                  patchGlobalImportForm({ fillMode: e.target.value });
                 }}
               >
                 <option value="rows">Rows</option>
                 <option value="columns">Columns</option>
               </select>
             </label>
+          </div>
+          <div className="rowInline" style={{ marginBottom: 8 }}>
+            <button
+              type="button"
+              className="actionBtn actionBtn--ghost"
+              onClick={() =>
+                onApplyGlobalFormToDraftSources?.({
+                  step: effectiveGlobalStep,
+                  startCorner: globalForm.startCorner || 'TL',
+                  fillMode: globalForm.fillMode || 'rows',
+                })
+              }
+              disabled={draftSourceCount <= 0}
+              title={draftSourceCount <= 0 ? 'Нет источников со статусом Черновик.' : ''}
+            >
+              Применить к черновикам ({draftSourceCount})
+            </button>
+            <button
+              type="button"
+              className="actionBtn actionBtn--ghost"
+              onClick={() => onRecalculateAppliedImportSources?.(globalForm)}
+              disabled={appliedSourceCount <= 0}
+              title={appliedSourceCount <= 0 ? 'Нет примененных источников для пересчета.' : ''}
+            >
+              Пересчитать примененные ({appliedSourceCount})
+            </button>
+            <button
+              type="button"
+              className="actionBtn actionBtn--ghost"
+              onClick={() => {
+                onResetGlobalImportForm?.();
+                patchGlobalImportForm({
+                  step: minProjectGridStep,
+                  startCorner: 'TL',
+                  fillMode: 'rows',
+                });
+              }}
+            >
+              Сбросить
+            </button>
+          </div>
+          <div className="reviewHint" style={{ marginBottom: 8 }}>
+            Черновик не участвует в итоговой таблице, Применен участвует. Массовые действия выполняются только по кнопкам.
           </div>
           <div
             className="reviewTableWrap reviewTableWrap--compact"
