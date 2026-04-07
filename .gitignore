@@ -107,3 +107,4 @@ openCV/videos/
 openCV/.runs/
 *.mp4.json
 *.ogg.json
+*_backup_*/
